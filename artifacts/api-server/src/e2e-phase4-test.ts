@@ -1777,8 +1777,11 @@ async function runPhase4Tests() {
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
-  // TEST 39: Owner Table Occupancy Preservation on status advance
+  // TEST 39: Owner Table Occupancy Preservation Across Order & Session Lifecycle
   // ─────────────────────────────────────────────────────────────────────────────
+  // Corrected table-session lifecycle: completing an individual order must NOT
+  // prematurely release a table while its dine-in session remains open. Only
+  // settling/closing the session releases restaurantTables.isOccupied.
   console.log("▶ TEST 39: Owner Table Occupancy Preservation...");
   try {
     const [testTable] = await db
@@ -1827,12 +1830,27 @@ async function runPhase4Tests() {
     [chkTable] = await db.select().from(restaurantTables).where(eq(restaurantTables.id, testTable.id));
     if (chkTable.isOccupied !== true) throw new Error("Table was prematurely released on ready!");
 
-    // Owner completes order -> Table released (preserves existing behavior)
-    await makeRequest(serverUrl, "PATCH", `/api/owner/orders/${testOrd.id}`, { status: "completed" }, ownerAHeaders);
+    // Owner completes individual order -> Table MUST remain occupied while session stays active
+    const completeRes = await makeRequest(serverUrl, "PATCH", `/api/owner/orders/${testOrd.id}`, { status: "completed" }, ownerAHeaders);
+    if (completeRes.status !== 200) throw new Error(`Expected 200 completing order, got ${completeRes.status}`);
     [chkTable] = await db.select().from(restaurantTables).where(eq(restaurantTables.id, testTable.id));
-    if (chkTable.isOccupied !== false) throw new Error("Table was not released on complete!");
+    if (chkTable.isOccupied !== true) throw new Error("Table was prematurely released on individual order complete while session remained open!");
 
-    testResults["Test 39"] = { status: "PASSED", note: "Table occupancy preserved on non-terminal states; existing complete behavior preserved" };
+    // Generate session bill -> session moves to awaiting_payment; table stays occupied
+    const billRes = await makeRequest(serverUrl, "POST", `/api/owner/sessions/${testSess.id}/bill`, {}, ownerAHeaders);
+    if (billRes.status !== 201) throw new Error(`Expected 201 generating session bill, got ${billRes.status}: ${JSON.stringify(billRes.body)}`);
+    [chkTable] = await db.select().from(restaurantTables).where(eq(restaurantTables.id, testTable.id));
+    if (chkTable.isOccupied !== true) throw new Error("Table was prematurely released when bill was generated!");
+
+    // Close session via bill settlement (mark-paid) -> session closes and table is released
+    const settleRes = await makeRequest(serverUrl, "PATCH", `/api/owner/sessions/${testSess.id}/bill/mark-paid`, {}, ownerAHeaders);
+    if (settleRes.status !== 200) throw new Error(`Expected 200 marking bill paid, got ${settleRes.status}: ${JSON.stringify(settleRes.body)}`);
+    [chkTable] = await db.select().from(restaurantTables).where(eq(restaurantTables.id, testTable.id));
+    if (chkTable.isOccupied !== false) throw new Error("Table was not released after session bill settlement!");
+    const [chkSess] = await db.select().from(tableSessions).where(eq(tableSessions.id, testSess.id));
+    if (chkSess.status !== "closed") throw new Error(`Expected session status 'closed' after settlement, got '${chkSess.status}'`);
+
+    testResults["Test 39"] = { status: "PASSED", note: "Table occupancy preserved across order completion while session open; released on session close" };
     console.log("  ✅ Test 39 PASSED\n");
   } catch (err: any) {
     testResults["Test 39"] = { status: "FAILED", note: err.message };

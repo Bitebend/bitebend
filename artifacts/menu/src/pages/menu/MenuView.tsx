@@ -4,6 +4,7 @@ import { MenuHeader } from "./MenuHeader";
 import { CategoryTabs } from "./CategoryTabs";
 import { MenuItemList } from "./MenuItemList";
 import { CartBar } from "./CartBar";
+import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
 import type { RestaurantData, CategoryData, MenuItemData, OrderType } from "./types";
 
 interface Props {
@@ -95,8 +96,9 @@ export function MenuView({
             backgroundColor: "#faf9f6",
           }}
         >
-          {/* Left: Mode context + Change button */}
+          {/* Left: Sidebar trigger + Mode context + Change button */}
           <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0, flexShrink: 1 }}>
+            <SidebarMenuButton />
             <span
               style={{
                 backgroundColor: "#fff",

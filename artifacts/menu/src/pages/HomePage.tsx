@@ -10,6 +10,7 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { lsGet } from "@/pages/menu/utils";
+import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
 
 const C = {
   bg: "#faf9f6",
@@ -36,7 +37,8 @@ export default function HomePage() {
 
   useEffect(() => {
     try {
-      const stored = lsGet<RecentSession>("bb_last_restaurant", null as unknown as RecentSession);
+      const raw = lsGet("bb_last_restaurant");
+      const stored = raw ? (JSON.parse(raw) as RecentSession) : null;
       if (stored && stored.slug) {
         setRecentSession(stored);
       }
@@ -86,16 +88,18 @@ export default function HomePage() {
             gap: "12px",
           }}
         >
-          {/* Brand */}
-          <div
-            onClick={() => navigate("/")}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: "8px",
-              cursor: "pointer",
-            }}
-          >
+          {/* Sidebar trigger + Brand */}
+          <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+            <SidebarMenuButton />
+            <div
+              onClick={() => navigate("/")}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                cursor: "pointer",
+              }}
+            >
             <div
               style={{
                 width: "28px",
@@ -132,6 +136,7 @@ export default function HomePage() {
               >
                 Restaurant Platform
               </span>
+            </div>
             </div>
           </div>
 

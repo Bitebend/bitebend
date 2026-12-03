@@ -146,6 +146,7 @@ describe("Waiter Order Sync, Option C Assignment & Connection Headers (Express +
         status: "active",
         approvalStatus: "approved",
         isActive: true,
+        customerLimit: 100,
         seatingLabel: "Table",
         chefDashboardEnabled: false,
       })
@@ -205,6 +206,7 @@ describe("Waiter Order Sync, Option C Assignment & Connection Headers (Express +
         status: "active",
         approvalStatus: "approved",
         isActive: true,
+        customerLimit: 100,
         seatingLabel: "Table",
         chefDashboardEnabled: false,
       })

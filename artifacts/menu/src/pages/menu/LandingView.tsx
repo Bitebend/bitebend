@@ -7,6 +7,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 import { resolveImageUrl } from "@/lib/image";
+import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
 import type { RestaurantData, OrderType, TableData } from "./types";
 
 const C = {
@@ -39,6 +40,9 @@ interface Props {
   setTableInputError: (e: string) => void;
   tablesInArea: TableData[];
   onContinue: () => void;
+  canContinue?: boolean;
+  checkingAvailability?: boolean;
+  qrError?: string;
 }
 
 export function LandingView({
@@ -58,7 +62,22 @@ export function LandingView({
   setTableInputError,
   tablesInArea,
   onContinue,
+  canContinue,
+  checkingAvailability = false,
+  qrError = "",
 }: Props) {
+  const isReadyToContinue =
+    canContinue !== undefined
+      ? canContinue
+      : Boolean(
+          orderType &&
+            (orderType === "take_away" ||
+              ((!hasAreas || selectedArea) &&
+                selectedTableId !== null &&
+                manualTableNumber.trim() !== "" &&
+                tablesInArea.some((t) => t.id === selectedTableId && !t.isOccupied))),
+        );
+  const isCtaDisabled = !isReadyToContinue || checkingAvailability;
 
   /* ── Option-card style factory ───────────────────────────── */
   const optionCard = (active: boolean): React.CSSProperties => ({
@@ -109,6 +128,7 @@ export function LandingView({
         paddingTop: "calc(env(safe-area-inset-top, 0px) + 20px)",
       }}>
         <div style={{ display: "flex", alignItems: "center", gap: "12px", maxWidth: "480px", margin: "0 auto" }}>
+          <SidebarMenuButton variant="tinted" />
           {restaurant.logoUrl ? (
             <img
               src={resolveImageUrl(restaurant.logoUrl)!}
@@ -162,6 +182,25 @@ export function LandingView({
           margin: "0 auto",
         }}>
 
+          {qrError && (
+            <div
+              role="alert"
+              style={{
+                backgroundColor: "#fef2f2",
+                border: "1px solid #fecaca",
+                borderRadius: "12px",
+                padding: "10px 12px",
+                marginBottom: "14px",
+                fontSize: "12px",
+                fontWeight: 500,
+                color: "#dc2626",
+                textAlign: "center",
+              }}
+            >
+              {qrError}
+            </div>
+          )}
+
           <h2 style={{ fontSize: "16px", fontWeight: 700, color: C.ink, textAlign: "center", marginBottom: "4px" }}>
             How would you like to order?
           </h2>
@@ -206,6 +245,7 @@ export function LandingView({
               type="button"
               onClick={() => {
                 setOrderType("take_away");
+                setSelectedArea(null);
                 setManualTableNumber("");
                 setSelectedTableId(null);
                 setTableInputError("");
@@ -279,24 +319,37 @@ export function LandingView({
                   {tablesInArea.length > 0 ? (
                     <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
                       {tablesInArea.map((t) => {
-                        const isSelected = manualTableNumber === t.tableNumber && selectedTableId === t.id;
+                        const isSelected = selectedTableId === t.id && !t.isOccupied;
                         return (
                           <button
                             key={t.id}
                             type="button"
+                            disabled={t.isOccupied}
+                            aria-disabled={t.isOccupied}
                             onClick={() => {
+                              if (t.isOccupied) return;
                               setManualTableNumber(t.tableNumber);
                               setSelectedTableId(t.id);
                               setTableInputError("");
                             }}
-                            style={isSelected ? chipActive : {
-                              ...chipBase,
-                              opacity: t.isOccupied ? 0.55 : 1,
-                              color: t.isOccupied ? C.muted : C.ink,
-                            }}
+                            style={
+                              isSelected
+                                ? chipActive
+                                : {
+                                    ...chipBase,
+                                    opacity: t.isOccupied ? 0.55 : 1,
+                                    color: t.isOccupied ? C.muted : C.ink,
+                                    backgroundColor: t.isOccupied ? C.mutedBg : C.card,
+                                    cursor: t.isOccupied ? "not-allowed" : "pointer",
+                                  }
+                            }
                           >
-                            {t.tableNumber}
-                            {t.isOccupied && <span style={{ marginLeft: "4px", fontSize: "10px", opacity: 0.7 }}>(busy)</span>}
+                            <span>{t.tableNumber}</span>
+                            {t.isOccupied && (
+                              <span style={{ marginLeft: "6px", fontSize: "10px", fontWeight: 700, color: "#dc2626" }}>
+                                Occupied
+                              </span>
+                            )}
                           </button>
                         );
                       })}
@@ -315,8 +368,8 @@ export function LandingView({
                     </div>
                   )}
 
-                  {tableInputError && (selectedArea || !hasAreas) && manualTableNumber === "" && (
-                    <p style={{ fontSize: "11px", color: "#dc2626", marginTop: "6px" }}>{tableInputError}</p>
+                  {tableInputError && (selectedArea || !hasAreas) && (
+                    <p role="alert" style={{ fontSize: "11px", color: "#dc2626", marginTop: "6px" }}>{tableInputError}</p>
                   )}
                 </div>
               )}
@@ -327,20 +380,20 @@ export function LandingView({
           <button
             type="button"
             onClick={onContinue}
-            disabled={!orderType}
+            disabled={isCtaDisabled}
             style={{
               width: "100%", height: "50px",
               borderRadius: "14px",
-              backgroundColor: orderType ? C.orange : "#e5e7eb",
-              color: orderType ? "#fff" : "#9ca3af",
+              backgroundColor: isCtaDisabled ? "#e5e7eb" : C.orange,
+              color: isCtaDisabled ? "#9ca3af" : "#fff",
               fontWeight: 700, fontSize: "15px",
               display: "flex", alignItems: "center", justifyContent: "center", gap: "8px",
-              cursor: orderType ? "pointer" : "not-allowed",
+              cursor: isCtaDisabled ? "not-allowed" : "pointer",
               transition: "background-color 0.15s",
-              boxShadow: orderType ? "0 4px 14px rgba(234,88,12,0.28)" : "none",
+              boxShadow: isCtaDisabled ? "none" : "0 4px 14px rgba(234,88,12,0.28)",
             }}
           >
-            View Menu
+            {checkingAvailability ? "Checking Table…" : "View Menu"}
             <ArrowRight style={{ width: "18px", height: "18px" }} />
           </button>
 

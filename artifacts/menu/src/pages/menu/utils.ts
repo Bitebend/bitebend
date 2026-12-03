@@ -45,12 +45,16 @@ export function ssRemove(key: string): void {
   }
 }
 
+export const OTHER_TABLES_AREA = "Other Tables";
+
 // ── Session Order Context Persistence ─────────────────────────────────────────
 export interface SavedOrderContext {
   orderType: OrderType;
   selectedArea: string | null;
   manualTableNumber: string;
   selectedTableId: number | null;
+  sourceUrlTableId?: number | null;
+  lastView?: "landing" | "menu";
 }
 
 export function getSavedOrderContext(restaurantParam: string): SavedOrderContext | null {
@@ -65,6 +69,16 @@ export function getSavedOrderContext(restaurantParam: string): SavedOrderContext
         selectedArea: typeof parsed.selectedArea === "string" ? parsed.selectedArea : null,
         manualTableNumber: typeof parsed.manualTableNumber === "string" ? parsed.manualTableNumber : "",
         selectedTableId: typeof parsed.selectedTableId === "number" ? parsed.selectedTableId : null,
+        sourceUrlTableId:
+          typeof parsed.sourceUrlTableId === "number"
+            ? parsed.sourceUrlTableId
+            : parsed.sourceUrlTableId === null
+              ? null
+              : undefined,
+        lastView:
+          parsed.lastView === "landing" || parsed.lastView === "menu"
+            ? parsed.lastView
+            : undefined,
       };
     }
   } catch {

@@ -1,6 +1,7 @@
 import { Router, type RequestHandler } from "express";
 import { db, restaurants } from "@workspace/db";
-import { eq, and } from "drizzle-orm";
+import { eq, and, gt } from "drizzle-orm";
+import { isRestaurantEligible } from "../lib/restaurantEligibility";
 
 const router = Router();
 
@@ -161,8 +162,9 @@ const discoverRestaurants: RequestHandler = async (req, res) => {
   const normCity = normalizeString(rawCity);
   const normLocality = normalizeString(rawLocality);
 
-  // ── Query Only Active & Approved Restaurants ───────────────────────────────
-  const eligibleRecords = await db
+  // ── Query Only Active, Approved & Subscription-Eligible Restaurants ────────
+  const now = new Date();
+  const rawEligibleRecords = await db
     .select({
       id: restaurants.id,
       name: restaurants.name,
@@ -177,14 +179,24 @@ const discoverRestaurants: RequestHandler = async (req, res) => {
       latitude: restaurants.latitude,
       longitude: restaurants.longitude,
       createdAt: restaurants.createdAt,
+      isActive: restaurants.isActive,
+      approvalStatus: restaurants.approvalStatus,
+      subscriptionStatus: restaurants.subscriptionStatus,
+      customerLimit: restaurants.customerLimit,
+      customersUsed: restaurants.customersUsed,
+      subscriptionExpiresAt: restaurants.subscriptionExpiresAt,
     })
     .from(restaurants)
     .where(
       and(
         eq(restaurants.isActive, true),
-        eq(restaurants.approvalStatus, "approved")
+        eq(restaurants.approvalStatus, "approved"),
+        eq(restaurants.subscriptionStatus, "active"),
+        gt(restaurants.customerLimit, 0),
       )
     );
+
+  const eligibleRecords = rawEligibleRecords.filter((r) => isRestaurantEligible(r, now));
 
   // Apply cuisine filter across eligible records if specified
   const filteredRecords = filterCuisine

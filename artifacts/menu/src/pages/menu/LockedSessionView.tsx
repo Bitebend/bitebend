@@ -21,6 +21,8 @@ const C = {
 interface LockedSessionViewProps extends SessionLockState {
   onBack: () => void;
   onViewMyOrders?: () => void;
+  onChooseAnotherTable?: () => void;
+  onSwitchToTakeAway?: () => void;
 }
 
 export function LockedSessionView({
@@ -30,6 +32,8 @@ export function LockedSessionView({
   billNumber,
   onBack,
   onViewMyOrders,
+  onChooseAnotherTable,
+  onSwitchToTakeAway,
 }: LockedSessionViewProps) {
   const isBillLocked = lockType === "bill_locked";
 
@@ -188,7 +192,7 @@ export function LockedSessionView({
           >
             {isBillLocked
               ? "Ordering is currently locked because a bill has already been generated for this session."
-              : "This table already has an active session. Please contact restaurant staff."}
+              : "This table already has an active session. Choose another available table or switch to Take Away."}
           </p>
 
           {/* Buttons */}
@@ -200,50 +204,95 @@ export function LockedSessionView({
               marginTop: "4px",
             }}
           >
-            {isBillLocked && onViewMyOrders && (
-              <button
-                onClick={onViewMyOrders}
-                style={{
-                  width: "100%",
-                  padding: "12px 16px",
-                  background: C.orange,
-                  color: "#fff",
-                  border: "none",
-                  borderRadius: "10px",
-                  fontSize: "15px",
-                  fontWeight: 600,
-                  cursor: "pointer",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: "8px",
-                }}
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                  <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
-                  <rect x="9" y="3" width="6" height="4" rx="1" ry="1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
-                  <line x1="9" y1="12" x2="15" y2="12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
-                  <line x1="9" y1="16" x2="13" y2="16" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
-                </svg>
-                View My Orders
-              </button>
+            {isBillLocked ? (
+              <>
+                {onViewMyOrders && (
+                  <button
+                    type="button"
+                    onClick={onViewMyOrders}
+                    style={{
+                      width: "100%",
+                      padding: "12px 16px",
+                      background: C.orange,
+                      color: "#fff",
+                      border: "none",
+                      borderRadius: "10px",
+                      fontSize: "15px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "8px",
+                    }}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                      <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+                      <rect x="9" y="3" width="6" height="4" rx="1" ry="1" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+                      <line x1="9" y1="12" x2="15" y2="12" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+                      <line x1="9" y1="16" x2="13" y2="16" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
+                    </svg>
+                    View My Orders
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onBack}
+                  style={{
+                    width: "100%",
+                    padding: "12px 16px",
+                    background: "transparent",
+                    color: C.muted,
+                    border: `1px solid ${C.border}`,
+                    borderRadius: "10px",
+                    fontSize: "14px",
+                    fontWeight: 500,
+                    cursor: "pointer",
+                  }}
+                >
+                  Back
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={onChooseAnotherTable ?? onBack}
+                  style={{
+                    width: "100%",
+                    padding: "12px 16px",
+                    background: C.orange,
+                    color: "#fff",
+                    border: "none",
+                    borderRadius: "10px",
+                    fontSize: "15px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  Choose Another Table
+                </button>
+                {onSwitchToTakeAway && (
+                  <button
+                    type="button"
+                    onClick={onSwitchToTakeAway}
+                    style={{
+                      width: "100%",
+                      padding: "12px 16px",
+                      background: "transparent",
+                      color: C.textLight,
+                      border: `1px solid ${C.border}`,
+                      borderRadius: "10px",
+                      fontSize: "14px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Switch to Take Away
+                  </button>
+                )}
+              </>
             )}
-            <button
-              onClick={onBack}
-              style={{
-                width: "100%",
-                padding: "12px 16px",
-                background: "transparent",
-                color: C.muted,
-                border: `1px solid ${C.border}`,
-                borderRadius: "10px",
-                fontSize: "14px",
-                fontWeight: 500,
-                cursor: "pointer",
-              }}
-            >
-              Back
-            </button>
           </div>
         </div>
       </div>

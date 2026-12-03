@@ -1,5 +1,6 @@
 import { useLocation } from "wouter";
 import { ArrowLeft, QrCode } from "lucide-react";
+import { SidebarMenuButton } from "./CustomerSidebar";
 
 interface BitebendHeaderProps {
   title?: string;
@@ -48,8 +49,9 @@ export function BitebendHeader({
           gap: "12px",
         }}
       >
-        {/* Left: Brand or Back Button */}
+        {/* Left: Sidebar trigger + Brand or Back Button */}
         <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <SidebarMenuButton />
           {showBack ? (
             <button
               onClick={() => navigate(backTo)}

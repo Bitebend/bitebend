@@ -759,10 +759,46 @@ const updateOrder: RequestHandler = async (req, res) => {
       });
     }
 
-    // Free the table when completed (known table occupancy defect preserved)
+    // Legacy non-session orders (or orders whose session is already closed/paid)
+    // may release the table only if no open dine-in session holds it.
+    // While a dine-in session is open ('active', 'awaiting_payment', 'awaiting_verification'),
+    // session close / bill settlement owns releasing restaurantTables.isOccupied.
     if (status === "completed" || status === "cancelled") {
       if (order.tableId) {
-        await tx.update(restaurantTables).set({ isOccupied: false }).where(eq(restaurantTables.id, order.tableId));
+        let sessionStillOpen = false;
+        if (order.sessionId !== null) {
+          const [sess] = await tx
+            .select({ status: tableSessions.status })
+            .from(tableSessions)
+            .where(eq(tableSessions.id, order.sessionId))
+            .limit(1);
+          if (sess && sess.status !== "closed" && sess.status !== "paid") {
+            sessionStillOpen = true;
+          }
+        }
+
+        if (!sessionStillOpen) {
+          const [otherOpenOnTable] = await tx
+            .select({ id: tableSessions.id })
+            .from(tableSessions)
+            .innerJoin(orders, eq(orders.sessionId, tableSessions.id))
+            .where(
+              and(
+                eq(tableSessions.restaurantId, user.restaurantId!),
+                eq(tableSessions.sessionType, "dine_in"),
+                inArray(tableSessions.status, ["active", "awaiting_payment", "awaiting_verification"]),
+                eq(orders.tableId, order.tableId),
+              ),
+            )
+            .limit(1);
+
+          if (!otherOpenOnTable) {
+            await tx
+              .update(restaurantTables)
+              .set({ isOccupied: false })
+              .where(eq(restaurantTables.id, order.tableId));
+          }
+        }
       }
     }
 

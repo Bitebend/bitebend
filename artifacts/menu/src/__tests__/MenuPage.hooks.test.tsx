@@ -89,12 +89,19 @@ function mockFetchPending() {
   vi.mocked(fetch).mockReturnValue(new Promise<Response>(() => {}));
 }
 
+function makeOkResponse(data: unknown): Response {
+  const jsonText = JSON.stringify(data);
+  return {
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve(data),
+    text: () => Promise.resolve(jsonText),
+  } as unknown as Response;
+}
+
 /** Returns a mock fetch that immediately resolves with the menu API response. */
 function mockFetchResolved() {
-  vi.mocked(fetch).mockResolvedValue({
-    json: () => Promise.resolve(MOCK_API_RESPONSE),
-    ok: true,
-  } as unknown as Response);
+  vi.mocked(fetch).mockResolvedValue(makeOkResponse(MOCK_API_RESPONSE));
 }
 
 /** Returns a mock fetch that immediately rejects (simulates network failure). */
@@ -153,10 +160,7 @@ describe("MenuPage – React Hooks ordering regression", () => {
 
       // Resolve the API call — triggers render 2 (loading=false)
       await act(async () => {
-        resolveResponse({
-          json: () => Promise.resolve(MOCK_API_RESPONSE),
-          ok: true,
-        } as unknown as Response);
+        resolveResponse(makeOkResponse(MOCK_API_RESPONSE));
         await deferred;
       });
 

@@ -1,13 +1,53 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
 import { restaurants, menuCategories, menuItems, restaurantTables, orders, orderItems, notifications, tableSessions, sessionBills, restaurantStaff } from "@workspace/db";
-import { eq, and, inArray, desc, ne } from "drizzle-orm";
+import { eq, and, inArray, desc, ne, isNotNull } from "drizzle-orm";
 import { sql } from "drizzle-orm";
+
+const OPEN_DINE_IN_SESSION_STATUSES = [
+  "active",
+  "awaiting_payment",
+  "awaiting_verification",
+] as const;
+
+function parseNormalizedAreaTableKey(raw: string): { key: string; hasArea: boolean } | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const middleDotIdx = trimmed.lastIndexOf("·");
+  if (middleDotIdx !== -1) {
+    const area = trimmed.slice(0, middleDotIdx).trim().toLowerCase();
+    const table = trimmed.slice(middleDotIdx + 1).trim().toLowerCase();
+    if (area && table) {
+      return { key: `${area}::${table}`, hasArea: true };
+    }
+    const fallback = (area || table).toLowerCase();
+    return fallback ? { key: fallback, hasArea: false } : null;
+  }
+
+  const dotIdx = trimmed.lastIndexOf(".");
+  if (dotIdx !== -1) {
+    const area = trimmed.slice(0, dotIdx).trim().toLowerCase();
+    const table = trimmed.slice(dotIdx + 1).trim().toLowerCase();
+    if (area && table) {
+      return { key: `${area}::${table}`, hasArea: true };
+    }
+    const fallback = (area || table).toLowerCase();
+    return fallback ? { key: fallback, hasArea: false } : null;
+  }
+
+  return { key: trimmed.toLowerCase(), hasArea: false };
+}
 import type { RequestHandler } from "express";
 import Razorpay from "razorpay";
 import { normalizeRestaurantParam, isNumericRestaurantParam } from "@workspace/url-utils";
 import { emitOrderEvent } from "../lib/orderEvents";
 import { extractPaymentData, matchPayment, isOcrConfigured } from "../services/ocr";
+import { evaluateRestaurantEligibility } from "../lib/restaurantEligibility";
+import {
+  classifyCustomerOrder,
+  getOrderCompletionTimestamp,
+} from "../lib/customerOrderClassification";
 
 const router = Router();
 
@@ -48,15 +88,25 @@ const isPaymentOcrEnabled = () => process.env["ENABLE_PAYMENT_OCR"] === "true";
  * All param normalisation (URL-decode, trim, lowercase) is performed by the
  * shared @workspace/url-utils utility so frontend and backend stay in sync.
  */
-async function resolveRestaurantByParam(req: import("express").Request, raw: string) {
+async function resolveRestaurantByParam(
+  req: import("express").Request,
+  raw: string,
+  options: { includeInactive?: boolean } = {},
+) {
   const param = normalizeRestaurantParam(raw);
   if (!param) return null;
+  const includeInactive = options.includeInactive ?? false;
 
   if (isNumericRestaurantParam(param)) {
+    const idNum = parseInt(param, 10);
     const [r] = await db
       .select()
       .from(restaurants)
-      .where(and(eq(restaurants.id, parseInt(param, 10)), eq(restaurants.isActive, true)))
+      .where(
+        includeInactive
+          ? eq(restaurants.id, idNum)
+          : and(eq(restaurants.id, idNum), eq(restaurants.isActive, true)),
+      )
       .limit(1);
     if (!r) {
       req.log.warn({ param, raw }, "Restaurant lookup — numeric ID not found");
@@ -68,7 +118,11 @@ async function resolveRestaurantByParam(req: import("express").Request, raw: str
   const [r] = await db
     .select()
     .from(restaurants)
-    .where(and(sql`lower(${restaurants.slug}) = ${param}`, eq(restaurants.isActive, true)))
+    .where(
+      includeInactive
+        ? sql`lower(${restaurants.slug}) = ${param}`
+        : and(sql`lower(${restaurants.slug}) = ${param}`, eq(restaurants.isActive, true)),
+    )
     .limit(1);
   if (!r) {
     req.log.warn({ param, raw, ua: req.headers["user-agent"] }, "Restaurant lookup — slug not found");
@@ -78,14 +132,46 @@ async function resolveRestaurantByParam(req: import("express").Request, raw: str
 
 // GET /menu/:restaurantId — public menu for customers (accepts numeric ID or slug)
 const getPublicMenu: RequestHandler = async (req, res) => {
-  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId), {
+    includeInactive: true,
+  });
 
   if (!restaurant) {
     res.status(404).json({ error: "Restaurant not found" });
     return;
   }
 
+  const eligibility = evaluateRestaurantEligibility(restaurant, new Date());
   const restaurantId = restaurant.id;
+
+  const {
+    razorpayKeyId: _rzpKeyId,
+    razorpayKeySecret: _secret,
+    razorpayWebhookSecret: _rzpWebhookSecret,
+    qrImageData: _qrImg,
+    qrDecodedPayload: _qrPayload,
+    qrExtractedUpiId: _rawUpi,
+    qrMerchantName: _rawMerchant,
+    ...safeRestaurant
+  } = restaurant;
+  const hasPaymentQr = restaurant.paymentQrEnabled && !!restaurant.qrExtractedUpiId;
+
+  if (!eligibility.eligible) {
+    res.json({
+      restaurant: {
+        ...safeRestaurant,
+        hasPaymentQr,
+        extractedUpiId: hasPaymentQr ? (restaurant.qrExtractedUpiId ?? null) : null,
+        extractedMerchantName: restaurant.qrMerchantName ?? null,
+        orderingEligible: false,
+        eligibilityReason: eligibility.reason,
+        unavailableMessage: eligibility.message,
+      },
+      categories: [],
+      tables: [],
+    });
+    return;
+  }
 
   const categories = await db
     .select()
@@ -99,7 +185,7 @@ const getPublicMenu: RequestHandler = async (req, res) => {
     .where(and(eq(menuItems.restaurantId, restaurantId), eq(menuItems.isAvailable, true)))
     .orderBy(menuItems.displayOrder, menuItems.name);
 
-  const tables = await db
+  const rawTables = await db
     .select({
       id: restaurantTables.id,
       tableNumber: restaurantTables.tableNumber,
@@ -109,6 +195,94 @@ const getPublicMenu: RequestHandler = async (req, res) => {
     .where(eq(restaurantTables.restaurantId, restaurantId))
     .orderBy(restaurantTables.area, restaurantTables.tableNumber);
 
+  // Derive authoritative live table occupancy from open dine-in table_sessions
+  // ('active', 'awaiting_payment', 'awaiting_verification') rather than relying
+  // solely on restaurant_tables.is_occupied or individual orders.status.
+  const openSessions = rawTables.length > 0
+    ? await db
+        .select({
+          id: tableSessions.id,
+          tableNumber: tableSessions.tableNumber,
+        })
+        .from(tableSessions)
+        .where(
+          and(
+            eq(tableSessions.restaurantId, restaurantId),
+            eq(tableSessions.sessionType, "dine_in"),
+            inArray(tableSessions.status, [...OPEN_DINE_IN_SESSION_STATUSES]),
+          ),
+        )
+    : [];
+
+  const occupiedTableIds = new Set<number>();
+  const occupiedQualifiedKeys = new Set<string>();
+  const occupiedBareKeys = new Set<string>();
+
+  if (openSessions.length > 0) {
+    const openSessionIds = openSessions.map((s) => s.id);
+    const sessionOrderTables = await db
+      .select({
+        sessionId: orders.sessionId,
+        tableId: orders.tableId,
+      })
+      .from(orders)
+      .where(
+        and(
+          inArray(orders.sessionId, openSessionIds),
+          isNotNull(orders.tableId),
+          ne(orders.status, "cancelled"),
+        ),
+      );
+
+    const sessionsWithOrderTableId = new Set<number>();
+    for (const row of sessionOrderTables) {
+      if (row.tableId !== null) {
+        occupiedTableIds.add(row.tableId);
+      }
+      if (row.sessionId !== null) {
+        sessionsWithOrderTableId.add(row.sessionId);
+      }
+    }
+
+    for (const sess of openSessions) {
+      if (!sess.tableNumber) continue;
+      const parsed = parseNormalizedAreaTableKey(sess.tableNumber);
+      if (!parsed) continue;
+      if (parsed.hasArea) {
+        occupiedQualifiedKeys.add(parsed.key);
+      } else if (!sessionsWithOrderTableId.has(sess.id)) {
+        occupiedBareKeys.add(parsed.key);
+      }
+    }
+  }
+
+  const tableNumberCounts = new Map<string, number>();
+  for (const t of rawTables) {
+    const k = t.tableNumber.trim().toLowerCase();
+    tableNumberCounts.set(k, (tableNumberCounts.get(k) ?? 0) + 1);
+  }
+
+  const tables = rawTables.map((t) => {
+    const trimmedTable = t.tableNumber.trim().toLowerCase();
+    const trimmedArea = t.area?.trim().toLowerCase() ?? "";
+    const qualifiedKey = trimmedArea ? `${trimmedArea}::${trimmedTable}` : trimmedTable;
+    const matchesBareUniquely =
+      occupiedBareKeys.has(trimmedTable) &&
+      (!trimmedArea || tableNumberCounts.get(trimmedTable) === 1);
+
+    const isOccupied =
+      occupiedTableIds.has(t.id) ||
+      (trimmedArea ? occupiedQualifiedKeys.has(qualifiedKey) : occupiedBareKeys.has(trimmedTable)) ||
+      matchesBareUniquely;
+
+    return {
+      id: t.id,
+      tableNumber: t.tableNumber,
+      area: t.area,
+      isOccupied,
+    };
+  });
+
   const categoriesWithItems = categories.map((cat) => ({
     id: cat.id,
     name: cat.name,
@@ -116,19 +290,6 @@ const getPublicMenu: RequestHandler = async (req, res) => {
     items: items.filter((item) => item.categoryId === cat.id),
   }));
 
-  // Never expose deprecated Razorpay credentials, raw QR image, or raw QR payload to the customer client.
-  // extractedUpiId is the UPI address verified from the merchant QR at setup — safe to expose.
-  const {
-    razorpayKeyId: _rzpKeyId,
-    razorpayKeySecret: _secret,
-    razorpayWebhookSecret: _rzpWebhookSecret,
-    qrImageData: _qrImg,
-    qrDecodedPayload: _qrPayload,
-    qrExtractedUpiId: _rawUpi,
-    qrMerchantName: _rawMerchant,
-    ...safeRestaurant
-  } = restaurant;
-  const hasPaymentQr = restaurant.paymentQrEnabled && !!restaurant.qrExtractedUpiId;
   if (hasPaymentQr) {
     req.log.info({ restaurantId }, "[QR PAYMENT] menu loaded with QR payment enabled");
   }
@@ -138,6 +299,9 @@ const getPublicMenu: RequestHandler = async (req, res) => {
       hasPaymentQr,
       extractedUpiId: hasPaymentQr ? (restaurant.qrExtractedUpiId ?? null) : null,
       extractedMerchantName: restaurant.qrMerchantName ?? null,
+      orderingEligible: true,
+      eligibilityReason: null,
+      unavailableMessage: null,
     },
     categories: categoriesWithItems,
     tables,
@@ -155,27 +319,20 @@ function normalizePhone(raw: string): string | null {
   return null;
 }
 
-// GET /api/menu/customer/orders — customer order history by phone number
-const getCustomerOrders: RequestHandler = async (req, res) => {
-  const phone = String(req.query.phone ?? "");
-  if (!phone) {
-    res.status(400).json({ error: "phone query parameter is required" });
-    return;
-  }
-  const normalizedPhone = normalizePhone(phone);
-  if (!normalizedPhone) {
-    res.status(400).json({ error: "Invalid phone number" });
-    return;
-  }
-
-  const rows = await db
+async function queryCustomerOrderRows(normalizedPhone: string, maxRows?: number) {
+  const baseQuery = db
     .select({
       id: orders.id,
       restaurantId: orders.restaurantId,
+      restaurantSlug: restaurants.slug,
       restaurantName: restaurants.name,
       customerName: orders.customerName,
+      tableId: orders.tableId,
       tableNumber: orders.tableNumber,
       sessionId: orders.sessionId,
+      sessionStatus: tableSessions.status,
+      sessionType: tableSessions.sessionType,
+      sessionUpdatedAt: tableSessions.updatedAt,
       status: orders.status,
       paymentStatus: orders.paymentStatus,
       paymentVerificationStatus: orders.paymentVerificationStatus,
@@ -184,6 +341,9 @@ const getCustomerOrders: RequestHandler = async (req, res) => {
       tax: orders.tax,
       total: orders.total,
       createdAt: orders.createdAt,
+      updatedAt: orders.updatedAt,
+      paidAt: orders.paidAt,
+      verifiedAt: orders.verifiedAt,
       // Restaurant UPI fields — needed for payment QR recovery in order history
       restaurantUpiId: restaurants.upiId,
       restaurantUpiName: restaurants.upiName,
@@ -195,16 +355,38 @@ const getCustomerOrders: RequestHandler = async (req, res) => {
     })
     .from(orders)
     .innerJoin(restaurants, eq(orders.restaurantId, restaurants.id))
+    .leftJoin(tableSessions, eq(orders.sessionId, tableSessions.id))
     .where(eq(orders.customerPhone, normalizedPhone))
-    .orderBy(desc(orders.createdAt))
-    .limit(50);
+    .orderBy(desc(orders.createdAt), desc(orders.id));
 
-  if (rows.length === 0) {
-    res.json([]);
-    return;
+  if (typeof maxRows === "number" && maxRows > 0) {
+    return baseQuery.limit(maxRows);
   }
+  return baseQuery;
+}
 
-  const ids = rows.map((r) => r.id);
+type RawCustomerOrderRow = Awaited<ReturnType<typeof queryCustomerOrderRows>>[number];
+
+type SessionBillMeta = {
+  id: number;
+  sessionId: number;
+  billNumber: string;
+  subtotal: number;
+  tax: number;
+  total: number;
+  status: string;
+  createdAt: Date;
+  sentAt: Date | null;
+  verifiedAt: Date | null;
+};
+
+async function enrichCustomerOrders(
+  targetRows: RawCustomerOrderRow[],
+  billMetaBySession?: Map<number, SessionBillMeta>,
+) {
+  if (targetRows.length === 0) return [];
+
+  const ids = [...new Set(targetRows.map((r) => r.id))];
   const allItems = await db
     .select()
     .from(orderItems)
@@ -217,9 +399,54 @@ const getCustomerOrders: RequestHandler = async (req, res) => {
     itemsByOrder.set(item.orderId, arr);
   }
 
-  // ── Session bill enrichment ──────────────────────────────────────────────────
-  // For each order that belongs to a session, fetch the session bill and all
-  // sibling order items so the customer can see the complete bill in the menu app.
+  const sessionIds = [...new Set(
+    targetRows.map((r) => r.sessionId).filter((id): id is number => id !== null),
+  )];
+
+  const resolvedBillMeta = new Map<number, SessionBillMeta>();
+  if (sessionIds.length > 0) {
+    const missingSessionIds = billMetaBySession
+      ? sessionIds.filter((sid) => !billMetaBySession.has(sid))
+      : sessionIds;
+
+    if (billMetaBySession) {
+      for (const sid of sessionIds) {
+        const cached = billMetaBySession.get(sid);
+        if (cached) resolvedBillMeta.set(sid, cached);
+      }
+    }
+
+    if (missingSessionIds.length > 0) {
+      const bills = await db
+        .select({
+          id: sessionBills.id,
+          sessionId: sessionBills.sessionId,
+          billNumber: sessionBills.billNumber,
+          subtotal: sessionBills.subtotal,
+          tax: sessionBills.tax,
+          total: sessionBills.total,
+          status: sessionBills.status,
+          createdAt: sessionBills.createdAt,
+          sentAt: sessionBills.sentAt,
+          verifiedAt: sessionBills.verifiedAt,
+        })
+        .from(sessionBills)
+        .where(
+          and(
+            inArray(sessionBills.sessionId, missingSessionIds),
+            ne(sessionBills.status, "cancelled" as const),
+          ),
+        )
+        .orderBy(desc(sessionBills.createdAt));
+
+      for (const b of bills) {
+        if (!resolvedBillMeta.has(b.sessionId)) {
+          resolvedBillMeta.set(b.sessionId, b);
+        }
+      }
+    }
+  }
+
   type SessionBillPayload = {
     id: number;
     billNumber: string;
@@ -229,89 +456,263 @@ const getCustomerOrders: RequestHandler = async (req, res) => {
     status: string;
     generatedAt: string;
     sentAt: string | null;
+    verifiedAt: string | null;
     allItems: Array<{ name: string; quantity: number; unitPrice: number; isVeg: boolean }>;
   };
 
   const sessionBillMap = new Map<number, SessionBillPayload>();
 
-  const sessionIds = [...new Set(
-    rows.map((r) => r.sessionId).filter((id): id is number => id !== null),
+  if (resolvedBillMeta.size > 0) {
+    const billedSessionIds = [...resolvedBillMeta.keys()];
+    const siblingOrders = await db
+      .select({ id: orders.id, sessionId: orders.sessionId })
+      .from(orders)
+      .where(inArray(orders.sessionId, billedSessionIds));
+
+    const siblingOrderIds = siblingOrders.map((o) => o.id);
+    const siblingItems = siblingOrderIds.length > 0
+      ? await db
+          .select()
+          .from(orderItems)
+          .where(inArray(orderItems.orderId, siblingOrderIds))
+      : [];
+
+    const siblingOrderSessionMap = new Map<number, number>();
+    for (const o of siblingOrders) {
+      if (o.sessionId !== null) siblingOrderSessionMap.set(o.id, o.sessionId);
+    }
+
+    const itemsBySession = new Map<number, typeof siblingItems>();
+    for (const item of siblingItems) {
+      const sid = siblingOrderSessionMap.get(item.orderId);
+      if (sid === undefined) continue;
+      const arr = itemsBySession.get(sid) ?? [];
+      arr.push(item);
+      itemsBySession.set(sid, arr);
+    }
+
+    for (const [sid, bill] of resolvedBillMeta.entries()) {
+      const sessionItemRows = itemsBySession.get(sid) ?? [];
+      sessionBillMap.set(sid, {
+        id: bill.id,
+        billNumber: bill.billNumber,
+        subtotal: bill.subtotal,
+        tax: bill.tax,
+        total: bill.total,
+        status: bill.status,
+        generatedAt: bill.createdAt.toISOString(),
+        sentAt: bill.sentAt ? bill.sentAt.toISOString() : null,
+        verifiedAt: bill.verifiedAt ? bill.verifiedAt.toISOString() : null,
+        allItems: sessionItemRows.map((i) => ({
+          name: i.name,
+          quantity: i.quantity,
+          unitPrice: i.unitPrice,
+          isVeg: i.isVeg ?? true,
+        })),
+      });
+    }
+  }
+
+  return targetRows.map((r) => {
+    const bill = r.sessionId !== null ? (sessionBillMap.get(r.sessionId) ?? null) : null;
+    const classification = classifyCustomerOrder({
+      status: r.status,
+      paymentStatus: r.paymentStatus,
+      sessionId: r.sessionId,
+      sessionStatus: r.sessionStatus ?? null,
+      sessionBillStatus: bill?.status ?? null,
+    });
+    const completedAt =
+      classification === "completed"
+        ? getOrderCompletionTimestamp({
+            billVerifiedAt: bill?.verifiedAt ?? null,
+            orderPaidAt: r.paidAt,
+            orderVerifiedAt: r.verifiedAt,
+            sessionUpdatedAt: r.sessionUpdatedAt,
+            orderUpdatedAt: r.updatedAt,
+            orderCreatedAt: r.createdAt,
+          })
+        : null;
+
+    return {
+      ...r,
+      sessionStatus: r.sessionStatus ?? null,
+      sessionType: r.sessionType ?? null,
+      classification,
+      completedAt,
+      items: itemsByOrder.get(r.id) ?? [],
+      sessionBill: bill,
+    };
+  });
+}
+
+// GET /api/menu/customer/orders — customer order history by phone number (backward-compatible array response)
+const getCustomerOrders: RequestHandler = async (req, res) => {
+  const phone = String(req.query.phone ?? "");
+  if (!phone) {
+    res.status(400).json({ error: "phone query parameter is required" });
+    return;
+  }
+  const normalizedPhone = normalizePhone(phone);
+  if (!normalizedPhone) {
+    res.status(400).json({ error: "Invalid phone number" });
+    return;
+  }
+
+  const rows = await queryCustomerOrderRows(normalizedPhone, 50);
+  if (rows.length === 0) {
+    res.json([]);
+    return;
+  }
+
+  const payload = await enrichCustomerOrders(rows);
+  res.json(payload);
+};
+
+// GET /api/menu/customer/orders/segmented — classified Current, Recent (top 10 settled), and paginated Order History
+const getCustomerOrdersSegmented: RequestHandler = async (req, res) => {
+  const phone = String(req.query.phone ?? "");
+  if (!phone) {
+    res.status(400).json({ error: "phone query parameter is required" });
+    return;
+  }
+  const normalizedPhone = normalizePhone(phone);
+  if (!normalizedPhone) {
+    res.status(400).json({ error: "Invalid phone number" });
+    return;
+  }
+
+  const rawPage = Number.parseInt(String(req.query.page ?? "1"), 10);
+  const rawLimit = Number.parseInt(String(req.query.limit ?? "20"), 10);
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 50) : 20;
+
+  const allRows = await queryCustomerOrderRows(normalizedPhone);
+  if (allRows.length === 0) {
+    res.json({
+      currentOrders: [],
+      recentOrders: [],
+      historyOrders: [],
+      counts: { current: 0, recent: 0, historyTotal: 0 },
+      pagination: { page, limit, total: 0, totalPages: 1, hasMore: false },
+    });
+    return;
+  }
+
+  const allSessionIds = [...new Set(
+    allRows.map((r) => r.sessionId).filter((id): id is number => id !== null),
   )];
 
-  if (sessionIds.length > 0) {
+  const billMetaBySession = new Map<number, SessionBillMeta>();
+  if (allSessionIds.length > 0) {
     const bills = await db
-      .select()
+      .select({
+        id: sessionBills.id,
+        sessionId: sessionBills.sessionId,
+        billNumber: sessionBills.billNumber,
+        subtotal: sessionBills.subtotal,
+        tax: sessionBills.tax,
+        total: sessionBills.total,
+        status: sessionBills.status,
+        createdAt: sessionBills.createdAt,
+        sentAt: sessionBills.sentAt,
+        verifiedAt: sessionBills.verifiedAt,
+      })
       .from(sessionBills)
-      .where(and(
-        inArray(sessionBills.sessionId, sessionIds),
-        ne(sessionBills.status, "cancelled" as const),
-      ));
+      .where(
+        and(
+          inArray(sessionBills.sessionId, allSessionIds),
+          ne(sessionBills.status, "cancelled" as const),
+        ),
+      )
+      .orderBy(desc(sessionBills.createdAt));
 
-    if (bills.length > 0) {
-      const billedSessionIds = bills.map((b) => b.sessionId);
-
-      // Fetch all orders in the billed sessions (not just the customer's own orders)
-      const siblingOrders = await db
-        .select({ id: orders.id, sessionId: orders.sessionId })
-        .from(orders)
-        .where(inArray(orders.sessionId, billedSessionIds));
-
-      const siblingOrderIds = siblingOrders.map((o) => o.id);
-
-      const siblingItems = siblingOrderIds.length > 0
-        ? await db
-            .select()
-            .from(orderItems)
-            .where(inArray(orderItems.orderId, siblingOrderIds))
-        : [];
-
-      // Build a session → items map
-      const siblingOrderSessionMap = new Map<number, number>();
-      for (const o of siblingOrders) {
-        if (o.sessionId !== null) siblingOrderSessionMap.set(o.id, o.sessionId);
-      }
-
-      const itemsBySession = new Map<number, typeof siblingItems>();
-      for (const item of siblingItems) {
-        const sid = siblingOrderSessionMap.get(item.orderId);
-        if (sid === undefined) continue;
-        const arr = itemsBySession.get(sid) ?? [];
-        arr.push(item);
-        itemsBySession.set(sid, arr);
-      }
-
-      for (const bill of bills) {
-        const sessionItemRows = itemsBySession.get(bill.sessionId) ?? [];
-        sessionBillMap.set(bill.sessionId, {
-          id: bill.id,
-          billNumber: bill.billNumber,
-          subtotal: bill.subtotal,
-          tax: bill.tax,
-          total: bill.total,
-          status: bill.status,
-          generatedAt: bill.createdAt.toISOString(),
-          sentAt: bill.sentAt ? bill.sentAt.toISOString() : null,
-          allItems: sessionItemRows.map((i) => ({
-            name: i.name,
-            quantity: i.quantity,
-            unitPrice: i.unitPrice,
-            isVeg: i.isVeg ?? true,
-          })),
-        });
+    for (const bill of bills) {
+      if (!billMetaBySession.has(bill.sessionId)) {
+        billMetaBySession.set(bill.sessionId, bill);
       }
     }
   }
 
-  res.json(rows.map((r) => ({
-    ...r,
-    items: itemsByOrder.get(r.id) ?? [],
-    sessionBill: r.sessionId !== null ? (sessionBillMap.get(r.sessionId) ?? null) : null,
-  })));
+  const currentRows: RawCustomerOrderRow[] = [];
+  const completedEntries: Array<{ row: RawCustomerOrderRow; completedAtMs: number }> = [];
+
+  for (const row of allRows) {
+    const billMeta = row.sessionId !== null ? billMetaBySession.get(row.sessionId) : undefined;
+    const classification = classifyCustomerOrder({
+      status: row.status,
+      paymentStatus: row.paymentStatus,
+      sessionId: row.sessionId,
+      sessionStatus: row.sessionStatus ?? null,
+      sessionBillStatus: billMeta?.status ?? null,
+    });
+
+    if (classification === "current") {
+      currentRows.push(row);
+    } else if (classification === "completed") {
+      const completedIso = getOrderCompletionTimestamp({
+        billVerifiedAt: billMeta?.verifiedAt ?? null,
+        orderPaidAt: row.paidAt,
+        orderVerifiedAt: row.verifiedAt,
+        sessionUpdatedAt: row.sessionUpdatedAt,
+        orderUpdatedAt: row.updatedAt,
+        orderCreatedAt: row.createdAt,
+      });
+      completedEntries.push({ row, completedAtMs: Date.parse(completedIso) });
+    }
+  }
+
+  // Decision 1: Recent Orders = strictly latest 10 eligible completed orders sorted by settlement/completion time DESC
+  completedEntries.sort((a, b) => {
+    const diff = b.completedAtMs - a.completedAtMs;
+    if (diff !== 0) return diff;
+    return b.row.id - a.row.id;
+  });
+  const recentRows = completedEntries.slice(0, 10).map((e) => e.row);
+
+  // Decision 2: Full Order History retains all orders (completed, cancelled, payment_failed, and active)
+  const historyTotal = allRows.length;
+  const totalPages = Math.max(1, Math.ceil(historyTotal / limit));
+  const safePage = Math.min(page, totalPages);
+  const startIdx = (safePage - 1) * limit;
+  const historyRowsSlice = allRows.slice(startIdx, startIdx + limit);
+
+  // Deduplicate rows before hydrating orderItems + sessionBills
+  const rowMap = new Map<number, RawCustomerOrderRow>();
+  for (const r of [...currentRows, ...recentRows, ...historyRowsSlice]) {
+    if (!rowMap.has(r.id)) rowMap.set(r.id, r);
+  }
+  const enrichedList = await enrichCustomerOrders([...rowMap.values()], billMetaBySession);
+  const enrichedById = new Map(enrichedList.map((o) => [o.id, o]));
+
+  const currentOrders = currentRows.map((r) => enrichedById.get(r.id)!);
+  const recentOrders = recentRows.map((r) => enrichedById.get(r.id)!);
+  const historyOrders = historyRowsSlice.map((r) => enrichedById.get(r.id)!);
+
+  res.json({
+    currentOrders,
+    recentOrders,
+    historyOrders,
+    counts: {
+      current: currentOrders.length,
+      recent: recentOrders.length,
+      historyTotal,
+    },
+    pagination: {
+      page: safePage,
+      limit,
+      total: historyTotal,
+      totalPages,
+      hasMore: safePage < totalPages,
+    },
+  });
 };
 
 // POST /menu/:restaurantId/orders — customer places order (accepts numeric ID or slug)
 const placeOrder: RequestHandler = async (req, res) => {
-  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId), {
+    includeInactive: true,
+  });
   if (!restaurant) {
     res.status(404).json({ error: "Restaurant not found" });
     return;
@@ -355,38 +756,38 @@ const placeOrder: RequestHandler = async (req, res) => {
     return;
   }
 
-  // ── Subscription / quota checks ────────────────────────────────────────────
-  if (!restaurant.isActive || restaurant.subscriptionStatus === "suspended") {
-    res.status(403).json({ error: "This restaurant is not currently accepting orders." });
-    return;
-  }
-
+  // ── Unified subscription / approval / active eligibility checks (Decisions 5 & 7) ─
   const now = new Date();
-
-  // Check expiry (only if a plan has been purchased)
-  if (restaurant.customerLimit > 0 && restaurant.subscriptionExpiresAt && restaurant.subscriptionExpiresAt < now) {
-    await db.update(restaurants)
-      .set({ subscriptionStatus: "exhausted" })
-      .where(eq(restaurants.id, restaurantId));
-    await db.insert(notifications).values({
-      restaurantId,
-      title: "Subscription Expired",
-      message: "Your 30-day subscription period has ended. Please purchase a new plan to continue accepting orders.",
-      type: "warning",
-    });
-    res.status(403).json({ error: "This restaurant's subscription has expired. Please contact the restaurant." });
-    return;
-  }
-
-  // Check quota exhausted
-  if (restaurant.subscriptionStatus === "exhausted" ||
-    (restaurant.customerLimit > 0 && restaurant.customersUsed >= restaurant.customerLimit)) {
-    if (restaurant.subscriptionStatus !== "exhausted") {
+  const eligibility = evaluateRestaurantEligibility(restaurant, now);
+  if (!eligibility.eligible) {
+    if (
+      eligibility.reason === "expired" &&
+      restaurant.customerLimit > 0 &&
+      restaurant.subscriptionStatus === "active"
+    ) {
+      await db.update(restaurants)
+        .set({ subscriptionStatus: "exhausted" })
+        .where(eq(restaurants.id, restaurantId));
+      await db.insert(notifications).values({
+        restaurantId,
+        title: "Subscription Expired",
+        message: "Your 30-day subscription period has ended. Please purchase a new plan to continue accepting orders.",
+        type: "warning",
+      });
+    } else if (
+      eligibility.reason === "exhausted" &&
+      restaurant.subscriptionStatus !== "exhausted" &&
+      restaurant.customerLimit > 0
+    ) {
       await db.update(restaurants)
         .set({ subscriptionStatus: "exhausted" })
         .where(eq(restaurants.id, restaurantId));
     }
-    res.status(403).json({ error: "This restaurant's order quota is exhausted. Please contact the restaurant." });
+    res.status(403).json({
+      error: eligibility.message ?? "This restaurant is not currently accepting orders.",
+      code: "RESTAURANT_UNAVAILABLE",
+      reason: eligibility.reason,
+    });
     return;
   }
   // ─────────────────────────────────────────────────────────────────────────
@@ -1139,6 +1540,8 @@ const getSessionStatus: RequestHandler = async (req, res) => {
 
   const rawPhone = String(req.query["phone"] ?? "").trim();
   const rawTableNumber = String(req.query["tableNumber"] ?? "").trim();
+  const rawTableId = String(req.query["tableId"] ?? "").trim();
+  const parsedTableId = /^\d+$/.test(rawTableId) ? parseInt(rawTableId, 10) : null;
 
   // ── RULE 4 (read-only): Bill lock — phone has an unpaid bill ──────────────
   if (rawPhone) {
@@ -1175,26 +1578,79 @@ const getSessionStatus: RequestHandler = async (req, res) => {
     }
   }
 
-  // ── RULE 3 (read-only): Table occupation — active session, different phone ─
-  if (rawTableNumber) {
+  // ── RULE 3 (read-only): Table occupation — open dine-in session, different phone ─
+  if (rawTableNumber || parsedTableId !== null) {
     const normalizedPhone = rawPhone ? normalizePhone(rawPhone) : null;
-    const [tableSession] = await db
-      .select({ id: tableSessions.id, customerPhone: tableSessions.customerPhone })
+    const candidateKeys = new Set<string>();
+
+    if (rawTableNumber) {
+      const parsed = parseNormalizedAreaTableKey(rawTableNumber);
+      if (parsed) candidateKeys.add(parsed.key);
+    }
+
+    let resolvedTableId: number | null = parsedTableId;
+    if (parsedTableId !== null) {
+      const [tbl] = await db
+        .select({
+          id: restaurantTables.id,
+          tableNumber: restaurantTables.tableNumber,
+          area: restaurantTables.area,
+        })
+        .from(restaurantTables)
+        .where(and(eq(restaurantTables.id, parsedTableId), eq(restaurantTables.restaurantId, restaurantId)))
+        .limit(1);
+
+      if (tbl) {
+        resolvedTableId = tbl.id;
+        const trimmedTable = tbl.tableNumber.trim().toLowerCase();
+        const trimmedArea = tbl.area?.trim().toLowerCase() ?? "";
+        candidateKeys.add(trimmedArea ? `${trimmedArea}::${trimmedTable}` : trimmedTable);
+      }
+    }
+
+    const openSessions = await db
+      .select({
+        id: tableSessions.id,
+        tableNumber: tableSessions.tableNumber,
+        customerPhone: tableSessions.customerPhone,
+      })
       .from(tableSessions)
       .where(
         and(
           eq(tableSessions.restaurantId, restaurantId),
-          eq(tableSessions.tableNumber, rawTableNumber),
           eq(tableSessions.sessionType, "dine_in"),
-          eq(tableSessions.status, "active"),
+          inArray(tableSessions.status, [...OPEN_DINE_IN_SESSION_STATUSES]),
         ),
-      )
-      .limit(1);
+      );
+
+    let matchedSession = openSessions.find((s) => {
+      if (!s.tableNumber) return false;
+      const parsed = parseNormalizedAreaTableKey(s.tableNumber);
+      return parsed ? candidateKeys.has(parsed.key) : false;
+    });
+
+    if (!matchedSession && resolvedTableId !== null && openSessions.length > 0) {
+      const [orderOnTable] = await db
+        .select({ sessionId: orders.sessionId })
+        .from(orders)
+        .where(
+          and(
+            inArray(orders.sessionId, openSessions.map((s) => s.id)),
+            eq(orders.tableId, resolvedTableId),
+            ne(orders.status, "cancelled"),
+          ),
+        )
+        .limit(1);
+
+      if (orderOnTable?.sessionId !== null && orderOnTable?.sessionId !== undefined) {
+        matchedSession = openSessions.find((s) => s.id === orderOnTable.sessionId);
+      }
+    }
 
     if (
-      tableSession &&
-      tableSession.customerPhone !== null &&
-      tableSession.customerPhone !== normalizedPhone
+      matchedSession &&
+      matchedSession.customerPhone !== null &&
+      matchedSession.customerPhone !== normalizedPhone
     ) {
       res.json({ locked: true, lockType: "table_occupied" });
       return;
@@ -1204,11 +1660,12 @@ const getSessionStatus: RequestHandler = async (req, res) => {
   res.json({ locked: false });
 };
 
+router.get("/menu/customer/orders/segmented", getCustomerOrdersSegmented);
+router.get("/menu/customer/orders", getCustomerOrders);
 router.get("/menu/:restaurantId", getPublicMenu);
 router.get("/menu/:restaurantId/session-status", getSessionStatus);
 router.get("/menu/:restaurantId/payment-qr", getPaymentQr);
 router.post("/menu/:restaurantId/razorpay-order", createRazorpayOrder);
-router.get("/menu/customer/orders", getCustomerOrders);
 router.post("/menu/:restaurantId/orders", placeOrder);
 router.get("/menu/:restaurantId/orders/:orderId", getOrderStatus);
 router.patch("/menu/:restaurantId/orders/:orderId/confirm-payment", confirmPayment);

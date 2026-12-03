@@ -113,9 +113,12 @@ const MOCK_API_RESPONSE = {
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 function mockFetchResolved() {
+  const jsonText = JSON.stringify(MOCK_API_RESPONSE);
   vi.mocked(fetch).mockResolvedValue({
     ok: true,
+    status: 200,
     json: () => Promise.resolve(MOCK_API_RESPONSE),
+    text: () => Promise.resolve(jsonText),
   } as unknown as Response);
 }
 

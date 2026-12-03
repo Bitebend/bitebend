@@ -63,6 +63,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { formatTableSessionCardLabel } from "@/lib/tableLabel";
 
 // ─── Status config ─────────────────────────────────────────────────────────────
 
@@ -2141,11 +2142,7 @@ export default function Dashboard() {
                                       </span>
                                     ) : (
                                       <span className="font-bold text-sm">
-                                        {(() => {
-                                          const { prefix, label } =
-                                            deriveSessionTableLabel(session);
-                                          return `${prefix} ${label}`;
-                                        })()}
+                                        {formatTableSessionCardLabel(session)}
                                       </span>
                                     )}
                                     {session.sessionType === "takeaway" &&

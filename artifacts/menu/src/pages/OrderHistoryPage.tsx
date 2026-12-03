@@ -1,20 +1,41 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useLocation } from "wouter";
+import { normalizeRestaurantParam } from "@workspace/url-utils";
 import {
-  ArrowLeft, ShoppingCart, Loader2, AlertCircle,
-  ShoppingBag, ChevronDown, ChevronUp, QrCode, Upload,
-  BadgeCheck, AlertTriangle, Home,
+  ArrowLeft,
+  ShoppingCart,
+  Loader2,
+  AlertCircle,
+  ShoppingBag,
+  ChevronDown,
+  ChevronUp,
+  QrCode,
+  Upload,
+  BadgeCheck,
+  AlertTriangle,
+  Home,
+  UtensilsCrossed,
+  Clock,
+  Receipt,
+  History,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { fetchWithTimeout, safeJson, extractApiError, TIMEOUTS } from "@/lib/net";
 import { PaymentBillView } from "./menu/PaymentBillView";
 import type { UploadStage } from "./menu/PaymentBillView";
 import type { RestaurantData, PlacedOrderItem, OrderType } from "./menu/types";
-import { lsGet } from "./menu/utils";
+import { lsGet, clearOrderContext } from "./menu/utils";
+import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
+import { useOptionalCustomerNavigation } from "@/context/CustomerNavigationContext";
 
 const rawBase: string = import.meta.env.VITE_API_URL ?? "";
 const BASE: string = rawBase.includes("api-server-production-78de.up.railway.app") ? "" : rawBase;
 const ACCEPTED_TYPES = ["image/jpeg", "image/jpg", "image/png"];
 const MAX_SIZE_BYTES = 10 * 1024 * 1024;
+const HISTORY_PAGE_SIZE = 20;
+
+export type OrderHistorySection = "current" | "recent" | "history";
 
 interface OrderItem {
   id: number;
@@ -33,16 +54,22 @@ interface SessionBill {
   status: string;
   generatedAt: string;
   sentAt: string | null;
+  verifiedAt?: string | null;
   allItems: Array<{ name: string; quantity: number; unitPrice: number; isVeg: boolean }>;
 }
 
-interface CustomerOrder {
+export interface CustomerOrder {
   id: number;
   restaurantId: number;
+  restaurantSlug?: string | null;
   restaurantName: string;
   customerName: string;
+  tableId?: number | null;
   tableNumber: string | null;
   sessionId: number | null;
+  sessionStatus?: string | null;
+  sessionType?: string | null;
+  sessionUpdatedAt?: string | null;
   status: string;
   paymentStatus: string;
   paymentVerificationStatus: string | null;
@@ -51,6 +78,11 @@ interface CustomerOrder {
   tax: number;
   total: number;
   createdAt: string;
+  updatedAt?: string;
+  paidAt?: string | null;
+  verifiedAt?: string | null;
+  classification?: "current" | "completed" | "cancelled_or_failed";
+  completedAt?: string | null;
   items: OrderItem[];
   restaurantUpiId: string | null;
   restaurantUpiName: string | null;
@@ -60,6 +92,141 @@ interface CustomerOrder {
   restaurantExtractedMerchantName: string | null;
   restaurantSeatingLabel: string | null;
   sessionBill: SessionBill | null;
+}
+
+export interface SegmentedOrdersResponse {
+  currentOrders: CustomerOrder[];
+  recentOrders: CustomerOrder[];
+  historyOrders: CustomerOrder[];
+  counts: {
+    current: number;
+    recent: number;
+    historyTotal: number;
+  };
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    hasMore: boolean;
+  };
+}
+
+const EMPTY_SEGMENTED_RESPONSE: SegmentedOrdersResponse = {
+  currentOrders: [],
+  recentOrders: [],
+  historyOrders: [],
+  counts: { current: 0, recent: 0, historyTotal: 0 },
+  pagination: { page: 1, limit: HISTORY_PAGE_SIZE, total: 0, totalPages: 1, hasMore: false },
+};
+
+export function classifyCustomerOrderClient(
+  order: Pick<CustomerOrder, "status" | "paymentStatus" | "sessionId" | "sessionStatus" | "sessionBill">,
+): "current" | "completed" | "cancelled_or_failed" {
+  if (order.status === "cancelled" || order.status === "payment_failed") {
+    return "cancelled_or_failed";
+  }
+  if (order.sessionId !== null) {
+    if (
+      order.sessionStatus === "closed" ||
+      order.sessionStatus === "paid" ||
+      order.sessionBill?.status === "paid"
+    ) {
+      return "completed";
+    }
+    return "current";
+  }
+  if (order.status === "completed" && order.paymentStatus === "paid") {
+    return "completed";
+  }
+  return "current";
+}
+
+function getClientCompletionTimeMs(order: CustomerOrder): number {
+  const candidates = [
+    order.completedAt,
+    order.sessionBill?.verifiedAt,
+    order.paidAt,
+    order.verifiedAt,
+    order.sessionUpdatedAt,
+    order.updatedAt,
+    order.createdAt,
+  ];
+  for (const val of candidates) {
+    if (!val) continue;
+    const ms = Date.parse(val);
+    if (!Number.isNaN(ms)) return ms;
+  }
+  return 0;
+}
+
+function normalizeOrdersPayload(
+  raw: SegmentedOrdersResponse | CustomerOrder[],
+  requestedPage: number,
+): SegmentedOrdersResponse {
+  if (!Array.isArray(raw)) {
+    return raw;
+  }
+  const currentOrders: CustomerOrder[] = [];
+  const completedOrders: CustomerOrder[] = [];
+
+  for (const order of raw) {
+    const cls = order.classification ?? classifyCustomerOrderClient(order);
+    if (cls === "current") {
+      currentOrders.push(order);
+    } else if (cls === "completed") {
+      completedOrders.push(order);
+    }
+  }
+
+  completedOrders.sort((a, b) => {
+    const diff = getClientCompletionTimeMs(b) - getClientCompletionTimeMs(a);
+    if (diff !== 0) return diff;
+    return b.id - a.id;
+  });
+
+  const recentOrders = completedOrders.slice(0, 10);
+  const total = raw.length;
+  const totalPages = Math.max(1, Math.ceil(total / HISTORY_PAGE_SIZE));
+  const safePage = Math.min(Math.max(1, requestedPage), totalPages);
+  const start = (safePage - 1) * HISTORY_PAGE_SIZE;
+  const historyOrders = raw.slice(start, start + HISTORY_PAGE_SIZE);
+
+  return {
+    currentOrders,
+    recentOrders,
+    historyOrders,
+    counts: {
+      current: currentOrders.length,
+      recent: recentOrders.length,
+      historyTotal: total,
+    },
+    pagination: {
+      page: safePage,
+      limit: HISTORY_PAGE_SIZE,
+      total,
+      totalPages,
+      hasMore: safePage < totalPages,
+    },
+  };
+}
+
+export function resolveOrderMenuUrl(
+  order: Pick<CustomerOrder, "restaurantSlug" | "tableId" | "tableNumber" | "sessionStatus">,
+): string {
+  const slug = order.restaurantSlug?.trim();
+  if (!slug) return "/";
+  const encodedSlug = encodeURIComponent(slug);
+  if (order.sessionStatus === "active") {
+    if (order.tableId && order.tableNumber) {
+      return `/menu/${encodedSlug}/table/${encodeURIComponent(String(order.tableId))}?view=menu&mode=dine_in`;
+    }
+    if (!order.tableNumber) {
+      return `/menu/${encodedSlug}?view=menu&mode=take_away`;
+    }
+    return `/menu/${encodedSlug}?view=menu&mode=dine_in`;
+  }
+  return `/menu/${encodedSlug}`;
 }
 
 interface ProofResult {
@@ -73,6 +240,8 @@ interface ProofResult {
 
 const C = {
   orange: "#ea580c",
+  orangeBg: "#fff7ed",
+  orangeBorder: "#fed7aa",
   bg: "#faf9f6",
   card: "#ffffff",
   border: "#ede8e3",
@@ -120,10 +289,10 @@ interface OrderCardProps {
   expanded: boolean;
   onToggle: () => void;
   onRefresh: () => void;
+  onViewMenu: () => void;
 }
 
-function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
-  // ── All hooks before any conditional return ───────────────────────────────
+function OrderCard({ order, expanded, onToggle, onRefresh, onViewMenu }: OrderCardProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
 
@@ -133,7 +302,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
 
-  // Revoke blob URL once proof result arrives
   useEffect(() => {
     if (proofResult && previewUrl) {
       URL.revokeObjectURL(previewUrl);
@@ -141,16 +309,12 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
     }
   }, [proofResult, previewUrl]);
 
-  // Cleanup on unmount
   useEffect(() => {
     const url = previewUrl;
     return () => { if (url) URL.revokeObjectURL(url); };
   }, [previewUrl]);
 
-  // ── Payment recovery conditions ───────────────────────────────────────────
-  // "View Bill" is available whenever the restaurant has generated a session bill.
   const canViewBill = !!order.sessionBill;
-  // Legacy path: show payment QR for UPI orders without a session bill (old orders).
   const canViewPaymentQr = !order.sessionBill && order.paymentMethod === "upi" && order.paymentStatus !== "paid";
   const canUploadScreenshot =
     order.paymentMethod === "upi" &&
@@ -158,12 +322,14 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
     order.paymentVerificationStatus !== "approved" &&
     order.sessionBill?.status !== "paid";
 
+  const isPaymentRejected =
+    order.paymentVerificationStatus === "rejected" ||
+    (order.sessionBill?.status === "sent" && Boolean(order.sessionBill?.verifiedAt));
+
   const isUploading = uploadStage !== "idle";
 
-  // ── Upload handler (mirrors MenuPage.handleUploadProof exactly) ───────────
   const handleUploadProof = useCallback(async (file: File, forceReplace = false) => {
     setUploadStage("uploading");
-    // 60-second timeout — covers large screenshots on slow mobile connections
     try {
       const base64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -217,7 +383,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
     void handleUploadProof(file, forceReplace);
   };
 
-  // ── Construct RestaurantData for PaymentBillView ───────────────────────────
   const restaurantForBill: RestaurantData = {
     id: order.restaurantId,
     name: order.restaurantName,
@@ -237,8 +402,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
     seatingLabel: order.restaurantSeatingLabel,
   };
 
-  // When a session bill exists use its full item list + aggregated total;
-  // otherwise fall back to this order's own items (legacy / no-bill path).
   const billItems: PlacedOrderItem[] = order.sessionBill
     ? order.sessionBill.allItems.map((i) => ({
         name: i.name,
@@ -255,10 +418,8 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
 
   const billTotal = order.sessionBill ? order.sessionBill.total : order.total;
   const billReadOnly = order.sessionBill?.status === "paid";
-
   const inferredOrderType: OrderType = order.tableNumber ? "dine_in" : "take_away";
 
-  // ── Payment bill overlay — rendered after all hooks ───────────────────────
   if (showBill) {
     return (
       <div style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0, zIndex: 100 }}>
@@ -283,9 +444,9 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
     );
   }
 
-  // ── Normal order card ─────────────────────────────────────────────────────
   const { label: statusText, color: statusColor, bg: statusBg } = statusInfo(order.status);
-  const date = new Date(order.createdAt).toLocaleDateString("en-IN", {
+  const displayTimestamp = order.completedAt ?? order.createdAt;
+  const date = new Date(displayTimestamp).toLocaleDateString("en-IN", {
     day: "numeric", month: "short", year: "numeric",
     hour: "2-digit", minute: "2-digit", hour12: true,
   });
@@ -309,9 +470,9 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
           border: "none",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
           <span style={{ fontWeight: 700, fontSize: "14px", color: C.ink }}>{order.restaurantName}</span>
-          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
             <span style={{
               fontSize: "11px", fontWeight: 700, padding: "2px 8px", borderRadius: "20px",
               color: statusColor, backgroundColor: statusBg,
@@ -354,6 +515,14 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
               {order.tableNumber}
             </span>
           )}
+          {isPaymentRejected && (
+            <span style={{
+              fontSize: "11px", padding: "2px 8px", borderRadius: "20px",
+              color: C.red, backgroundColor: "#fef2f2", fontWeight: 700,
+            }}>
+              Payment Rejected
+            </span>
+          )}
         </div>
       </button>
 
@@ -363,8 +532,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
           padding: "12px 16px",
           backgroundColor: "#faf9f6",
         }}>
-
-          {/* ── Item list ──────────────────────────────────────── */}
           <div style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "12px" }}>
             {order.items.map((item) => (
               <div key={item.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
@@ -384,7 +551,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
             ))}
           </div>
 
-          {/* ── Totals ─────────────────────────────────────────── */}
           <div style={{ borderTop: `1px solid ${C.border}`, paddingTop: "8px", display: "flex", flexDirection: "column", gap: "4px" }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: C.muted }}>
               <span>Subtotal</span>
@@ -402,8 +568,7 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
             </div>
           </div>
 
-          {/* ── Rejection alert ─────────────────────────────────── */}
-          {order.paymentVerificationStatus === "rejected" && (
+          {isPaymentRejected && (
             <div style={{
               marginTop: "10px",
               backgroundColor: "#fef2f2",
@@ -416,16 +581,13 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
             }}>
               <AlertCircle style={{ width: "14px", height: "14px", color: C.red, flexShrink: 0, marginTop: "1px" }} />
               <p style={{ fontSize: "12px", color: "#b91c1c", lineHeight: "1.5", margin: 0 }}>
-                Payment proof could not be verified. Please show payment confirmation to restaurant staff.
+                Payment proof could not be verified. Please upload a valid payment screenshot or show confirmation to restaurant staff.
               </p>
             </div>
           )}
 
-          {/* ── Payment recovery actions ────────────────────────── */}
           {(canViewBill || canViewPaymentQr || canUploadScreenshot) && (
             <div style={{ marginTop: "12px", display: "flex", flexDirection: "column", gap: "8px" }}>
-
-              {/* View Bill — opens PaymentBillView with the full session bill */}
               {canViewBill && (
                 <button
                   type="button"
@@ -445,7 +607,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
                 </button>
               )}
 
-              {/* View Payment QR — legacy path for orders without a session bill */}
               {canViewPaymentQr && (
                 <button
                   type="button"
@@ -465,7 +626,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
                 </button>
               )}
 
-              {/* Upload screenshot — only when not already uploaded this session */}
               {canUploadScreenshot && !proofResult && (
                 <>
                   {previewUrl && (
@@ -511,7 +671,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
                 </>
               )}
 
-              {/* Screenshot already submitted — offer replace */}
               {proofResult?.alreadyHasScreenshot && (
                 <>
                   <div style={{
@@ -550,7 +709,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
                 </>
               )}
 
-              {/* Upload result */}
               {proofResult && !proofResult.alreadyHasScreenshot && !proofResult.error && (
                 <div style={{
                   padding: "10px 12px", borderRadius: "8px",
@@ -569,7 +727,6 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
                 </div>
               )}
 
-              {/* Upload error */}
               {proofResult?.error && (
                 <div style={{
                   padding: "10px 12px", borderRadius: "8px",
@@ -579,20 +736,68 @@ function OrderCard({ order, expanded, onToggle, onRefresh }: OrderCardProps) {
                   {proofResult.error}
                 </div>
               )}
-
             </div>
           )}
+        </div>
+      )}
 
+      {order.restaurantSlug?.trim() && (
+        <div style={{
+          borderTop: `1px solid ${C.border}`,
+          padding: "10px 16px",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "flex-end",
+          backgroundColor: C.card,
+        }}>
+          <button
+            type="button"
+            onClick={onViewMenu}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
+              padding: "6px 12px",
+              borderRadius: "10px",
+              border: `1px solid ${C.border}`,
+              backgroundColor: C.mutedBg,
+              color: C.ink,
+              fontSize: "12px",
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            <UtensilsCrossed style={{ width: "13px", height: "13px", color: C.orange }} />
+            <span>View Menu</span>
+          </button>
         </div>
       )}
     </div>
   );
 }
 
-export default function OrderHistoryPage() {
-  const [, navigate] = useLocation();
+interface OrderHistoryPageProps {
+  routeSection?: OrderHistorySection;
+}
+
+export default function OrderHistoryPage({ routeSection }: OrderHistoryPageProps) {
+  const [location, navigate] = useLocation();
+  const nav = useOptionalCustomerNavigation();
+  const setOrderLookupPhone = nav?.setOrderLookupPhone;
+  const setOrderLookupCache = nav?.setOrderLookupCache;
+  const cachedLookup = nav?.orderLookupCache ?? null;
+  const [historyTick, setHistoryTick] = useState(0);
+
+  useEffect(() => {
+    const onPop = () => setHistoryTick((t) => t + 1);
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
   const backUrl = useMemo(() => {
-    const sp = new URLSearchParams(window.location.search);
+    const qIdx = location.indexOf("?");
+    const search = qIdx !== -1 ? location.slice(qIdx) : window.location.search;
+    const sp = new URLSearchParams(search);
     const rid = sp.get("rid");
     const tid = sp.get("tid");
     const mode = sp.get("mode");
@@ -604,23 +809,50 @@ export default function OrderHistoryPage() {
     return tid
       ? `/menu/${encodeURIComponent(rid)}/table/${encodeURIComponent(tid)}${qs}`
       : `/menu/${encodeURIComponent(rid)}${qs}`;
-  }, []);
+    // historyTick keeps search reactive on popstate
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location, historyTick]);
 
-  const [inputPhone, setInputPhone] = useState(() => lsGet("ts_phone") ?? "");
-  const [orders, setOrders] = useState<CustomerOrder[]>([]);
+  const [activeSection, setActiveSection] = useState<OrderHistorySection>(() => {
+    if (routeSection) return routeSection;
+    if (cachedLookup?.segmented) {
+      if (cachedLookup.segmented.currentOrders.length > 0) return "current";
+      if (cachedLookup.segmented.recentOrders.length > 0) return "recent";
+      if (cachedLookup.segmented.counts.historyTotal > 0) return "history";
+    }
+    return "current";
+  });
+  const autoPickedMyOrdersSectionRef = useRef(Boolean(routeSection || cachedLookup));
+
+  useEffect(() => {
+    if (routeSection) {
+      setActiveSection(routeSection);
+      autoPickedMyOrdersSectionRef.current = true;
+    }
+  }, [routeSection]);
+
+  const [inputPhone, setInputPhone] = useState(
+    () => nav?.orderLookupPhone ?? lsGet("ts_phone") ?? "",
+  );
+  const [segmented, setSegmented] = useState<SegmentedOrdersResponse>(
+    () => cachedLookup?.segmented ?? EMPTY_SEGMENTED_RESPONSE,
+  );
+  const [historyPage, setHistoryPage] = useState(
+    () => cachedLookup?.historyPage ?? 1,
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expandedId, setExpandedId] = useState<number | null>(null);
-  const [searched, setSearched] = useState(false);
+  const [searched, setSearched] = useState(() => Boolean(cachedLookup));
 
-  const fetchOrders = useCallback(async (phone: string) => {
-    if (!phone.trim()) return;
+  const fetchOrders = useCallback(async (phone: string, page = 1) => {
+    const trimmed = phone.trim();
+    if (!trimmed) return;
     setLoading(true);
     setError("");
-    // 10-second timeout — prevents loading=true getting permanently stuck if server hangs
     try {
       const res = await fetchWithTimeout(
-        `${BASE}/api/menu/customer/orders?phone=${encodeURIComponent(phone.trim())}`,
+        `${BASE}/api/menu/customer/orders/segmented?phone=${encodeURIComponent(trimmed)}&page=${page}&limit=${HISTORY_PAGE_SIZE}`,
         {},
         TIMEOUTS.DEFAULT,
       );
@@ -628,9 +860,28 @@ export default function OrderHistoryPage() {
         const errMsg = await extractApiError(res, "Failed to fetch orders");
         throw new Error(errMsg);
       }
-      const data = await safeJson<CustomerOrder[]>(res);
-      setOrders(data);
+      const rawData = await safeJson<SegmentedOrdersResponse | CustomerOrder[]>(res);
+      const normalized = normalizeOrdersPayload(rawData, page);
+      setSegmented(normalized);
+      setHistoryPage(normalized.pagination.page);
       setSearched(true);
+      setOrderLookupPhone?.(trimmed);
+      setOrderLookupCache?.({
+        phone: trimmed,
+        historyPage: normalized.pagination.page,
+        segmented: normalized,
+      });
+
+      if (!routeSection && !autoPickedMyOrdersSectionRef.current) {
+        autoPickedMyOrdersSectionRef.current = true;
+        if (normalized.currentOrders.length > 0) {
+          setActiveSection("current");
+        } else if (normalized.recentOrders.length > 0) {
+          setActiveSection("recent");
+        } else if (normalized.counts.historyTotal > 0) {
+          setActiveSection("history");
+        }
+      }
     } catch (err) {
       const msg =
         err instanceof Error && err.name === "AbortError"
@@ -640,30 +891,81 @@ export default function OrderHistoryPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [routeSection, setOrderLookupPhone, setOrderLookupCache]);
 
   useEffect(() => {
+    if (cachedLookup) {
+      return;
+    }
     const saved = lsGet("ts_phone");
     if (saved) {
-      fetchOrders(saved);
+      void fetchOrders(saved, 1);
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSearch = (e: React.FormEvent) => {
     e.preventDefault();
-    fetchOrders(inputPhone);
+    autoPickedMyOrdersSectionRef.current = Boolean(routeSection);
+    setHistoryPage(1);
+    void fetchOrders(inputPhone, 1);
   };
 
   const handleRefresh = useCallback(() => {
-    const phone = lsGet("ts_phone") || inputPhone;
-    if (phone) fetchOrders(phone);
-  }, [fetchOrders, inputPhone]);
+    const phone =
+      inputPhone.trim().length >= 10
+        ? inputPhone.trim()
+        : cachedLookup?.phone || lsGet("ts_phone") || inputPhone.trim();
+    if (phone) void fetchOrders(phone, historyPage);
+  }, [fetchOrders, inputPhone, historyPage, cachedLookup?.phone]);
+
+  const handlePageChange = (nextPage: number) => {
+    const phone =
+      inputPhone.trim().length >= 10
+        ? inputPhone.trim()
+        : cachedLookup?.phone || lsGet("ts_phone") || inputPhone.trim();
+    if (!phone || loading) return;
+    setExpandedId(null);
+    void fetchOrders(phone, nextPage);
+  };
+
+  const handleSelectSection = (section: OrderHistorySection) => {
+    setActiveSection(section);
+    setExpandedId(null);
+    const routeBySection: Record<OrderHistorySection, string> = {
+      current: "/current-orders",
+      recent: "/recent-orders",
+      history: "/order-history",
+    };
+    const cleanLoc = location.split("?")[0];
+    if (cleanLoc !== "/my-orders" && cleanLoc !== routeBySection[section]) {
+      navigate(routeBySection[section]);
+    }
+  };
+
+  const visibleOrders =
+    activeSection === "current"
+      ? segmented.currentOrders
+      : activeSection === "recent"
+      ? segmented.recentOrders
+      : segmented.historyOrders;
+
+  const pageHeading =
+    activeSection === "current"
+      ? "Current Orders"
+      : activeSection === "recent"
+      ? "Recent Orders"
+      : "Order History";
+
+  const emptyMessage =
+    activeSection === "current"
+      ? "You have no active orders or open bills right now."
+      : activeSection === "recent"
+      ? "No completed orders found yet."
+      : "No orders found for this number.";
 
   return (
     <div style={{ minHeight: "100dvh", backgroundColor: C.bg }}>
-
-      {/* ── Sticky header ──────────────────────────────────────── */}
       <div style={{
         position: "sticky", top: 0, zIndex: 20,
         backgroundColor: C.card,
@@ -671,10 +973,11 @@ export default function OrderHistoryPage() {
         paddingTop: "env(safe-area-inset-top, 0px)",
       }}>
         <div style={{ height: "56px", padding: "0 16px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
-          {/* Left navigation controls: View Menu + Home */}
           <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
+            <SidebarMenuButton />
+
             <button
-              onClick={() => backUrl ? navigate(backUrl) : window.history.back()}
+              onClick={() => navigate(backUrl ?? "/")}
               aria-label="View Menu"
               title="View Menu"
               style={{
@@ -723,20 +1026,21 @@ export default function OrderHistoryPage() {
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
-            <h1 style={{ fontWeight: 700, fontSize: "16px", color: C.ink, margin: 0 }}>My Orders</h1>
-            <ShoppingCart style={{ width: "18px", height: "18px", color: C.muted }} />
+            <h1 style={{ fontWeight: 700, fontSize: "15px", color: C.ink, margin: 0 }}>
+              {pageHeading}
+            </h1>
+            <ShoppingCart style={{ width: "17px", height: "17px", color: C.muted }} />
           </div>
         </div>
       </div>
 
-      <div style={{ padding: "16px", maxWidth: "512px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "14px" }}>
-
-        {/* ── Phone lookup ──────────────────────────────────────── */}
+      <div style={{ padding: "16px", maxWidth: "540px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "14px" }}>
+        {/* Phone lookup (manual 10-digit WhatsApp lookup preserved per Decision 4) */}
         <div style={{
           backgroundColor: C.card, borderRadius: "16px",
           border: `1px solid ${C.border}`, padding: "16px",
         }}>
-          <p style={{ fontSize: "13px", fontWeight: 600, color: C.ink, marginBottom: "10px" }}>
+          <p style={{ fontSize: "13px", fontWeight: 600, color: C.ink, marginBottom: "10px", marginTop: 0 }}>
             Enter your WhatsApp number to view your orders
           </p>
           <form onSubmit={handleSearch} style={{ display: "flex", gap: "8px" }}>
@@ -746,7 +1050,11 @@ export default function OrderHistoryPage() {
               maxLength={10}
               placeholder="10-digit number"
               value={inputPhone}
-              onChange={(e) => setInputPhone(e.target.value.replace(/\D/g, "").slice(0, 10))}
+              onChange={(e) => {
+                const nextPhone = e.target.value.replace(/\D/g, "").slice(0, 10);
+                setInputPhone(nextPhone);
+                setOrderLookupPhone?.(nextPhone);
+              }}
               style={{
                 flex: 1, height: "40px",
                 paddingLeft: "12px", paddingRight: "12px",
@@ -775,14 +1083,76 @@ export default function OrderHistoryPage() {
           </form>
         </div>
 
-        {/* ── Loading ───────────────────────────────────────────── */}
+        {/* Section Tabs */}
+        <div
+          role="tablist"
+          aria-label="Order sections"
+          style={{
+            display: "flex",
+            gap: "6px",
+            backgroundColor: C.mutedBg,
+            padding: "4px",
+            borderRadius: "14px",
+            border: `1px solid ${C.border}`,
+          }}
+        >
+          {(
+            [
+              { key: "current", label: "Current", count: segmented.counts.current, Icon: Clock },
+              { key: "recent", label: "Recent (10)", count: segmented.counts.recent, Icon: Receipt },
+              { key: "history", label: "History", count: segmented.counts.historyTotal, Icon: History },
+            ] as const
+          ).map(({ key, label, count, Icon }) => {
+            const active = activeSection === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => handleSelectSection(key)}
+                style={{
+                  flex: 1,
+                  height: "36px",
+                  borderRadius: "10px",
+                  border: active ? `1px solid ${C.orangeBorder}` : "1px solid transparent",
+                  backgroundColor: active ? C.card : "transparent",
+                  color: active ? C.orange : C.muted,
+                  fontSize: "12px",
+                  fontWeight: 700,
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "5px",
+                  cursor: "pointer",
+                }}
+              >
+                <Icon style={{ width: "13px", height: "13px" }} />
+                <span>{label}</span>
+                {searched && (
+                  <span
+                    style={{
+                      fontSize: "11px",
+                      padding: "1px 6px",
+                      borderRadius: "10px",
+                      backgroundColor: active ? C.orangeBg : "rgba(0,0,0,0.06)",
+                      color: active ? C.orange : C.muted,
+                    }}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
         {loading && (
           <div style={{ display: "flex", justifyContent: "center", padding: "32px 0" }}>
             <Loader2 style={{ width: "28px", height: "28px", color: C.orange }} />
           </div>
         )}
 
-        {/* ── Error ─────────────────────────────────────────────── */}
         {error && !loading && (
           <div style={{
             backgroundColor: "#fef2f2", border: "1px solid #fecaca",
@@ -795,8 +1165,7 @@ export default function OrderHistoryPage() {
           </div>
         )}
 
-        {/* ── Empty state ───────────────────────────────────────── */}
-        {!loading && searched && orders.length === 0 && !error && (
+        {!loading && searched && visibleOrders.length === 0 && !error && (
           <div style={{
             backgroundColor: C.card, borderRadius: "16px",
             border: `1px solid ${C.border}`,
@@ -804,20 +1173,91 @@ export default function OrderHistoryPage() {
           }}>
             <ShoppingBag style={{ width: "40px", height: "40px", color: C.muted, margin: "0 auto 12px" }} />
             <p style={{ fontWeight: 700, fontSize: "15px", color: C.ink, marginBottom: "4px" }}>No orders found</p>
-            <p style={{ fontSize: "13px", color: C.muted }}>No orders found for this number.</p>
+            <p style={{ fontSize: "13px", color: C.muted }}>{emptyMessage}</p>
           </div>
         )}
 
-        {/* ── Order cards ───────────────────────────────────────── */}
-        {!loading && orders.map((order) => (
+        {!loading && visibleOrders.map((order) => (
           <OrderCard
             key={order.id}
             order={order}
             expanded={expandedId === order.id}
             onToggle={() => setExpandedId(expandedId === order.id ? null : order.id)}
             onRefresh={handleRefresh}
+            onViewMenu={() => {
+              if (order.sessionStatus !== "active" && order.restaurantSlug?.trim()) {
+                clearOrderContext(normalizeRestaurantParam(order.restaurantSlug));
+              }
+              navigate(resolveOrderMenuUrl(order));
+            }}
           />
         ))}
+
+        {/* Pagination for Full Order History */}
+        {!loading &&
+          activeSection === "history" &&
+          segmented.pagination.totalPages > 1 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "12px",
+                backgroundColor: C.card,
+                border: `1px solid ${C.border}`,
+                borderRadius: "14px",
+                padding: "10px 14px",
+              }}
+            >
+              <button
+                type="button"
+                disabled={segmented.pagination.page <= 1}
+                onClick={() => handlePageChange(segmented.pagination.page - 1)}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                  padding: "6px 12px",
+                  borderRadius: "10px",
+                  border: `1px solid ${C.border}`,
+                  backgroundColor: segmented.pagination.page <= 1 ? C.bg : C.mutedBg,
+                  color: segmented.pagination.page <= 1 ? "#9ca3af" : C.ink,
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: segmented.pagination.page <= 1 ? "not-allowed" : "pointer",
+                }}
+              >
+                <ChevronLeft style={{ width: "14px", height: "14px" }} />
+                <span>Previous</span>
+              </button>
+
+              <span style={{ fontSize: "12px", fontWeight: 600, color: C.muted }}>
+                Page {segmented.pagination.page} of {segmented.pagination.totalPages} ({segmented.pagination.total})
+              </span>
+
+              <button
+                type="button"
+                disabled={!segmented.pagination.hasMore}
+                onClick={() => handlePageChange(segmented.pagination.page + 1)}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "4px",
+                  padding: "6px 12px",
+                  borderRadius: "10px",
+                  border: `1px solid ${C.border}`,
+                  backgroundColor: !segmented.pagination.hasMore ? C.bg : C.mutedBg,
+                  color: !segmented.pagination.hasMore ? "#9ca3af" : C.ink,
+                  fontSize: "12px",
+                  fontWeight: 600,
+                  cursor: !segmented.pagination.hasMore ? "not-allowed" : "pointer",
+                }}
+              >
+                <span>Next</span>
+                <ChevronRight style={{ width: "14px", height: "14px" }} />
+              </button>
+            </div>
+          )}
       </div>
     </div>
   );

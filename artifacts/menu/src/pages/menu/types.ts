@@ -33,6 +33,9 @@ export interface RestaurantData {
   extractedUpiId: string | null;
   extractedMerchantName: string | null;
   seatingLabel: string | null;
+  orderingEligible?: boolean;
+  eligibilityReason?: string | null;
+  unavailableMessage?: string | null;
 }
 
 export interface TableData {

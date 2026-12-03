@@ -1,4 +1,4 @@
-import { createRequire } from "node:module";
+import nodeModule, { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build as esbuild } from "esbuild";
@@ -11,6 +11,19 @@ import { readFileSync, existsSync } from "node:fs";
 globalThis.require = createRequire(import.meta.url);
 
 const artifactDir = path.dirname(fileURLToPath(import.meta.url));
+const extraNodePaths = [
+  path.resolve(artifactDir, "node_modules"),
+  path.resolve(artifactDir, "..", "..", "node_modules"),
+];
+process.env.NODE_PATH = [
+  ...extraNodePaths,
+  ...(process.env.NODE_PATH ? process.env.NODE_PATH.split(path.delimiter) : []),
+]
+  .filter(Boolean)
+  .join(path.delimiter);
+if (typeof nodeModule._initPaths === "function") {
+  nodeModule._initPaths();
+}
 
 // ── Build metadata ────────────────────────────────────────────────────────────
 //
