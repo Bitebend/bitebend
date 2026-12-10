@@ -53,6 +53,10 @@ export interface SavedOrderContext {
   selectedArea: string | null;
   manualTableNumber: string;
   selectedTableId: number | null;
+  selectedFloorId?: number | null;
+  selectedRoomId?: number | null;
+  selectedRoomNumber?: string;
+  selectedFloorName?: string;
   sourceUrlTableId?: number | null;
   lastView?: "landing" | "menu";
 }
@@ -63,12 +67,21 @@ export function getSavedOrderContext(restaurantParam: string): SavedOrderContext
     const raw = sessionStorage?.getItem(`bb_order_ctx_${restaurantParam}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && (parsed.orderType === "dine_in" || parsed.orderType === "take_away")) {
+    if (
+      parsed &&
+      (parsed.orderType === "dine_in" ||
+        parsed.orderType === "take_away" ||
+        parsed.orderType === "room_service")
+    ) {
       return {
         orderType: parsed.orderType,
         selectedArea: typeof parsed.selectedArea === "string" ? parsed.selectedArea : null,
         manualTableNumber: typeof parsed.manualTableNumber === "string" ? parsed.manualTableNumber : "",
         selectedTableId: typeof parsed.selectedTableId === "number" ? parsed.selectedTableId : null,
+        selectedFloorId: typeof parsed.selectedFloorId === "number" ? parsed.selectedFloorId : null,
+        selectedRoomId: typeof parsed.selectedRoomId === "number" ? parsed.selectedRoomId : null,
+        selectedRoomNumber: typeof parsed.selectedRoomNumber === "string" ? parsed.selectedRoomNumber : "",
+        selectedFloorName: typeof parsed.selectedFloorName === "string" ? parsed.selectedFloorName : "",
         sourceUrlTableId:
           typeof parsed.sourceUrlTableId === "number"
             ? parsed.sourceUrlTableId
@@ -103,6 +116,36 @@ export function clearOrderContext(restaurantParam: string): void {
   } catch {
     /* ignore */
   }
+}
+
+export function toTenDigitIndianPhone(raw: string): string {
+  const digits = raw.replace(/\D/g, "").replace(/^0+/, "");
+  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
+  if (digits.length === 10) return digits;
+  return digits.slice(-10);
+}
+
+export function formatHotelRoomLabel(
+  roomNumber?: string | null,
+  floorName?: string | null,
+): string {
+  const room = roomNumber?.trim();
+  const floor = floorName?.trim();
+  if (room && floor) return `Room Service · ${floor} · Room ${room}`;
+  if (room) return `Room Service · Room ${room}`;
+  return "Room Service";
+}
+
+export function getHotelPhoneToken(restaurantId: number): string {
+  return ssGet(`bb_hotel_phone_token_${restaurantId}`);
+}
+
+export function saveHotelPhoneToken(restaurantId: number, token: string): void {
+  ssSet(`bb_hotel_phone_token_${restaurantId}`, token);
+}
+
+export function clearHotelPhoneToken(restaurantId: number): void {
+  ssRemove(`bb_hotel_phone_token_${restaurantId}`);
 }
 
 // ── UPI Text Sanitizer ────────────────────────────────────────────────────────

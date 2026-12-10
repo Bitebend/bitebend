@@ -118,6 +118,13 @@ export const STARTUP_REQUIRED_TABLES = [
   "restaurant_profile_pins",
   "profile_pin_otp_challenges",
   "owner_security_audit_logs",
+  "hotel_floors",
+  "hotel_rooms",
+  "hotel_stay_sessions",
+  "hotel_stay_activity_logs",
+  "customer_phone_otp_challenges",
+  "hotel_checkout_settlements",
+  "hotel_checkout_settlement_items",
 ] as const;
 
 async function initializeStartupServices(): Promise<void> {

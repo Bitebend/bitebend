@@ -16,10 +16,13 @@ import {
   sessionActivityLogs,
   orderActivityLogs,
   paymentScreenshotInbox,
+  hotelStaySessions,
+  hotelCheckoutSettlements,
 } from "@workspace/db";
-import { eq, and, gte, lte, sql, desc, inArray, ne, gt, isNull, or } from "drizzle-orm";
+import { eq, and, asc, gte, lte, sql, desc, inArray, ne, gt, isNull, isNotNull, notInArray, or } from "drizzle-orm";
 import { requireOwner } from "../middlewares/auth";
 import { requireProfilePinUnlock } from "../middlewares/requireProfilePinUnlock";
+import { maskPhone } from "../lib/profilePinCrypto";
 import { logger } from "../lib/logger";
 import QRCode from "qrcode";
 import bcrypt from "bcryptjs";
@@ -41,6 +44,7 @@ import {
   type BillResult,
 } from "../lib/billService";
 import { getWhatsAppBridgeConfig } from "../lib/whatsappConfig";
+import { reconcileOperationalStayDineInVisit } from "../lib/hotelService";
 
 function getBridgeSettings() {
   return getWhatsAppBridgeConfig();
@@ -189,6 +193,8 @@ const OWNER_PROFILE_COLUMNS = {
   paymentQrEnabled: restaurants.paymentQrEnabled,
   whatsappNumber: restaurants.whatsappNumber,
   taxPercent: restaurants.taxPercent,
+  businessType: restaurants.businessType,
+  hotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
 };
 
 const getRestaurantSummary: RequestHandler = async (req, res) => {
@@ -593,12 +599,27 @@ const listOrders: RequestHandler = async (req, res) => {
   const user = req.user!;
   if (!user.restaurantId) { res.json([]); return; }
 
-  const { status, date } = req.query as { status?: string; date?: string };
+  const {
+    status,
+    date,
+    orderMode,
+    floorId,
+    roomId,
+    paymentFilter,
+    staySessionId,
+  } = req.query as {
+    status?: string;
+    date?: string;
+    orderMode?: string;
+    floorId?: string;
+    roomId?: string;
+    paymentFilter?: string;
+    staySessionId?: string;
+  };
 
-  let query = db
-    .select()
-    .from(orders)
-    .where(eq(orders.restaurantId, user.restaurantId));
+  const parsedFloorId = floorId ? parseInt(floorId) : NaN;
+  const parsedRoomId = roomId ? parseInt(roomId) : NaN;
+  const parsedStayId = staySessionId ? parseInt(staySessionId) : NaN;
 
   const allOrders = await db
     .select()
@@ -608,11 +629,20 @@ const listOrders: RequestHandler = async (req, res) => {
         eq(orders.restaurantId, user.restaurantId),
         status && status !== "all" ? eq(orders.status, status as "pending_payment" | "awaiting_confirmation" | "pending" | "confirmed" | "preparing" | "ready" | "completed" | "cancelled") : undefined,
         date ? gte(orders.createdAt, new Date(date)) : undefined,
+        orderMode && (orderMode === "room_service" || orderMode === "dine_in" || orderMode === "takeaway")
+          ? eq(orders.orderMode, orderMode)
+          : undefined,
+        !isNaN(parsedFloorId) ? eq(orders.hotelFloorId, parsedFloorId) : undefined,
+        !isNaN(parsedRoomId) ? eq(orders.hotelRoomId, parsedRoomId) : undefined,
+        !isNaN(parsedStayId) ? eq(orders.hotelStaySessionId, parsedStayId) : undefined,
+        paymentFilter === "paid"
+          ? eq(orders.paymentStatus, "paid")
+          : paymentFilter === "pending"
+            ? ne(orders.paymentStatus, "paid")
+            : undefined,
       )
     )
     .orderBy(desc(orders.createdAt));
-
-  void query;
 
   if (allOrders.length === 0) { res.json([]); return; }
 
@@ -693,6 +723,42 @@ const updateOrder: RequestHandler = async (req, res) => {
       return { status: 404, error: "Restaurant not found" };
     }
 
+    // Pre-read session/stay hint before row locking to preserve global lock order:
+    // restaurants -> hotel_stay_sessions -> table_sessions -> orders
+    const [orderHint] = await tx
+      .select({
+        sessionId: orders.sessionId,
+        hotelStaySessionId: orders.hotelStaySessionId,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
+      .limit(1);
+
+    if (orderHint?.hotelStaySessionId !== null && orderHint?.hotelStaySessionId !== undefined) {
+      await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.id, orderHint.hotelStaySessionId),
+            eq(hotelStaySessions.restaurantId, user.restaurantId!),
+          ),
+        )
+        .for("update");
+    }
+    if (orderHint?.sessionId !== null && orderHint?.sessionId !== undefined) {
+      await tx
+        .select({ id: tableSessions.id })
+        .from(tableSessions)
+        .where(
+          and(
+            eq(tableSessions.id, orderHint.sessionId),
+            eq(tableSessions.restaurantId, user.restaurantId!),
+          ),
+        )
+        .for("update");
+    }
+
     // 2. Lock target order row FOR UPDATE
     const [existing] = await tx
       .select()
@@ -728,9 +794,25 @@ const updateOrder: RequestHandler = async (req, res) => {
       }
     }
 
-    const updates: Record<string, unknown> = { updatedAt: new Date() };
+    const now = new Date();
+    const updates: Record<string, unknown> = { updatedAt: now };
     if (status) updates.status = status;
-    if (paymentStatus) updates.paymentStatus = paymentStatus;
+    if (paymentStatus) {
+      updates.paymentStatus = paymentStatus;
+      if (paymentStatus === "paid") {
+        if (!existing.paidAt) updates.paidAt = now;
+        if (!existing.verifiedAt) updates.verifiedAt = now;
+        if (!existing.verifiedBy) updates.verifiedBy = user.id;
+        if (!existing.verificationMethod) updates.verificationMethod = "owner_manual";
+        updates.paymentVerificationStatus = "approved";
+      } else if (paymentStatus === "unpaid") {
+        updates.paidAt = null;
+        updates.verifiedAt = null;
+        updates.verifiedBy = null;
+        updates.verificationMethod = null;
+        updates.paymentVerificationStatus = null;
+      }
+    }
     if (paymentMethod !== undefined) updates.paymentMethod = paymentMethod;
 
     const [order] = await tx
@@ -759,12 +841,20 @@ const updateOrder: RequestHandler = async (req, res) => {
       });
     }
 
-    // Legacy non-session orders (or orders whose session is already closed/paid)
-    // may release the table only if no open dine-in session holds it.
-    // While a dine-in session is open ('active', 'awaiting_payment', 'awaiting_verification'),
-    // session close / bill settlement owns releasing restaurantTables.isOccupied.
+    // Option A for stay-linked orders: when all orders in a stay-linked dine-in visit
+    // reach terminal state, close ONLY the operational dine-in visit and release its
+    // physical table (if no other open dine-in session holds it), keeping stay active.
+    // Walk-in orders preserve existing session-owned table release behavior unchanged.
     if (status === "completed" || status === "cancelled") {
-      if (order.tableId) {
+      if (order.sessionId !== null && order.hotelStaySessionId !== null) {
+        await reconcileOperationalStayDineInVisit({
+          tx,
+          restaurantId: user.restaurantId!,
+          sessionId: order.sessionId,
+          actorType: "owner",
+          userActorId: user.id,
+        });
+      } else if (order.tableId) {
         let sessionStillOpen = false;
         if (order.sessionId !== null) {
           const [sess] = await tx
@@ -816,56 +906,176 @@ const updateOrder: RequestHandler = async (req, res) => {
 
 const verifyUpiPayment: RequestHandler = async (req, res) => {
   const user = req.user!;
+  if (!user.restaurantId) { res.status(403).json({ error: "Forbidden" }); return; }
+
   const orderId = parseInt(String(req.params.orderId));
+  if (isNaN(orderId)) { res.status(400).json({ error: "Invalid order ID" }); return; }
 
-  const [existing] = await db
-    .select({ id: orders.id, status: orders.status, paymentMethod: orders.paymentMethod, tableId: orders.tableId })
-    .from(orders)
-    .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
-    .limit(1);
+  const outcome = await db.transaction(async (tx) => {
+    // Pre-read session/stay hint to preserve global lock order:
+    // hotel_stay_sessions -> table_sessions -> orders
+    const [hint] = await tx
+      .select({
+        sessionId: orders.sessionId,
+        hotelStaySessionId: orders.hotelStaySessionId,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
+      .limit(1);
 
-  if (!existing) { res.status(404).json({ error: "Order not found" }); return; }
-  if (existing.status !== "awaiting_confirmation" || existing.paymentMethod !== "upi") {
-    res.status(400).json({ error: "Order is not pending UPI payment verification" }); return;
+    if (hint?.hotelStaySessionId !== null && hint?.hotelStaySessionId !== undefined) {
+      await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.id, hint.hotelStaySessionId),
+            eq(hotelStaySessions.restaurantId, user.restaurantId!),
+          ),
+        )
+        .for("update");
+    }
+    if (hint?.sessionId !== null && hint?.sessionId !== undefined) {
+      await tx
+        .select({ id: tableSessions.id })
+        .from(tableSessions)
+        .where(
+          and(
+            eq(tableSessions.id, hint.sessionId),
+            eq(tableSessions.restaurantId, user.restaurantId!),
+          ),
+        )
+        .for("update");
+    }
+
+    const [existing] = await tx
+      .select()
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
+      .limit(1)
+      .for("update");
+
+    if (!existing) {
+      return { status: 404 as const, error: "Order not found" };
+    }
+    if (existing.status !== "awaiting_confirmation" || existing.paymentMethod !== "upi") {
+      return { status: 400 as const, error: "Order is not pending UPI payment verification" };
+    }
+
+    if (
+      existing.paymentStatus === "paid" &&
+      existing.paidAt &&
+      existing.verifiedAt &&
+      existing.verifiedBy &&
+      existing.verificationMethod &&
+      existing.paymentVerificationStatus === "approved"
+    ) {
+      const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+      return { status: 200 as const, data: { ...existing, items } };
+    }
+
+    const now = new Date();
+    const [order] = await tx
+      .update(orders)
+      .set({
+        paymentStatus: "paid",
+        paidAt: existing.paidAt ?? now,
+        verifiedAt: existing.verifiedAt ?? now,
+        verifiedBy: existing.verifiedBy ?? user.id,
+        verificationMethod: existing.verificationMethod ?? "manual_staff",
+        paymentVerificationStatus: "approved",
+        updatedAt: now,
+      })
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
+      .returning();
+
+    const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+    return { status: 200 as const, data: { ...order, items } };
+  });
+
+  if ("error" in outcome) {
+    res.status(outcome.status).json({ error: outcome.error });
+    return;
   }
 
-  const [order] = await db
-    .update(orders)
-    .set({ paymentStatus: "paid", updatedAt: new Date() })
-    .where(eq(orders.id, orderId))
-    .returning();
-
-  const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
-  res.json({ ...order, items });
+  res.json(outcome.data);
 };
 
 const rejectUpiPayment: RequestHandler = async (req, res) => {
   const user = req.user!;
   const orderId = parseInt(String(req.params.orderId));
 
-  const [existing] = await db
-    .select({ id: orders.id, status: orders.status, paymentMethod: orders.paymentMethod, tableId: orders.tableId })
-    .from(orders)
-    .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
-    .limit(1);
+  const outcome = await db.transaction(async (tx) => {
+    const [hint] = await tx
+      .select({
+        sessionId: orders.sessionId,
+        hotelStaySessionId: orders.hotelStaySessionId,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
+      .limit(1);
 
-  if (!existing) { res.status(404).json({ error: "Order not found" }); return; }
-  if (existing.status !== "awaiting_confirmation" || existing.paymentMethod !== "upi") {
-    res.status(400).json({ error: "Order is not pending UPI payment verification" }); return;
+    if (hint?.hotelStaySessionId !== null && hint?.hotelStaySessionId !== undefined) {
+      await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(eq(hotelStaySessions.id, hint.hotelStaySessionId))
+        .for("update");
+    }
+    if (hint?.sessionId !== null && hint?.sessionId !== undefined) {
+      await tx
+        .select({ id: tableSessions.id })
+        .from(tableSessions)
+        .where(eq(tableSessions.id, hint.sessionId))
+        .for("update");
+    }
+
+    const [existing] = await tx
+      .select({
+        id: orders.id,
+        status: orders.status,
+        paymentMethod: orders.paymentMethod,
+        tableId: orders.tableId,
+        sessionId: orders.sessionId,
+        hotelStaySessionId: orders.hotelStaySessionId,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId!)))
+      .limit(1)
+      .for("update");
+
+    if (!existing) return { status: 404 as const, error: "Order not found" };
+    if (existing.status !== "awaiting_confirmation" || existing.paymentMethod !== "upi") {
+      return { status: 400 as const, error: "Order is not pending UPI payment verification" };
+    }
+
+    const [order] = await tx
+      .update(orders)
+      .set({ status: "payment_failed", updatedAt: new Date() })
+      .where(eq(orders.id, orderId))
+      .returning();
+
+    if (existing.sessionId !== null && existing.hotelStaySessionId !== null) {
+      await reconcileOperationalStayDineInVisit({
+        tx,
+        restaurantId: user.restaurantId!,
+        sessionId: existing.sessionId,
+        actorType: "owner",
+        userActorId: user.id,
+      });
+    } else if (existing.tableId) {
+      await tx.update(restaurantTables).set({ isOccupied: false }).where(eq(restaurantTables.id, existing.tableId));
+    }
+
+    const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, orderId));
+    return { status: 200 as const, data: { ...order, items } };
+  });
+
+  if ("error" in outcome) {
+    res.status(outcome.status).json({ error: outcome.error });
+    return;
   }
-
-  const [order] = await db
-    .update(orders)
-    .set({ status: "payment_failed", updatedAt: new Date() })
-    .where(eq(orders.id, orderId))
-    .returning();
-
-  if (existing.tableId) {
-    await db.update(restaurantTables).set({ isOccupied: false }).where(eq(restaurantTables.id, existing.tableId));
-  }
-
-  const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId));
-  res.json({ ...order, items });
+  res.json(outcome.data);
 };
 
 const getWhatsappBill: RequestHandler = async (req, res) => {
@@ -1682,7 +1892,18 @@ const listSessions: RequestHandler = async (req, res) => {
   const user = req.user!;
   if (!user.restaurantId) { res.json([]); return; }
 
-  const { status } = req.query as { status?: string };
+  const { status, sessionType, floorId, roomId, paymentFilter, staySessionId } = req.query as {
+    status?: string;
+    sessionType?: string;
+    floorId?: string;
+    roomId?: string;
+    paymentFilter?: string;
+    staySessionId?: string;
+  };
+
+  const parsedFloorId = floorId ? parseInt(floorId) : NaN;
+  const parsedRoomId = roomId ? parseInt(roomId) : NaN;
+  const parsedStayId = staySessionId ? parseInt(staySessionId) : NaN;
 
   const sessionRows = await db
     .select()
@@ -1693,6 +1914,12 @@ const listSessions: RequestHandler = async (req, res) => {
         status && status !== "all"
           ? eq(tableSessions.status, status as "active" | "awaiting_payment" | "awaiting_verification" | "paid" | "closed")
           : undefined,
+        sessionType && (sessionType === "dine_in" || sessionType === "takeaway" || sessionType === "room_service")
+          ? eq(tableSessions.sessionType, sessionType)
+          : undefined,
+        !isNaN(parsedFloorId) ? eq(tableSessions.hotelFloorId, parsedFloorId) : undefined,
+        !isNaN(parsedRoomId) ? eq(tableSessions.hotelRoomId, parsedRoomId) : undefined,
+        !isNaN(parsedStayId) ? eq(tableSessions.hotelStaySessionId, parsedStayId) : undefined,
       ),
     )
     .orderBy(desc(tableSessions.createdAt));
@@ -1752,8 +1979,7 @@ const listSessions: RequestHandler = async (req, res) => {
     if (!billBySession.has(bill.sessionId)) billBySession.set(bill.sessionId, bill);
   }
 
-  res.json(
-    sessionRows.map((session) => {
+  const formattedSessions = sessionRows.map((session) => {
       const sessionOrdersList = ordersBySession.get(session.id) ?? [];
       const itemCount = sessionOrdersList.reduce(
         (sum, o) => sum + o.items.reduce((s, item) => s + item.quantity, 0),
@@ -1762,12 +1988,33 @@ const listSessions: RequestHandler = async (req, res) => {
       const totalAmount = sessionOrdersList.reduce((sum, o) => sum + o.total, 0);
       const bill = billBySession.get(session.id) ?? null;
       const sessionWaiter = session.assignedWaiterId ? staffMap.get(session.assignedWaiterId) : null;
+      const payableSessionOrders = sessionOrdersList.filter(
+        (o) => o.status !== "cancelled" && o.status !== "payment_failed",
+      );
+      const isStayLinkedSession =
+        session.hotelStaySessionId !== null || session.sessionType === "room_service";
+      const allPayablePaid =
+        sessionOrdersList.length > 0 &&
+        payableSessionOrders.every((o) => o.paymentStatus === "paid");
+      const isPaid = isStayLinkedSession
+        ? session.status === "paid" || bill?.status === "paid" || allPayablePaid
+        : session.status === "paid" ||
+          session.status === "closed" ||
+          bill?.status === "paid" ||
+          allPayablePaid;
+
       return {
         id: session.id,
         tableNumber: session.tableNumber ?? null,
         sessionType: session.sessionType,
         customerPhone: session.customerPhone ?? null,
         status: session.status,
+        hotelStaySessionId: session.hotelStaySessionId ?? null,
+        hotelRoomId: session.hotelRoomId ?? null,
+        hotelFloorId: session.hotelFloorId ?? null,
+        roomNumber: session.roomNumber ?? null,
+        floorName: session.floorName ?? null,
+        isPaidSession: isPaid,
         createdAt: session.createdAt.toISOString(),
         updatedAt: session.updatedAt.toISOString(),
         assignedWaiterId: session.assignedWaiterId ?? null,
@@ -1798,8 +2045,16 @@ const listSessions: RequestHandler = async (req, res) => {
           updatedAt: bill.updatedAt.toISOString(),
         } : null,
       };
-    }),
-  );
+    });
+
+  const filteredSessions =
+    paymentFilter === "paid"
+      ? formattedSessions.filter((s) => s.isPaidSession)
+      : paymentFilter === "pending"
+        ? formattedSessions.filter((s) => !s.isPaidSession)
+        : formattedSessions;
+
+  res.json(filteredSessions);
 };
 
 const generateBill: RequestHandler = async (req, res) => {
@@ -1809,63 +2064,80 @@ const generateBill: RequestHandler = async (req, res) => {
   const sessionId = parseInt(String(req.params.sessionId));
   if (isNaN(sessionId)) { res.status(400).json({ error: "Invalid session ID" }); return; }
 
-  const [session] = await db
-    .select()
-    .from(tableSessions)
-    .where(and(eq(tableSessions.id, sessionId), eq(tableSessions.restaurantId, user.restaurantId)));
+  const txOutcome = await db.transaction(async (tx) => {
+    const [session] = await tx
+      .select()
+      .from(tableSessions)
+      .where(and(eq(tableSessions.id, sessionId), eq(tableSessions.restaurantId, user.restaurantId!)))
+      .for("update");
 
-  if (!session) { res.status(404).json({ error: "Session not found" }); return; }
+    if (!session) {
+      return { ok: false as const, status: 404, error: "Session not found" };
+    }
 
-  if (session.status !== "active") {
-    res.status(400).json({ error: "Bill can only be generated for active sessions" });
-    return;
-  }
+    if (session.sessionType === "room_service" || session.hotelStaySessionId !== null) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "STAY_SESSION_USES_CONSOLIDATED_BILLING",
+        error: "Independent session bills cannot be generated for Room Service or stay-linked Hotel Dine-In sessions. All stay charges are billed under the guest's Hotel Stay at checkout.",
+      };
+    }
 
-  const existingBills = await db
-    .select()
-    .from(sessionBills)
-    .where(and(eq(sessionBills.sessionId, sessionId), ne(sessionBills.status, "cancelled" as const)));
+    if (session.status !== "active") {
+      return { ok: false as const, status: 400, error: "Bill can only be generated for active sessions" };
+    }
 
-  if (existingBills.length > 0) {
-    res.status(409).json({ error: "An active bill already exists for this session", bill: existingBills[0] });
-    return;
-  }
+    const existingBills = await tx
+      .select()
+      .from(sessionBills)
+      .where(and(eq(sessionBills.sessionId, sessionId), ne(sessionBills.status, "cancelled" as const)))
+      .orderBy(asc(sessionBills.id))
+      .for("update");
 
-  const sessionOrders = await db
-    .select()
-    .from(orders)
-    .where(eq(orders.sessionId, sessionId));
+    if (existingBills.length > 0) {
+      return {
+        ok: false as const,
+        status: 409,
+        error: "An active bill already exists for this session",
+        bill: existingBills[0],
+      };
+    }
 
-  const payableOrders = sessionOrders.filter(
-    (o) => o.status !== "cancelled" && o.status !== "payment_failed",
-  );
+    const sessionOrders = await tx
+      .select()
+      .from(orders)
+      .where(eq(orders.sessionId, sessionId))
+      .orderBy(asc(orders.id))
+      .for("update");
 
-  if (payableOrders.length === 0) {
-    res.status(400).json({ error: "No payable orders in this session" });
-    return;
-  }
+    const payableOrders = sessionOrders.filter(
+      (o) => o.status !== "cancelled" && o.status !== "payment_failed",
+    );
 
-  const incompleteOrders = payableOrders.filter((o) => o.status !== "completed");
-  if (incompleteOrders.length > 0) {
-    res.status(409).json({ error: "All orders must be marked Completed before generating a bill." });
-    return;
-  }
+    if (payableOrders.length === 0) {
+      return { ok: false as const, status: 400, error: "No payable orders in this session" };
+    }
 
-  const subtotal = payableOrders.reduce((sum, o) => sum + o.subtotal, 0);
-  const tax = payableOrders.reduce((sum, o) => sum + o.tax, 0);
-  const total = payableOrders.reduce((sum, o) => sum + o.total, 0);
+    const incompleteOrders = payableOrders.filter((o) => o.status !== "completed");
+    if (incompleteOrders.length > 0) {
+      return { ok: false as const, status: 409, error: "All orders must be marked Completed before generating a bill." };
+    }
 
-  if (total === 0) {
-    res.status(400).json({ error: "Cannot generate a ₹0 bill" });
-    return;
-  }
+    const subtotal = payableOrders.reduce((sum, o) => sum + o.subtotal, 0);
+    const tax = payableOrders.reduce((sum, o) => sum + o.tax, 0);
+    const total = payableOrders.reduce((sum, o) => sum + o.total, 0);
 
-  const newBill = await db.transaction(async (tx) => {
+    if (total === 0) {
+      return { ok: false as const, status: 400, error: "Cannot generate a ₹0 bill" };
+    }
+
     const [inserted] = await tx
       .insert(sessionBills)
       .values({
         sessionId,
         restaurantId: user.restaurantId!,
+        hotelStaySessionId: session.hotelStaySessionId ?? null,
         billNumber: `BILL-PENDING-${Date.now()}`,
         subtotal,
         tax,
@@ -1890,15 +2162,26 @@ const generateBill: RequestHandler = async (req, res) => {
       .set({ status: "awaiting_payment", updatedAt: new Date() })
       .where(eq(tableSessions.id, sessionId));
 
-    return finalBill;
+    return { ok: true as const, bill: finalBill };
   });
 
-  logger.info({ sessionId, billId: newBill.id, billNumber: newBill.billNumber, total }, "Session bill generated");
+  if (!txOutcome.ok) {
+    res.status(txOutcome.status).json({
+      error: txOutcome.error,
+      ...("code" in txOutcome && txOutcome.code ? { code: txOutcome.code } : {}),
+      ...("bill" in txOutcome && txOutcome.bill ? { bill: txOutcome.bill } : {}),
+    });
+    return;
+  }
+
+  const newBill = txOutcome.bill;
+  logger.info({ sessionId, billId: newBill.id, billNumber: newBill.billNumber, total: newBill.total }, "Session bill generated");
 
   res.status(201).json({
     id: newBill.id,
     sessionId: newBill.sessionId,
     restaurantId: newBill.restaurantId,
+    hotelStaySessionId: newBill.hotelStaySessionId ?? null,
     billNumber: newBill.billNumber,
     subtotal: newBill.subtotal,
     tax: newBill.tax,
@@ -1963,6 +2246,13 @@ const sendSessionBill: RequestHandler = async (req, res) => {
   ]);
 
   if (!session) { res.status(404).json({ error: "Session not found" }); return; }
+  if (session.sessionType === "room_service" || session.hotelStaySessionId !== null) {
+    res.status(409).json({
+      error: "Stay-linked sessions are billed under Hotel Stay checkout, not independent session bills.",
+      code: "STAY_SESSION_USES_CONSOLIDATED_BILLING",
+    });
+    return;
+  }
   if (!restaurant) { res.status(404).json({ error: "Restaurant not found" }); return; }
 
   // Load the active bill
@@ -2017,11 +2307,17 @@ const sendSessionBill: RequestHandler = async (req, res) => {
   // Build bill message
   const upiId = restaurant.upiId ?? null;
   const restaurantName = restaurant.name;
-  const tableLabel = deriveTableLabel(payableOrders, session.tableNumber);
-  const tablePrefix = (() => {
-    const uniqueTables = [...new Set(payableOrders.map((o) => o.tableNumber).filter(Boolean))];
-    return uniqueTables.length > 1 ? "Tables" : "Table";
-  })();
+  const tableLabel =
+    session.sessionType === "room_service" && session.roomNumber
+      ? `${session.floorName ? `${session.floorName} · ` : ""}Room ${session.roomNumber}`
+      : deriveTableLabel(payableOrders, session.tableNumber);
+  const tablePrefix =
+    session.sessionType === "room_service"
+      ? "Room Service"
+      : (() => {
+          const uniqueTables = [...new Set(payableOrders.map((o) => o.tableNumber).filter(Boolean))];
+          return uniqueTables.length > 1 ? "Tables" : "Table";
+        })();
 
   let itemLines = "";
   for (const order of payableOrders) {
@@ -2241,6 +2537,13 @@ const approveSessionBill: RequestHandler = async (req, res) => {
     .where(and(eq(tableSessions.id, sessionId), eq(tableSessions.restaurantId, user.restaurantId)));
 
   if (!session) { res.status(404).json({ error: "Session not found" }); return; }
+  if (session.sessionType === "room_service" || session.hotelStaySessionId !== null) {
+    res.status(409).json({
+      error: "Stay-linked sessions are settled under Hotel Stay checkout, not independent session bills.",
+      code: "STAY_SESSION_USES_CONSOLIDATED_BILLING",
+    });
+    return;
+  }
 
   const [bill] = await db
     .select()
@@ -2332,6 +2635,13 @@ const rejectSessionBill: RequestHandler = async (req, res) => {
     .where(and(eq(tableSessions.id, sessionId), eq(tableSessions.restaurantId, user.restaurantId)));
 
   if (!session) { res.status(404).json({ error: "Session not found" }); return; }
+  if (session.sessionType === "room_service" || session.hotelStaySessionId !== null) {
+    res.status(409).json({
+      error: "Stay-linked sessions are settled under Hotel Stay checkout, not independent session bills.",
+      code: "STAY_SESSION_USES_CONSOLIDATED_BILLING",
+    });
+    return;
+  }
 
   const [bill] = await db
     .select()
@@ -2386,6 +2696,13 @@ const markSessionBillPaid: RequestHandler = async (req, res) => {
     .where(and(eq(tableSessions.id, sessionId), eq(tableSessions.restaurantId, user.restaurantId)));
 
   if (!session) { res.status(404).json({ error: "Session not found" }); return; }
+  if (session.sessionType === "room_service" || session.hotelStaySessionId !== null) {
+    res.status(409).json({
+      error: "Stay-linked sessions are settled under Hotel Stay checkout, not independent session bills.",
+      code: "STAY_SESSION_USES_CONSOLIDATED_BILLING",
+    });
+    return;
+  }
 
   const [bill] = await db
     .select()
@@ -2489,16 +2806,18 @@ const getStats: RequestHandler = async (req, res) => {
         .where(and(eq(orders.restaurantId, user.restaurantId), gte(orders.createdAt, today))),
       db.select({ count: sql<number>`count(*)::int` })
         .from(orders)
-        .where(and(eq(orders.restaurantId, user.restaurantId), inArray(orders.status, ["pending", "confirmed", "preparing", "ready"]))),
+        .where(and(eq(orders.restaurantId, user.restaurantId), inArray(orders.status, ["ordered", "pending_payment", "awaiting_confirmation", "pending", "confirmed", "preparing", "ready"]))),
       db.select({ count: sql<number>`count(*)::int` })
         .from(orders)
-        .where(and(eq(orders.restaurantId, user.restaurantId), eq(orders.status, "pending"))),
+        .where(and(eq(orders.restaurantId, user.restaurantId), inArray(orders.status, ["ordered", "pending_payment", "awaiting_confirmation", "pending", "confirmed"]))),
       db.select({ count: sql<number>`count(*)::int` })
         .from(menuItems).where(eq(menuItems.restaurantId, user.restaurantId)),
       db.select({ count: sql<number>`count(*)::int` })
         .from(restaurantTables).where(eq(restaurantTables.restaurantId, user.restaurantId)),
       db.select({
         name: restaurants.name,
+        businessType: restaurants.businessType,
+        hotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
         subscriptionStatus: restaurants.subscriptionStatus,
         subscriptionExpiresAt: restaurants.subscriptionExpiresAt,
         subscriptionStartedAt: restaurants.subscriptionStartedAt,
@@ -2530,6 +2849,8 @@ const getStats: RequestHandler = async (req, res) => {
 
   res.json({
     restaurantName: restaurant?.name ?? null,
+    businessType: restaurant?.businessType ?? "restaurant",
+    hotelOrderHandlingMode: restaurant?.hotelOrderHandlingMode ?? "combined",
     todayOrders: todayStats?.count ?? 0,
     todayRevenue: todayStats?.revenue ?? 0,
     activeOrders: activeStats?.count ?? 0,
@@ -2702,21 +3023,21 @@ const getHistory: RequestHandler = async (req, res) => {
     toDate = new Date(`${toParam}T23:59:59`);
   }
 
-  // Build the set of session IDs that match search criteria (bill number, customer, table)
+  // Build the set of session IDs that match search criteria (bill number, final hotel bill, room, customer, table)
   let searchSessionIds: Set<number> | null = null;
   if (search.length >= 2) {
     const likeSearch = `%${search}%`;
-    // Match sessions by table number
-    const byTable = await db
+    // Match sessions by table number or room number
+    const byTableOrRoom = await db
       .select({ id: tableSessions.id })
       .from(tableSessions)
       .where(and(
         eq(tableSessions.restaurantId, user.restaurantId),
-        sql`${tableSessions.tableNumber} ILIKE ${likeSearch}`,
+        sql`(${tableSessions.tableNumber} ILIKE ${likeSearch} OR ${tableSessions.roomNumber} ILIKE ${likeSearch})`,
       ));
 
-    // Match sessions by bill number (exact prefix) or customer phone/name via orders
-    const [byBill, byCustomer] = await Promise.all([
+    // Match sessions by bill number, final consolidated hotel bill number, or customer phone/name via orders
+    const [byBill, byCustomer, byFinalBillStays] = await Promise.all([
       db.select({ sessionId: sessionBills.sessionId })
         .from(sessionBills)
         .where(and(
@@ -2729,12 +3050,31 @@ const getHistory: RequestHandler = async (req, res) => {
           eq(orders.restaurantId, user.restaurantId),
           sql`(${orders.customerPhone} ILIKE ${likeSearch} OR ${orders.customerName} ILIKE ${likeSearch})`,
         )),
+      db.select({ staySessionId: hotelCheckoutSettlements.staySessionId })
+        .from(hotelCheckoutSettlements)
+        .where(and(
+          eq(hotelCheckoutSettlements.restaurantId, user.restaurantId),
+          ne(hotelCheckoutSettlements.status, "cancelled" as const),
+          sql`${hotelCheckoutSettlements.finalBillNumber} ILIKE ${likeSearch}`,
+        )),
     ]);
 
+    const matchedStayIds = [...new Set(byFinalBillStays.map((r) => r.staySessionId))];
+    const byStaySessions = matchedStayIds.length > 0
+      ? await db
+          .select({ id: tableSessions.id })
+          .from(tableSessions)
+          .where(and(
+            eq(tableSessions.restaurantId, user.restaurantId),
+            inArray(tableSessions.hotelStaySessionId, matchedStayIds),
+          ))
+      : [];
+
     searchSessionIds = new Set([
-      ...byTable.map((r) => r.id),
+      ...byTableOrRoom.map((r) => r.id),
       ...byBill.map((r) => r.sessionId).filter((id): id is number => id !== null),
       ...byCustomer.map((r) => r.sessionId).filter((id): id is number => id !== null),
+      ...byStaySessions.map((r) => r.id),
     ]);
   }
 
@@ -2772,8 +3112,11 @@ const getHistory: RequestHandler = async (req, res) => {
   }
 
   const sessionIds = sessionRows.map((s) => s.id);
+  const stayIds = [
+    ...new Set(sessionRows.map((s) => s.hotelStaySessionId).filter((id): id is number => id !== null)),
+  ];
 
-  const [billRows, representativeOrders] = await Promise.all([
+  const [billRows, representativeOrders, settlementRows] = await Promise.all([
     db.select({
       id: sessionBills.id,
       sessionId: sessionBills.sessionId,
@@ -2805,6 +3148,45 @@ const getHistory: RequestHandler = async (req, res) => {
     }).from(orders)
       .where(inArray(orders.sessionId, sessionIds))
       .orderBy(desc(orders.createdAt)),
+    stayIds.length > 0
+      ? db.select({
+          id: hotelCheckoutSettlements.id,
+          staySessionId: hotelCheckoutSettlements.staySessionId,
+          finalBillNumber: hotelCheckoutSettlements.finalBillNumber,
+          status: hotelCheckoutSettlements.status,
+          paymentMethod: hotelCheckoutSettlements.paymentMethod,
+          subtotalAmount: hotelCheckoutSettlements.subtotalAmount,
+          taxAmount: hotelCheckoutSettlements.taxAmount,
+          totalPayableAmount: hotelCheckoutSettlements.totalPayableAmount,
+          roomServiceTotal: hotelCheckoutSettlements.roomServiceTotal,
+          dineInTotal: hotelCheckoutSettlements.dineInTotal,
+          settledAmount: hotelCheckoutSettlements.settledAmount,
+          previouslyPaidAmount: hotelCheckoutSettlements.previouslyPaidAmount,
+          settledAt: hotelCheckoutSettlements.settledAt,
+          verifiedAt: hotelCheckoutSettlements.verifiedAt,
+        }).from(hotelCheckoutSettlements)
+          .where(and(
+            eq(hotelCheckoutSettlements.restaurantId, user.restaurantId),
+            inArray(hotelCheckoutSettlements.staySessionId, stayIds),
+            ne(hotelCheckoutSettlements.status, "cancelled" as const),
+          ))
+          .orderBy(desc(hotelCheckoutSettlements.createdAt), desc(hotelCheckoutSettlements.id))
+      : Promise.resolve([] as Array<{
+          id: number;
+          staySessionId: number;
+          finalBillNumber: string | null;
+          status: string;
+          paymentMethod: string | null;
+          subtotalAmount: number;
+          taxAmount: number;
+          totalPayableAmount: number;
+          roomServiceTotal: number;
+          dineInTotal: number;
+          settledAmount: number;
+          previouslyPaidAmount: number;
+          settledAt: Date | null;
+          verifiedAt: Date | null;
+        }>),
   ]);
 
   // Resolve verifiedBy user names in one query
@@ -2820,6 +3202,14 @@ const getHistory: RequestHandler = async (req, res) => {
     if (!billBySession.has(bill.sessionId)) billBySession.set(bill.sessionId, bill);
   }
 
+  const settlementByStay = new Map<number, (typeof settlementRows)[number]>();
+  for (const st of settlementRows) {
+    const existingSt = settlementByStay.get(st.staySessionId);
+    if (!existingSt || (existingSt.status !== "paid" && st.status === "paid")) {
+      settlementByStay.set(st.staySessionId, st);
+    }
+  }
+
   const customerBySession = new Map<number, { name: string; phone: string }>();
   for (const o of representativeOrders) {
     if (o.sessionId !== null && !customerBySession.has(o.sessionId)) {
@@ -2828,7 +3218,12 @@ const getHistory: RequestHandler = async (req, res) => {
   }
 
   const orderCountRows = await db
-    .select({ sessionId: orders.sessionId, count: sql<number>`count(*)::int`, items: sql<number>`coalesce(sum(oi.qty),0)::int` })
+    .select({
+      sessionId: orders.sessionId,
+      count: sql<number>`count(*)::int`,
+      items: sql<number>`coalesce(sum(oi.qty),0)::int`,
+      payableTotal: sql<number>`coalesce(sum(CASE WHEN ${orders.status} NOT IN ('cancelled', 'payment_failed') THEN ${orders.total} ELSE 0 END), 0)::double precision`,
+    })
     .from(orders)
     .leftJoin(
       sql`(SELECT order_id, sum(quantity) as qty FROM order_items GROUP BY order_id) oi`,
@@ -2837,27 +3232,57 @@ const getHistory: RequestHandler = async (req, res) => {
     .where(inArray(orders.sessionId, sessionIds))
     .groupBy(orders.sessionId);
 
-  const countBySession = new Map<number, { orderCount: number; itemCount: number }>();
+  const countBySession = new Map<number, { orderCount: number; itemCount: number; payableTotal: number }>();
   for (const r of orderCountRows) {
-    if (r.sessionId !== null) countBySession.set(r.sessionId, { orderCount: r.count, itemCount: r.items });
+    if (r.sessionId !== null) {
+      countBySession.set(r.sessionId, {
+        orderCount: r.count,
+        itemCount: r.items,
+        payableTotal: Number((r.payableTotal ?? 0).toFixed(2)),
+      });
+    }
   }
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
 
   const sessions = sessionRows.map((session) => {
     const bill = billBySession.get(session.id) ?? null;
     const customer = customerBySession.get(session.id) ?? null;
-    const counts = countBySession.get(session.id) ?? { orderCount: 0, itemCount: 0 };
+    const counts = countBySession.get(session.id) ?? { orderCount: 0, itemCount: 0, payableTotal: 0 };
+    const st = session.hotelStaySessionId ? (settlementByStay.get(session.hotelStaySessionId) ?? null) : null;
     return {
       id: session.id,
       tableNumber: session.tableNumber ?? null,
       sessionType: session.sessionType,
+      hotelStaySessionId: session.hotelStaySessionId ?? null,
+      hotelRoomId: session.hotelRoomId ?? null,
+      roomNumber: session.roomNumber ?? null,
+      floorName: session.floorName ?? null,
       status: session.status,
       orderCount: counts.orderCount,
       itemCount: counts.itemCount,
-      totalAmount: bill?.total ?? 0,
+      totalAmount: round2(bill?.total ?? counts.payableTotal),
       customerName: customer?.name ?? null,
       customerPhone: customer?.phone ?? null,
       sessionOpenedAt: session.createdAt.toISOString(),
       sessionClosedAt: session.updatedAt.toISOString(),
+      hotelSettlement: st
+        ? {
+            id: st.id,
+            finalBillNumber: st.finalBillNumber ?? null,
+            status: st.status,
+            paymentMethod: st.paymentMethod ?? null,
+            subtotalAmount: round2(st.subtotalAmount),
+            taxAmount: round2(st.taxAmount),
+            totalPayableAmount: round2(st.totalPayableAmount),
+            roomServiceTotal: round2(st.roomServiceTotal),
+            dineInTotal: round2(st.dineInTotal),
+            settledAmount: round2(st.settledAmount),
+            previouslyPaidAmount: round2(st.previouslyPaidAmount),
+            settledAt: st.settledAt?.toISOString() ?? null,
+            verifiedAt: st.verifiedAt?.toISOString() ?? null,
+          }
+        : null,
       bill: bill ? {
         id: bill.id,
         sessionId: bill.sessionId,
@@ -2899,19 +3324,54 @@ const getHistoryRevenue: RequestHandler = async (req, res) => {
 
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
-  const revenueRows = await db.select({
-    today: sql<number>`coalesce(sum(CASE WHEN ${sessionBills.verifiedAt} >= ${todayStart} THEN ${sessionBills.total} ELSE 0 END), 0)::int`,
-    thisWeek: sql<number>`coalesce(sum(CASE WHEN ${sessionBills.verifiedAt} >= ${weekStart} THEN ${sessionBills.total} ELSE 0 END), 0)::int`,
-    thisMonth: sql<number>`coalesce(sum(CASE WHEN ${sessionBills.verifiedAt} >= ${monthStart} THEN ${sessionBills.total} ELSE 0 END), 0)::int`,
-  })
-  .from(sessionBills)
-  .where(and(
-    eq(sessionBills.restaurantId, user.restaurantId),
-    eq(sessionBills.status, "paid"),
-  ));
+  const [billRows, settlementRows, directStayOrderRows] = await Promise.all([
+    db.select({
+      today: sql<number>`coalesce(sum(CASE WHEN ${sessionBills.verifiedAt} >= ${todayStart} THEN ${sessionBills.total} ELSE 0 END), 0)::double precision`,
+      thisWeek: sql<number>`coalesce(sum(CASE WHEN ${sessionBills.verifiedAt} >= ${weekStart} THEN ${sessionBills.total} ELSE 0 END), 0)::double precision`,
+      thisMonth: sql<number>`coalesce(sum(CASE WHEN ${sessionBills.verifiedAt} >= ${monthStart} THEN ${sessionBills.total} ELSE 0 END), 0)::double precision`,
+    })
+    .from(sessionBills)
+    .where(and(
+      eq(sessionBills.restaurantId, user.restaurantId),
+      eq(sessionBills.status, "paid"),
+    )),
+    db.select({
+      today: sql<number>`coalesce(sum(CASE WHEN coalesce(${hotelCheckoutSettlements.verifiedAt}, ${hotelCheckoutSettlements.settledAt}, ${hotelCheckoutSettlements.updatedAt}) >= ${todayStart} THEN ${hotelCheckoutSettlements.settledAmount} ELSE 0 END), 0)::double precision`,
+      thisWeek: sql<number>`coalesce(sum(CASE WHEN coalesce(${hotelCheckoutSettlements.verifiedAt}, ${hotelCheckoutSettlements.settledAt}, ${hotelCheckoutSettlements.updatedAt}) >= ${weekStart} THEN ${hotelCheckoutSettlements.settledAmount} ELSE 0 END), 0)::double precision`,
+      thisMonth: sql<number>`coalesce(sum(CASE WHEN coalesce(${hotelCheckoutSettlements.verifiedAt}, ${hotelCheckoutSettlements.settledAt}, ${hotelCheckoutSettlements.updatedAt}) >= ${monthStart} THEN ${hotelCheckoutSettlements.settledAmount} ELSE 0 END), 0)::double precision`,
+    })
+    .from(hotelCheckoutSettlements)
+    .where(and(
+      eq(hotelCheckoutSettlements.restaurantId, user.restaurantId),
+      eq(hotelCheckoutSettlements.status, "paid"),
+    )),
+    db.select({
+      today: sql<number>`coalesce(sum(CASE WHEN coalesce(${orders.paidAt}, ${orders.verifiedAt}, ${orders.updatedAt}) >= ${todayStart} THEN ${orders.total} ELSE 0 END), 0)::double precision`,
+      thisWeek: sql<number>`coalesce(sum(CASE WHEN coalesce(${orders.paidAt}, ${orders.verifiedAt}, ${orders.updatedAt}) >= ${weekStart} THEN ${orders.total} ELSE 0 END), 0)::double precision`,
+      thisMonth: sql<number>`coalesce(sum(CASE WHEN coalesce(${orders.paidAt}, ${orders.verifiedAt}, ${orders.updatedAt}) >= ${monthStart} THEN ${orders.total} ELSE 0 END), 0)::double precision`,
+    })
+    .from(orders)
+    .where(and(
+      eq(orders.restaurantId, user.restaurantId),
+      isNotNull(orders.hotelStaySessionId),
+      eq(orders.paymentStatus, "paid"),
+      notInArray(orders.status, ["cancelled", "payment_failed"]),
+      sql`NOT (${orders.sessionId} IS NOT NULL AND EXISTS (SELECT 1 FROM session_bills sb WHERE sb.session_id = ${orders.sessionId} AND sb.status = 'paid'))`,
+      sql`NOT EXISTS (SELECT 1 FROM hotel_checkout_settlement_items hcsi WHERE hcsi.order_id = ${orders.id} AND hcsi.settlement_status = 'paid' AND hcsi.settled_amount > 0)`,
+      sql`NOT (${orders.sessionId} IS NOT NULL AND EXISTS (SELECT 1 FROM hotel_checkout_settlement_items hcsi JOIN hotel_checkout_settlements hcs ON hcs.id = hcsi.checkout_settlement_id WHERE hcs.status = 'paid' AND hcsi.session_id = ${orders.sessionId} AND hcsi.order_id IS NULL AND hcsi.settled_amount > 0))`,
+    )),
+  ]);
 
-  const row = revenueRows[0];
-  res.json({ today: row?.today ?? 0, thisWeek: row?.thisWeek ?? 0, thisMonth: row?.thisMonth ?? 0 });
+  const billRev = billRows[0];
+  const settlementRev = settlementRows[0];
+  const directOrderRev = directStayOrderRows[0];
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  res.json({
+    today: round2((billRev?.today ?? 0) + (settlementRev?.today ?? 0) + (directOrderRev?.today ?? 0)),
+    thisWeek: round2((billRev?.thisWeek ?? 0) + (settlementRev?.thisWeek ?? 0) + (directOrderRev?.thisWeek ?? 0)),
+    thisMonth: round2((billRev?.thisMonth ?? 0) + (settlementRev?.thisMonth ?? 0) + (directOrderRev?.thisMonth ?? 0)),
+  });
 };
 
 // ─── History: full session detail (orders + items + bill + audit) ─────────────
@@ -2961,20 +3421,79 @@ const getHistorySession: RequestHandler = async (req, res) => {
     verifiedByName = verifier?.name ?? null;
   }
 
+  let hotelSettlement: {
+    id: number;
+    finalBillNumber: string | null;
+    status: string;
+    paymentMethod: string | null;
+    subtotalAmount: number;
+    taxAmount: number;
+    totalPayableAmount: number;
+    roomServiceTotal: number;
+    dineInTotal: number;
+    settledAmount: number;
+    previouslyPaidAmount: number;
+    settledAt: string | null;
+    verifiedAt: string | null;
+  } | null = null;
+
+  if (session.hotelStaySessionId) {
+    const stRows = await db
+      .select()
+      .from(hotelCheckoutSettlements)
+      .where(and(
+        eq(hotelCheckoutSettlements.restaurantId, user.restaurantId),
+        eq(hotelCheckoutSettlements.staySessionId, session.hotelStaySessionId),
+        ne(hotelCheckoutSettlements.status, "cancelled" as const),
+      ))
+      .orderBy(desc(hotelCheckoutSettlements.createdAt), desc(hotelCheckoutSettlements.id));
+    const st = stRows.find((r) => r.status === "paid") ?? stRows[0] ?? null;
+    if (st) {
+      const round2 = (n: number) => Math.round(n * 100) / 100;
+      hotelSettlement = {
+        id: st.id,
+        finalBillNumber: st.finalBillNumber ?? null,
+        status: st.status,
+        paymentMethod: st.paymentMethod ?? null,
+        subtotalAmount: round2(st.subtotalAmount),
+        taxAmount: round2(st.taxAmount),
+        totalPayableAmount: round2(st.totalPayableAmount),
+        roomServiceTotal: round2(st.roomServiceTotal),
+        dineInTotal: round2(st.dineInTotal),
+        settledAmount: round2(st.settledAmount),
+        previouslyPaidAmount: round2(st.previouslyPaidAmount),
+        settledAt: st.settledAt?.toISOString() ?? null,
+        verifiedAt: st.verifiedAt?.toISOString() ?? null,
+      };
+    }
+  }
+
   const representativeOrder = sessionOrders[0] ?? null;
   const itemCount = allItems.reduce((sum, item) => sum + item.quantity, 0);
+  const payableOrdersTotal = Number(
+    sessionOrders
+      .filter((o) => o.status !== "cancelled" && o.status !== "payment_failed")
+      .reduce((s, o) => s + o.total, 0)
+      .toFixed(2),
+  );
 
   res.json({
     id: session.id,
     tableNumber: session.tableNumber,
+    sessionType: session.sessionType,
+    hotelStaySessionId: session.hotelStaySessionId ?? null,
+    hotelRoomId: session.hotelRoomId ?? null,
+    roomNumber: session.roomNumber ?? null,
+    floorName: session.floorName ?? null,
     status: session.status,
     orderCount: sessionOrders.length,
     itemCount,
-    totalAmount: bill?.total ?? sessionOrders.reduce((s, o) => s + o.total, 0),
+    totalAmount: bill ? bill.total : payableOrdersTotal,
     customerName: representativeOrder?.customerName ?? null,
     customerPhone: representativeOrder?.customerPhone ?? null,
     sessionOpenedAt: session.createdAt.toISOString(),
     sessionClosedAt: session.updatedAt.toISOString(),
+    hotelSettlement,
     bill: bill ? {
       id: bill.id,
       sessionId: bill.sessionId,
@@ -2999,6 +3518,7 @@ const getHistorySession: RequestHandler = async (req, res) => {
       customerName: o.customerName,
       customerPhone: o.customerPhone,
       status: o.status,
+      orderMode: o.orderMode ?? session.sessionType,
       subtotal: o.subtotal,
       tax: o.tax,
       total: o.total,
@@ -3172,6 +3692,367 @@ const resendHistoryBill: RequestHandler = async (req, res) => {
   });
 };
 
+// ─── Read-Only Owner Phone-Number Order Search ────────────────────────────────
+
+const searchOrdersByPhone: RequestHandler = async (req, res) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
+
+  const rawQuery = String(req.query["phone"] ?? req.query["q"] ?? "").trim();
+  const queryDigits = rawQuery.replace(/\D/g, "");
+  if (queryDigits.length < 4) {
+    res.status(400).json({
+      error: "Enter at least 4 digits of a phone number to search.",
+      code: "PHONE_QUERY_TOO_SHORT",
+    });
+    return;
+  }
+
+  const page = Math.max(1, parseInt(String(req.query["page"] ?? "1"), 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(String(req.query["limit"] ?? "20"), 10) || 20));
+  const offset = (page - 1) * limit;
+  const revealPhone = String(req.query["reveal"] ?? "").toLowerCase() === "true" || req.query["reveal"] === "1";
+
+  const orderModeFilter = typeof req.query["orderMode"] === "string" ? req.query["orderMode"].trim() : "";
+  const paymentStatusFilter = typeof req.query["paymentStatus"] === "string" ? req.query["paymentStatus"].trim() : "";
+  const orderStatusFilter = typeof req.query["orderStatus"] === "string" ? req.query["orderStatus"].trim() : "";
+  const floorIdFilter = req.query["floorId"] ? parseInt(String(req.query["floorId"]), 10) : NaN;
+  const roomIdFilter = req.query["roomId"] ? parseInt(String(req.query["roomId"]), 10) : NaN;
+  const tableNumberFilter = typeof req.query["tableNumber"] === "string" ? req.query["tableNumber"].trim() : "";
+  const fromParam = typeof req.query["from"] === "string" ? req.query["from"].trim() : "";
+  const toParam = typeof req.query["to"] === "string" ? req.query["to"].trim() : "";
+
+  // Normalize query digits cleanly without sacrificing partial suffix search:
+  // - 10-digit, 11-digit (0-prefixed), 12-digit (91-prefixed) resolve to canonical variants + 10-digit suffix
+  // - Any 4+ digit suffix uses indexed reverse(customer_phone_digits) LIKE reverse(suffix) || '%'
+  let core10: string | null = null;
+  if (queryDigits.length === 10) {
+    core10 = queryDigits;
+  } else if (queryDigits.length === 11 && queryDigits.startsWith("0")) {
+    core10 = queryDigits.slice(1);
+  } else if (queryDigits.length === 12 && queryDigits.startsWith("91")) {
+    core10 = queryDigits.slice(2);
+  }
+
+  const suffixToMatch = core10 ?? queryDigits;
+  const reversedPrefix = `${suffixToMatch.split("").reverse().join("")}%`;
+  const exactVariants = core10 ? [core10, `91${core10}`, `0${core10}`] : [queryDigits];
+
+  const phoneMatchCondition =
+    core10 !== null
+      ? or(
+          inArray(orders.customerPhoneDigits, exactVariants),
+          sql`reverse(${orders.customerPhoneDigits}) LIKE ${reversedPrefix}`,
+        )
+      : sql`reverse(${orders.customerPhoneDigits}) LIKE ${reversedPrefix}`;
+
+  let fromDate: Date | null = null;
+  let toDate: Date | null = null;
+  if (fromParam) {
+    const d = new Date(fromParam.includes("T") ? fromParam : `${fromParam}T00:00:00`);
+    if (!isNaN(d.getTime())) fromDate = d;
+  }
+  if (toParam) {
+    const d = new Date(toParam.includes("T") ? toParam : `${toParam}T23:59:59.999`);
+    if (!isNaN(d.getTime())) toDate = d;
+  }
+
+  const whereClause = and(
+    eq(orders.restaurantId, user.restaurantId),
+    phoneMatchCondition,
+    orderModeFilter &&
+      orderModeFilter !== "all" &&
+      (orderModeFilter === "dine_in" || orderModeFilter === "takeaway" || orderModeFilter === "room_service")
+      ? eq(orders.orderMode, orderModeFilter)
+      : undefined,
+    paymentStatusFilter &&
+      paymentStatusFilter !== "all" &&
+      (paymentStatusFilter === "unpaid" ||
+        paymentStatusFilter === "paid" ||
+        paymentStatusFilter === "manual_review" ||
+        paymentStatusFilter === "awaiting_verification")
+      ? eq(orders.paymentStatus, paymentStatusFilter)
+      : undefined,
+    orderStatusFilter && orderStatusFilter !== "all"
+      ? eq(
+          orders.status,
+          orderStatusFilter as
+            | "ordered"
+            | "pending_payment"
+            | "awaiting_confirmation"
+            | "pending"
+            | "confirmed"
+            | "preparing"
+            | "ready"
+            | "completed"
+            | "cancelled"
+            | "payment_failed",
+        )
+      : undefined,
+    !isNaN(floorIdFilter) ? eq(orders.hotelFloorId, floorIdFilter) : undefined,
+    !isNaN(roomIdFilter) ? eq(orders.hotelRoomId, roomIdFilter) : undefined,
+    tableNumberFilter
+      ? sql`${orders.tableNumber} ILIKE ${`%${tableNumberFilter}%`}`
+      : undefined,
+    fromDate ? gte(orders.createdAt, fromDate) : undefined,
+    toDate ? lte(orders.createdAt, toDate) : undefined,
+  );
+
+  const [aggStats] = await db
+    .select({
+      total: sql<number>`count(*)::int`,
+      paidOrders: sql<number>`count(*) FILTER (WHERE ${orders.paymentStatus} = 'paid')::int`,
+      unpaidOrders: sql<number>`count(*) FILTER (WHERE ${orders.paymentStatus} <> 'paid' AND ${orders.status} NOT IN ('cancelled', 'payment_failed'))::int`,
+      totalRevenue: sql<number>`coalesce(sum(CASE WHEN ${orders.status} NOT IN ('cancelled', 'payment_failed') THEN ${orders.total} ELSE 0 END), 0)::double precision`,
+    })
+    .from(orders)
+    .where(whereClause);
+
+  const total = aggStats?.total ?? 0;
+
+  if (total === 0) {
+    res.json({
+      orders: [],
+      total: 0,
+      page,
+      limit,
+      totalPages: 0,
+      queryDigits,
+      summary: {
+        totalOrders: 0,
+        paidOrders: 0,
+        unpaidOrders: 0,
+        totalRevenue: 0,
+      },
+    });
+    return;
+  }
+
+  const matchedOrders = await db
+    .select({
+      id: orders.id,
+      sessionId: orders.sessionId,
+      tableId: orders.tableId,
+      tableNumber: orders.tableNumber,
+      customerName: orders.customerName,
+      customerPhone: orders.customerPhone,
+      status: orders.status,
+      subtotal: orders.subtotal,
+      tax: orders.tax,
+      total: orders.total,
+      paymentStatus: orders.paymentStatus,
+      paymentMethod: orders.paymentMethod,
+      paymentVerificationStatus: orders.paymentVerificationStatus,
+      verificationMethod: orders.verificationMethod,
+      notes: orders.notes,
+      hasScreenshot: sql<boolean>`(${orders.paymentScreenshotUrl} IS NOT NULL AND length(btrim(${orders.paymentScreenshotUrl})) > 0)`,
+      orderMode: orders.orderMode,
+      hotelStaySessionId: orders.hotelStaySessionId,
+      hotelRoomId: orders.hotelRoomId,
+      hotelFloorId: orders.hotelFloorId,
+      roomNumber: orders.roomNumber,
+      floorName: orders.floorName,
+      paidAt: orders.paidAt,
+      verifiedAt: orders.verifiedAt,
+      createdAt: orders.createdAt,
+      updatedAt: orders.updatedAt,
+    })
+    .from(orders)
+    .where(whereClause)
+    .orderBy(desc(orders.createdAt), desc(orders.id))
+    .limit(limit)
+    .offset(offset);
+
+  const orderIds = matchedOrders.map((o) => o.id);
+  const sessionIds = [
+    ...new Set(matchedOrders.map((o) => o.sessionId).filter((id): id is number => id !== null)),
+  ];
+  const stayIds = [
+    ...new Set(
+      matchedOrders.map((o) => o.hotelStaySessionId).filter((id): id is number => id !== null),
+    ),
+  ];
+
+  const [itemRows, billRows, stayRows] = await Promise.all([
+    orderIds.length > 0
+      ? db.select().from(orderItems).where(inArray(orderItems.orderId, orderIds)).orderBy(asc(orderItems.id))
+      : Promise.resolve([] as (typeof orderItems.$inferSelect)[]),
+    sessionIds.length > 0
+      ? db
+          .select({
+            id: sessionBills.id,
+            sessionId: sessionBills.sessionId,
+            billNumber: sessionBills.billNumber,
+            status: sessionBills.status,
+            subtotal: sessionBills.subtotal,
+            tax: sessionBills.tax,
+            total: sessionBills.total,
+            verifiedAt: sessionBills.verifiedAt,
+          })
+          .from(sessionBills)
+          .where(
+            and(
+              eq(sessionBills.restaurantId, user.restaurantId),
+              inArray(sessionBills.sessionId, sessionIds),
+              ne(sessionBills.status, "cancelled" as const),
+            ),
+          )
+      : Promise.resolve(
+          [] as Array<{
+            id: number;
+            sessionId: number;
+            billNumber: string;
+            status: typeof sessionBills.$inferSelect.status;
+            subtotal: number;
+            tax: number;
+            total: number;
+            verifiedAt: Date | null;
+          }>,
+        ),
+    stayIds.length > 0
+      ? db
+          .select({
+            id: hotelStaySessions.id,
+            status: hotelStaySessions.status,
+            guestName: hotelStaySessions.guestName,
+          })
+          .from(hotelStaySessions)
+          .where(
+            and(
+              eq(hotelStaySessions.restaurantId, user.restaurantId),
+              inArray(hotelStaySessions.id, stayIds),
+            ),
+          )
+      : Promise.resolve(
+          [] as Array<{
+            id: number;
+            status: typeof hotelStaySessions.$inferSelect.status;
+            guestName: string | null;
+          }>,
+        ),
+  ]);
+
+  const itemsByOrder = new Map<number, (typeof orderItems.$inferSelect)[]>();
+  for (const it of itemRows) {
+    if (!itemsByOrder.has(it.orderId)) itemsByOrder.set(it.orderId, []);
+    itemsByOrder.get(it.orderId)!.push(it);
+  }
+
+  const billBySession = new Map<number, (typeof billRows)[number]>();
+  for (const b of billRows) {
+    if (!billBySession.has(b.sessionId)) billBySession.set(b.sessionId, b);
+  }
+
+  const stayById = new Map(stayRows.map((s) => [s.id, s]));
+
+  res.json({
+    orders: matchedOrders.map((o) => {
+      const bill = o.sessionId ? billBySession.get(o.sessionId) ?? null : null;
+      const stayInfo = o.hotelStaySessionId ? stayById.get(o.hotelStaySessionId) ?? null : null;
+      return {
+        id: o.id,
+        sessionId: o.sessionId,
+        tableId: o.tableId,
+        tableNumber: o.tableNumber,
+        customerName: o.customerName,
+        customerPhoneMasked: maskPhone(o.customerPhone),
+        customerPhone: revealPhone ? o.customerPhone : null,
+        status: o.status,
+        subtotal: o.subtotal,
+        tax: o.tax,
+        total: o.total,
+        paymentStatus: o.paymentStatus,
+        paymentMethod: o.paymentMethod ?? null,
+        paymentVerificationStatus: o.paymentVerificationStatus ?? null,
+        verificationMethod: o.verificationMethod ?? null,
+        notes: o.notes ?? null,
+        hasScreenshot: Boolean(o.hasScreenshot),
+        orderMode: o.orderMode ?? (o.tableId ? "dine_in" : "takeaway"),
+        hotelStaySessionId: o.hotelStaySessionId ?? null,
+        hotelRoomId: o.hotelRoomId ?? null,
+        hotelFloorId: o.hotelFloorId ?? null,
+        roomNumber: o.roomNumber ?? null,
+        floorName: o.floorName ?? null,
+        stayStatus: stayInfo?.status ?? null,
+        stayGuestName: stayInfo?.guestName ?? null,
+        paidAt: o.paidAt?.toISOString() ?? null,
+        verifiedAt: o.verifiedAt?.toISOString() ?? null,
+        createdAt: o.createdAt.toISOString(),
+        updatedAt: o.updatedAt.toISOString(),
+        items: (itemsByOrder.get(o.id) ?? []).map((it) => ({
+          id: it.id,
+          name: it.name,
+          quantity: it.quantity,
+          unitPrice: it.unitPrice,
+          isVeg: it.isVeg,
+          notes: it.notes ?? null,
+        })),
+        sessionBill: bill
+          ? {
+              id: bill.id,
+              billNumber: bill.billNumber,
+              status: bill.status,
+              subtotal: bill.subtotal,
+              tax: bill.tax,
+              total: bill.total,
+              verifiedAt: bill.verifiedAt?.toISOString() ?? null,
+            }
+          : null,
+      };
+    }),
+    total,
+    page,
+    limit,
+    totalPages: Math.ceil(total / limit),
+    queryDigits,
+    summary: {
+      totalOrders: aggStats?.total ?? 0,
+      paidOrders: aggStats?.paidOrders ?? 0,
+      unpaidOrders: aggStats?.unpaidOrders ?? 0,
+      totalRevenue: Number((aggStats?.totalRevenue ?? 0).toFixed(2)),
+    },
+  });
+};
+
+const getOwnerOrderScreenshot: RequestHandler = async (req, res) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
+
+  const orderId = parseInt(String(req.params.orderId), 10);
+  if (isNaN(orderId) || orderId <= 0) {
+    res.status(400).json({ error: "Invalid order ID" });
+    return;
+  }
+
+  const [order] = await db
+    .select({
+      id: orders.id,
+      paymentScreenshotUrl: orders.paymentScreenshotUrl,
+    })
+    .from(orders)
+    .where(and(eq(orders.id, orderId), eq(orders.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (!order) {
+    res.status(404).json({ error: "Order not found" });
+    return;
+  }
+
+  const normalizedUrl = normalizeStoredScreenshotUrl(order.paymentScreenshotUrl);
+  if (!normalizedUrl) {
+    res.status(404).json({ error: "No screenshot available for this order" });
+    return;
+  }
+
+  res.json({ orderId: order.id, screenshotUrl: normalizedUrl });
+};
+
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 router.get("/owner/restaurant/summary", requireOwner, getRestaurantSummary);
@@ -3198,7 +4079,9 @@ router.delete("/owner/tables/:tableId", requireOwner, deleteTable);
 router.post("/owner/tables/:tableId/qr", requireOwner, regenerateQr);
 
 router.get("/owner/orders/stream", requireOwner, streamOrders);
+router.get("/owner/orders/search-by-phone", requireOwner, searchOrdersByPhone);
 router.get("/owner/orders", requireOwner, listOrders);
+router.get("/owner/orders/:orderId/screenshot", requireOwner, getOwnerOrderScreenshot);
 router.get("/owner/orders/:orderId", requireOwner, getOwnerOrder);
 router.put("/owner/orders/:orderId", requireOwner, updateOrder);
 router.patch("/owner/orders/:orderId", requireOwner, updateOrder);

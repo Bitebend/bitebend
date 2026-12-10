@@ -63,25 +63,71 @@ app.use(
 app.use(express.json({ limit: "25mb" }));
 app.use(express.urlencoded({ extended: true, limit: "25mb" }));
 
-app.use(
-  session({
-    store: new PgSession({
-      pool,
-      tableName: "sessions",
-      createTableIfMissing: false,
-    }),
-    secret: process.env.SESSION_SECRET ?? "dev-secret-change-in-prod",
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      httpOnly: true,
-      secure: true,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-      sameSite: "none",
-      partitioned: true,
-    } as any,
-  }),
-);
+const httpsSessionStore = new PgSession({
+  pool,
+  tableName: "sessions",
+  createTableIfMissing: false,
+});
+const localHttpSessionStore = new PgSession({
+  pool,
+  tableName: "sessions",
+  createTableIfMissing: false,
+  pruneSessionInterval: false,
+});
+const sessionSecret = process.env.SESSION_SECRET ?? "dev-secret-change-in-prod";
+const SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+const httpsSessionMiddleware = session({
+  store: httpsSessionStore,
+  secret: sessionSecret,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    secure: true,
+    maxAge: SESSION_MAX_AGE_MS,
+    sameSite: "none",
+    partitioned: true,
+  } as any,
+});
+
+const localHttpSessionMiddleware = session({
+  store: localHttpSessionStore,
+  secret: sessionSecret,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    secure: false,
+    maxAge: SESSION_MAX_AGE_MS,
+    sameSite: "lax",
+  },
+});
+
+app.use((req, res, next) => {
+  const xfProto = String(req.headers["x-forwarded-proto"] ?? "")
+    .toLowerCase()
+    .split(",")[0]
+    .trim();
+  const isHttps = req.secure || xfProto === "https";
+  const rawHost = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  const hostHeader = rawHost.startsWith("[")
+    ? (rawHost.match(/^\[([^\]]+)\]/)?.[1] ?? rawHost)
+    : rawHost.split(":")[0];
+  const isLocalHost =
+    hostHeader === "localhost" || hostHeader === "127.0.0.1" || hostHeader === "::1";
+  const useLocalHttpCookie =
+    !isHttps && (isLocalHost || process.env.NODE_ENV !== "production");
+
+  return (useLocalHttpCookie ? localHttpSessionMiddleware : httpsSessionMiddleware)(
+    req,
+    res,
+    next,
+  );
+});
 
 // Ensure DB migrations/seed finish before handling API traffic (except liveness probe)
 app.use("/api", async (req, _res, next) => {

@@ -7,14 +7,25 @@ import {
   Phone,
   Loader2,
   CheckCircle2,
+  BedDouble,
+  ShieldCheck,
 } from "lucide-react";
-import type { RestaurantData, CartItem, OrderType } from "./types";
+import type { RestaurantData, CartItem, OrderType, HotelVerifiedStay } from "./types";
 
 interface Props {
   restaurant: RestaurantData;
   cart: CartItem[];
   orderType: OrderType | null;
   manualTableNumber: string;
+  roomNumber?: string | null;
+  floorName?: string | null;
+  otpRequired?: boolean;
+  roomPhoneLock?: boolean;
+  verifiedPhoneTenDigit?: string | null;
+  verifiedActiveStay?: HotelVerifiedStay | null;
+  linkToHotelStay?: boolean;
+  onLinkToHotelStayChange?: (linked: boolean) => void;
+  onSwitchVerifiedPhone?: () => void;
   customerName: string;
   onCustomerNameChange: (name: string) => void;
   customerPhone: string;
@@ -82,6 +93,15 @@ export function CheckoutView({
   cart,
   orderType,
   manualTableNumber,
+  roomNumber,
+  floorName,
+  otpRequired = false,
+  roomPhoneLock = false,
+  verifiedPhoneTenDigit,
+  verifiedActiveStay,
+  linkToHotelStay = false,
+  onLinkToHotelStayChange,
+  onSwitchVerifiedPhone,
   customerName,
   onCustomerNameChange,
   customerPhone,
@@ -96,6 +116,9 @@ export function CheckoutView({
   onSubmit,
   onBack,
 }: Props) {
+  const isPhoneLockedToVerified =
+    Boolean(otpRequired && verifiedPhoneTenDigit) &&
+    (orderType === "room_service" || (orderType === "dine_in" && linkToHotelStay));
   const inputStyle: React.CSSProperties = {
     width: "100%", height: "44px",
     paddingLeft: "40px", paddingRight: "12px",
@@ -152,6 +175,11 @@ export function CheckoutView({
                 <ShoppingBag style={{ width: "12px", height: "12px" }} />
                 Take Away
               </>
+            ) : orderType === "room_service" ? (
+              <>
+                <BedDouble style={{ width: "12px", height: "12px" }} />
+                {roomNumber ? `Room ${roomNumber}` : "Room Service"}
+              </>
             ) : (
               <>
                 <UtensilsCrossed style={{ width: "12px", height: "12px" }} />
@@ -189,7 +217,35 @@ export function CheckoutView({
             </div>
 
             <div>
-              <FieldLabel>WhatsApp Number *</FieldLabel>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "6px" }}>
+                <label style={{ fontSize: "12px", fontWeight: 600, color: C.ink }}>
+                  WhatsApp Number *
+                </label>
+                {isPhoneLockedToVerified ? (
+                  <span style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "4px",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                    color: C.green,
+                  }}>
+                    <ShieldCheck style={{ width: "12px", height: "12px" }} />
+                    OTP Verified
+                  </span>
+                ) : !otpRequired && orderType === "room_service" && roomPhoneLock ? (
+                  <span style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "4px",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                    color: "#9a3412",
+                  }}>
+                    Room-Locked Phone
+                  </span>
+                ) : null}
+              </div>
               <div style={{ position: "relative" }}>
                 <Phone style={{
                   position: "absolute", left: "12px", top: "50%",
@@ -197,20 +253,116 @@ export function CheckoutView({
                   width: "16px", height: "16px", color: C.muted,
                 }} />
                 <input
-                  style={inputStyle}
+                  style={{
+                    ...inputStyle,
+                    backgroundColor: isPhoneLockedToVerified ? "#f9fafb" : "#fff",
+                    color: isPhoneLockedToVerified ? "#374151" : C.ink,
+                  }}
                   placeholder="10-digit number"
                   type="tel"
                   inputMode="numeric"
                   maxLength={10}
-                  value={customerPhone}
+                  readOnly={isPhoneLockedToVerified}
+                  value={isPhoneLockedToVerified && verifiedPhoneTenDigit ? verifiedPhoneTenDigit : customerPhone}
                   onChange={(e) => {
+                    if (isPhoneLockedToVerified) return;
                     const v = e.target.value.replace(/\D/g, "").slice(0, 10);
                     onCustomerPhoneChange(v);
                   }}
                   required
                 />
               </div>
+              {orderType === "room_service" && isPhoneLockedToVerified && onSwitchVerifiedPhone && (
+                <button
+                  type="button"
+                  onClick={onSwitchVerifiedPhone}
+                  style={{
+                    marginTop: "6px",
+                    fontSize: "11px",
+                    fontWeight: 600,
+                    color: C.orange,
+                    background: "none",
+                    border: "none",
+                    padding: 0,
+                    cursor: "pointer",
+                    textDecoration: "underline",
+                  }}
+                >
+                  Change verified mobile number
+                </button>
+              )}
             </div>
+
+            {orderType === "room_service" && (
+              <div style={{
+                backgroundColor: "#fff7ed",
+                border: "1px solid #fed7aa",
+                borderRadius: "10px",
+                padding: "10px 12px",
+                fontSize: "12px",
+                color: "#9a3412",
+                display: "flex",
+                alignItems: "flex-start",
+                gap: "8px",
+              }}>
+                <BedDouble style={{ width: "15px", height: "15px", color: C.orange, flexShrink: 0, marginTop: "1px" }} />
+                <div>
+                  <span style={{ fontWeight: 700 }}>
+                    Delivering to {floorName ? `${floorName} · ` : ""}Room {roomNumber}
+                  </span>
+                  {restaurant.hotelOrderHandlingMode === "combined" && (
+                    <p style={{ margin: "2px 0 0", fontSize: "11px", color: "#9a3412" }}>
+                      Combined hotel billing is active — this order links to your active stay.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {orderType === "dine_in" &&
+              restaurant.businessType === "hotel" &&
+              (verifiedActiveStay || !otpRequired) &&
+              onLinkToHotelStayChange && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: "10px",
+                    backgroundColor: linkToHotelStay ? "#fff7ed" : "#faf9f6",
+                    border: `1px solid ${linkToHotelStay ? "#fed7aa" : C.border}`,
+                    borderRadius: "10px",
+                    padding: "10px 12px",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={linkToHotelStay}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      onLinkToHotelStayChange(next);
+                      if (next && otpRequired && verifiedPhoneTenDigit) {
+                        onCustomerPhoneChange(verifiedPhoneTenDigit);
+                      }
+                    }}
+                    style={{ marginTop: "2px", accentColor: C.orange }}
+                  />
+                  <div style={{ fontSize: "12px", color: C.ink }}>
+                    <div style={{ fontWeight: 700 }}>
+                      {verifiedActiveStay
+                        ? `Link to my hotel stay (Room ${verifiedActiveStay.roomNumber})`
+                        : "Link to my hotel stay"}
+                    </div>
+                    <div style={{ fontSize: "11px", color: C.muted, marginTop: "2px" }}>
+                      {verifiedActiveStay
+                        ? restaurant.hotelOrderHandlingMode === "combined"
+                          ? "Combines this dining order with your active room stay."
+                          : "Associates this dining order with your active hotel stay."
+                        : "Uses your checked-in mobile number above to associate this dining order with your active hotel stay."}
+                    </div>
+                  </div>
+                </label>
+              )}
 
             <div>
               <FieldLabel>Special Requests <span style={{ fontWeight: 400, color: C.muted }}>(optional)</span></FieldLabel>

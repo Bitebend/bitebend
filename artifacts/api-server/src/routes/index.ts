@@ -22,6 +22,7 @@ import restaurantsRouter from "./restaurants";
 import staffRouter from "./staff";
 import messagingHandoffRouter from "./messagingHandoff";
 import ownerProfilePinRouter from "./ownerProfilePin";
+import hotelRouter from "./hotel";
 
 const router: IRouter = Router();
 
@@ -30,6 +31,7 @@ router.use(authRouter);
 router.use(adminAuthRouter);
 router.use(menuRouter);
 router.use(ownerProfilePinRouter);
+router.use(hotelRouter);
 router.use(ownerRouter);
 router.use(adminRouter);
 router.use(sensitiveAuthRouter);

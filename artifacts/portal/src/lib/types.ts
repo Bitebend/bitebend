@@ -4,6 +4,8 @@ export interface AuthUser {
   name: string;
   role: "super_admin" | "owner" | "partner";
   restaurantId: number | null;
+  businessType?: "restaurant" | "hotel";
+  hotelOrderHandlingMode?: "combined" | "separate";
 }
 
 export interface PartnerProfile {
@@ -151,6 +153,8 @@ export interface Restaurant {
   whatsappNumber: string | null;
   taxPercent: number;
   seatingLabel: string | null;
+  businessType?: "restaurant" | "hotel";
+  hotelOrderHandlingMode?: "combined" | "separate";
   approvalStatus: "pending" | "approved" | "rejected";
   approvalNote: string | null;
   planId: number | null;
@@ -170,6 +174,8 @@ export interface RestaurantSummary {
   name: string;
   slug: string;
   seatingLabel: string | null;
+  businessType?: "restaurant" | "hotel";
+  hotelOrderHandlingMode?: "combined" | "separate";
   customerLimit: number;
   customersUsed: number;
   subscriptionStatus: "active" | "exhausted" | "suspended" | "expired";
@@ -208,6 +214,8 @@ export interface RestaurantProfile {
   paymentQrEnabled: boolean;
   whatsappNumber: string | null;
   taxPercent: number;
+  businessType?: "restaurant" | "hotel";
+  hotelOrderHandlingMode?: "combined" | "separate";
 }
 
 export interface ProfilePinActiveChallenge {
@@ -379,11 +387,28 @@ export interface HistoryOrderItem {
   notes: string | null;
 }
 
+export interface HistoryHotelSettlement {
+  id: number;
+  finalBillNumber: string | null;
+  status: string;
+  paymentMethod: string | null;
+  subtotalAmount: number;
+  taxAmount: number;
+  totalPayableAmount: number;
+  roomServiceTotal: number;
+  dineInTotal: number;
+  settledAmount: number;
+  previouslyPaidAmount: number;
+  settledAt: string | null;
+  verifiedAt: string | null;
+}
+
 export interface HistoryOrder {
   id: number;
   customerName: string;
   customerPhone: string;
   status: string;
+  orderMode?: "dine_in" | "takeaway" | "room_service";
   subtotal: number;
   tax: number;
   total: number;
@@ -394,9 +419,13 @@ export interface HistoryOrder {
 
 export interface HistorySession {
   id: number;
-  /** Null for takeaway sessions */
+  /** Null for takeaway / room_service sessions */
   tableNumber: string | null;
-  sessionType: "dine_in" | "takeaway";
+  sessionType: "dine_in" | "takeaway" | "room_service";
+  hotelStaySessionId?: number | null;
+  hotelRoomId?: number | null;
+  roomNumber?: string | null;
+  floorName?: string | null;
   status: "active" | "awaiting_payment" | "awaiting_verification" | "paid" | "closed";
   orderCount: number;
   itemCount: number;
@@ -405,6 +434,7 @@ export interface HistorySession {
   customerPhone: string | null;
   sessionOpenedAt: string;
   sessionClosedAt: string | null;
+  hotelSettlement?: HistoryHotelSettlement | null;
   bill: HistorySessionBill | null;
 }
 
@@ -436,10 +466,16 @@ export interface SessionSummary {
   id: number;
   /** Null for takeaway sessions */
   tableNumber: string | null;
-  sessionType: "dine_in" | "takeaway";
+  sessionType: "dine_in" | "takeaway" | "room_service";
   /** Normalized phone used to group takeaway orders (e.g. "919876543210") */
   customerPhone: string | null;
   status: "active" | "awaiting_payment" | "awaiting_verification" | "paid" | "closed";
+  hotelStaySessionId?: number | null;
+  hotelRoomId?: number | null;
+  hotelFloorId?: number | null;
+  roomNumber?: string | null;
+  floorName?: string | null;
+  isPaidSession?: boolean;
   assignedWaiterId?: number | null;
   assignedWaiterName?: string | null;
   isWaiterInactive?: boolean;
@@ -458,6 +494,12 @@ export interface Order {
   sessionId: number | null;
   tableId: number | null;
   tableNumber: string | null;
+  orderMode?: "dine_in" | "takeaway" | "room_service";
+  hotelStaySessionId?: number | null;
+  hotelRoomId?: number | null;
+  hotelFloorId?: number | null;
+  roomNumber?: string | null;
+  floorName?: string | null;
   assignedWaiterId?: number | null;
   assignedWaiterName?: string | null;
   assignmentSource?: "inherited" | "manual_override" | null;
@@ -485,6 +527,8 @@ export interface Order {
 
 export interface DashboardStats {
   restaurantName: string | null;
+  businessType?: "restaurant" | "hotel";
+  hotelOrderHandlingMode?: "combined" | "separate";
   todayOrders: number;
   todayRevenue: number;
   activeOrders: number;
@@ -654,5 +698,422 @@ export interface PartnerDashboardData {
   recentRestaurants: PartnerRestaurantItem[];
   recentCommissions: PartnerCommissionItem[];
   isUnderReview?: boolean;
+}
+
+// ── Hotel Support Types ───────────────────────────────────────────────────────
+
+export interface HotelFloor {
+  id: number;
+  name: string;
+  floorNumber: number;
+  isActive: boolean;
+  roomCount: number;
+  createdAt: string;
+}
+
+export interface HotelStaySummary {
+  staySessionId: number;
+  roomServiceOrdersCount: number;
+  roomServiceTotal: number;
+  roomServicePaidTotal: number;
+  roomServiceUnpaidTotal: number;
+  tableDineInOrdersCount: number;
+  tableDineInTotal: number;
+  tableDineInPaidTotal: number;
+  tableDineInUnpaidTotal: number;
+  combinedTotal: number;
+  paidTotal: number;
+  pendingTotal: number;
+  unsettledOrdersCount: number;
+  openFoodSessionsCount: number;
+  canCheckoutCleanly: boolean;
+}
+
+export interface HotelStayRecord {
+  id: number;
+  roomId: number;
+  floorId: number;
+  roomNumber: string;
+  floorName: string;
+  guestName: string | null;
+  customerPhone: string;
+  roomPhoneLock: boolean;
+  status: "active" | "checked_out";
+  notes: string | null;
+  checkedInAt: string;
+  checkedOutAt: string | null;
+  summary: HotelStaySummary | null;
+}
+
+export interface HotelRoom {
+  id: number;
+  floorId: number;
+  floorName: string | null;
+  roomNumber: string;
+  roomType: string | null;
+  isActive: boolean;
+  isOccupied: boolean;
+  activeStay: {
+    id: number;
+    guestName: string | null;
+    customerPhone: string;
+    roomPhoneLock: boolean;
+    status: "active" | "checked_out";
+    checkedInAt: string;
+    summary: HotelStaySummary | null;
+  } | null;
+  createdAt: string;
+}
+
+export interface HotelOverviewResponse {
+  businessType: "restaurant" | "hotel";
+  hotelOrderHandlingMode: "combined" | "separate";
+  commonQrUrl: string;
+  floors: HotelFloor[];
+  rooms: HotelRoom[];
+  activeStays: HotelStayRecord[];
+  checkedOutStays: HotelStayRecord[];
+}
+
+export interface HotelStayDetailOrder {
+  id: number;
+  orderMode: "room_service" | "dine_in" | "takeaway";
+  sessionId: number | null;
+  tableNumber: string | null;
+  roomNumber: string | null;
+  floorName: string | null;
+  status: string;
+  paymentStatus: string;
+  paymentMethod: string | null;
+  subtotal: number;
+  tax: number;
+  total: number;
+  createdAt: string;
+  items: Array<{
+    id: number;
+    name: string;
+    quantity: number;
+    unitPrice: number;
+    isVeg: boolean | null;
+  }>;
+}
+
+export interface HotelStayActivityLog {
+  id: number;
+  action: string;
+  metadata: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface HotelStayDetailResponse {
+  stay: Omit<HotelStayRecord, "summary">;
+  summary: HotelStaySummary | null;
+  orders: HotelStayDetailOrder[];
+  paidOrders: HotelStayDetailOrder[];
+  pendingOrders: HotelStayDetailOrder[];
+  linkedSessions: Array<{
+    id: number;
+    sessionType: "dine_in" | "takeaway" | "room_service";
+    tableNumber: string | null;
+    roomNumber: string | null;
+    floorName: string | null;
+    status: string;
+    createdAt: string;
+  }>;
+  logs: HotelStayActivityLog[];
+}
+
+export interface HotelRevenueAnalytics {
+  dateRange: string;
+  from: string | null;
+  to: string | null;
+  roomServiceRevenue: number;
+  roomServicePaidRevenue: number;
+  roomServicePendingRevenue: number;
+  roomServiceOrderCount: number;
+  roomServiceSessionCount: number;
+  tableDineInRevenue: number;
+  tableDineInPaidRevenue: number;
+  tableDineInPendingRevenue: number;
+  tableDineInOrderCount: number;
+  tableDineInSessionCount: number;
+  stayLinkedDineInRevenue: number;
+  walkInDineInRevenue: number;
+  stayLinkedDineInPendingRevenue?: number;
+  walkInDineInPendingRevenue?: number;
+  takeawayRevenue: number;
+  takeawayPaidRevenue?: number;
+  takeawayPendingRevenue?: number;
+  takeawayOrderCount: number;
+  takeawaySessionCount: number;
+  combinedHotelRevenue: number;
+  combinedStayRevenue: number;
+  combinedStayPendingRevenue?: number;
+  totalPendingRevenue?: number;
+  totalPropertyRevenue: number;
+  consolidatedSettlementsCount?: number;
+  consolidatedSettlementsPaidAmount?: number;
+  consolidatedSettlementsPreviouslyPaidAmount?: number;
+  activeStaysCount: number;
+  checkedOutStaysCount: number;
+  totalRoomsCount: number;
+}
+
+export interface StayCheckoutBillSummary {
+  billId: number;
+  sessionId: number;
+  sessionType: "room_service" | "dine_in";
+  tableNumber: string | null;
+  roomNumber: string | null;
+  billNumber: string;
+  subtotal: number;
+  tax: number;
+  total: number;
+  status: string;
+  createdAt: string;
+  verifiedAt: string | null;
+}
+
+export interface StayCheckoutOrderDto {
+  id: number;
+  sessionId: number | null;
+  status: string;
+  paymentStatus: string;
+  paymentMethod: string | null;
+  subtotal: number;
+  tax: number;
+  total: number;
+  tableNumber: string | null;
+  roomNumber: string | null;
+  createdAt: string;
+  items: Array<{
+    id: number;
+    name: string;
+    quantity: number;
+    unitPrice: number;
+    isVeg: boolean;
+  }>;
+}
+
+export interface StayCheckoutCategorySection {
+  category: "room_service" | "dine_in";
+  label: string;
+  ordersCount: number;
+  payableOrdersCount: number;
+  incompleteOrdersCount: number;
+  subtotal: number;
+  tax: number;
+  total: number;
+  paidAmount: number;
+  outstandingAmount: number;
+  orders: StayCheckoutOrderDto[];
+}
+
+export interface StayCheckoutSessionDetail {
+  sessionId: number;
+  sessionType: "room_service" | "dine_in";
+  status: string;
+  tableNumber: string | null;
+  roomNumber: string | null;
+  floorName: string | null;
+  customerPhone: string | null;
+  createdAt: string;
+  updatedAt: string;
+  payableOrdersCount: number;
+  incompleteOrdersCount: number;
+  allOrdersCompleted: boolean;
+  allOrdersManuallyPaid: boolean;
+  payableSubtotal: number;
+  payableTax: number;
+  payableTotal: number;
+  bill: StayCheckoutBillSummary | null;
+  outstandingAmount: number;
+  isAlreadyPaid: boolean;
+  needsBillGeneration: boolean;
+  isBlockingCheckout: boolean;
+  blockingReason: "INCOMPLETE_ORDERS" | null;
+  orders: StayCheckoutOrderDto[];
+}
+
+export interface HotelCheckoutSettlementItemDto {
+  id: number;
+  checkoutSettlementId: number;
+  sessionId: number;
+  billId: number | null;
+  orderId: number | null;
+  sessionType: "room_service" | "dine_in";
+  orderMode: "room_service" | "dine_in" | null;
+  billNumber: string | null;
+  orderSubtotal: number;
+  orderTax: number;
+  orderTotal: number;
+  originalPaymentStatus: string | null;
+  originalBillTotal: number;
+  settledAmount: number;
+  settlementStatus: string;
+  createdAt: string;
+}
+
+export interface HotelCheckoutSettlementDto {
+  id: number;
+  staySessionId: number;
+  idempotencyKey: string;
+  finalBillNumber: string | null;
+  status: string;
+  paymentMethod: string | null;
+  subtotalAmount: number;
+  taxAmount: number;
+  totalPayableAmount: number;
+  roomServiceTotal: number;
+  roomServicePaidAmount: number;
+  dineInTotal: number;
+  dineInPaidAmount: number;
+  roomServiceBillsTotal: number;
+  dineInBillsTotal: number;
+  settledAmount: number;
+  previouslyPaidAmount: number;
+  paymentReference: string | null;
+  notes: string | null;
+  settledBy: number | null;
+  settledAt: string | null;
+  verifiedBy: number | null;
+  verifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  items: HotelCheckoutSettlementItemDto[];
+}
+
+export interface StayCheckoutSummaryResponse {
+  stay: {
+    id: number;
+    roomId: number;
+    floorId: number;
+    roomNumber: string;
+    floorName: string;
+    guestName: string | null;
+    customerPhone: string;
+    roomPhoneLock: boolean;
+    status: "active" | "checked_out";
+    notes: string | null;
+    checkedInAt: string;
+    checkedOutAt: string | null;
+  };
+  finalBillNumber: string | null;
+  roomServiceSection: StayCheckoutCategorySection;
+  dineInSection: StayCheckoutCategorySection;
+  roomServiceSessions: StayCheckoutSessionDetail[];
+  dineInSessions: StayCheckoutSessionDetail[];
+  outstandingBills: StayCheckoutBillSummary[];
+  alreadyPaidBills: StayCheckoutBillSummary[];
+  unbilledCompletedSessions: Array<{
+    sessionId: number;
+    sessionType: "room_service" | "dine_in";
+    tableNumber: string | null;
+    payableOrdersCount: number;
+    subtotal: number;
+    tax: number;
+    total: number;
+  }>;
+  incompleteSessions: Array<{
+    sessionId: number;
+    sessionType: "room_service" | "dine_in";
+    tableNumber: string | null;
+    incompleteOrdersCount: number;
+  }>;
+  incompleteOrders: Array<{
+    id: number;
+    sessionId: number | null;
+    orderMode: "room_service" | "dine_in";
+    tableNumber: string | null;
+    status: string;
+    total: number;
+  }>;
+  emptyCancelledSessionsCount: number;
+  combinedSubtotal: number;
+  combinedTax: number;
+  totalPayableAmount: number;
+  roomServiceOutstandingTotal: number;
+  dineInOutstandingTotal: number;
+  totalOutstandingAmount: number;
+  roomServiceAlreadyPaidTotal: number;
+  dineInAlreadyPaidTotal: number;
+  totalAlreadyPaidAmount: number;
+  canConfirmCheckout: boolean;
+  settlements: HotelCheckoutSettlementDto[];
+}
+
+export interface ConfirmHotelCheckoutResponse {
+  ok: true;
+  checkedOut: boolean;
+  idempotentReplay: boolean;
+  finalBillNumber: string | null;
+  settlement: HotelCheckoutSettlementDto;
+  stay: StayCheckoutSummaryResponse["stay"];
+  settledBillIds: number[];
+  settledOrderIds: number[];
+}
+
+export interface OwnerPhoneSearchOrder {
+  id: number;
+  sessionId: number | null;
+  tableId: number | null;
+  tableNumber: string | null;
+  customerName: string;
+  customerPhoneMasked: string;
+  customerPhone: string | null;
+  status: string;
+  subtotal: number;
+  tax: number;
+  total: number;
+  paymentStatus: string;
+  paymentMethod: string | null;
+  paymentVerificationStatus: string | null;
+  verificationMethod: string | null;
+  notes: string | null;
+  hasScreenshot: boolean;
+  orderMode: "dine_in" | "takeaway" | "room_service";
+  hotelStaySessionId: number | null;
+  hotelRoomId: number | null;
+  hotelFloorId: number | null;
+  roomNumber: string | null;
+  floorName: string | null;
+  stayStatus: string | null;
+  stayGuestName: string | null;
+  paidAt: string | null;
+  verifiedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  items: Array<{
+    id: number;
+    name: string;
+    quantity: number;
+    unitPrice: number;
+    isVeg: boolean;
+    notes: string | null;
+  }>;
+  sessionBill: {
+    id: number;
+    billNumber: string;
+    status: string;
+    subtotal: number;
+    tax: number;
+    total: number;
+    verifiedAt: string | null;
+  } | null;
+}
+
+export interface OwnerPhoneSearchResponse {
+  orders: OwnerPhoneSearchOrder[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  queryDigits: string;
+  summary: {
+    totalOrders: number;
+    paidOrders: number;
+    unpaidOrders: number;
+    totalRevenue: number;
+  };
 }
 

@@ -73,6 +73,7 @@ export default function RegisterPage() {
   const [paymentMethod, setPaymentMethod] = useState<"razorpay" | "upi">("razorpay");
   const [copied, setCopied] = useState<string | null>(null);
   const [step1Submitted, setStep1Submitted] = useState(false);
+  const [termsAccepted, setTermsAccepted] = useState(false);
 
   const [razorpayMeta, setRazorpayMeta] = useState<{
     razorpayPaymentId: string;
@@ -103,6 +104,7 @@ export default function RegisterPage() {
     latitude: null as number | null,
     longitude: null as number | null,
     cuisineType: "multi_cuisine",
+    businessType: "restaurant" as "restaurant" | "hotel",
   });
 
   const districts = useMemo(() => getDistricts(form.restaurantState), [form.restaurantState]);
@@ -275,12 +277,22 @@ export default function RegisterPage() {
 
   const handleSubmit = async () => {
     setError("");
+    if (!termsAccepted) {
+      setError("You must accept the Terms & Conditions and Privacy Policy to continue.");
+      return;
+    }
     setLoading(true);
     try {
+      const payload =
+        form.businessType === "hotel"
+          ? { ...form, cuisineType: undefined }
+          : form;
       const regRes = await apiFetch<{ user: any; token?: string }>("/auth/register", {
         method: "POST",
         body: JSON.stringify({
-          ...form,
+          ...payload,
+          termsAccepted: true,
+          privacyAccepted: true,
           partnerCode: partnerCode.trim().toUpperCase() || undefined,
           planId: selectedPlan?.id ?? undefined,
           standQuantity: Number(standQuantity) || 0,
@@ -305,7 +317,7 @@ export default function RegisterPage() {
     : "#";
 
   const steps = [
-    { n: 1, label: "Account & Restaurant" },
+    { n: 1, label: form.businessType === "hotel" ? "Account & Hotel" : "Account & Restaurant" },
     { n: 2, label: "Choose Plan" },
     { n: 3, label: "Confirm" },
   ];
@@ -319,7 +331,9 @@ export default function RegisterPage() {
         </div>
         <div>
           <h2 className="text-4xl font-bold mb-4 leading-tight">
-            Grow your restaurant with QR ordering
+            {form.businessType === "hotel"
+              ? "Grow your hotel with QR ordering"
+              : "Grow your restaurant with QR ordering"}
           </h2>
           <p className="text-orange-100 text-lg mb-10">
             Pay once, serve thousands. No commissions, no hidden fees.
@@ -342,7 +356,11 @@ export default function RegisterPage() {
             ))}
           </div>
         </div>
-        <p className="text-orange-100 text-sm">Trusted by restaurants across India</p>
+        <p className="text-orange-100 text-sm">
+          {form.businessType === "hotel"
+            ? "Trusted by hotels & hospitality teams across India"
+            : "Trusted by restaurants across India"}
+        </p>
       </div>
 
       {/* Right panel */}
@@ -389,7 +407,11 @@ export default function RegisterPage() {
           {step === 1 && (
             <div className="bg-white rounded-2xl shadow-xl p-8">
               <h2 className="text-2xl font-bold mb-1">Create your account</h2>
-              <p className="text-slate-500 text-sm mb-6">Tell us about you and your restaurant</p>
+              <p className="text-slate-500 text-sm mb-6">
+                {form.businessType === "hotel"
+                  ? "Tell us about you and your hotel"
+                  : "Tell us about you and your restaurant"}
+              </p>
               <div className="space-y-4">
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5 col-span-2">
@@ -428,17 +450,49 @@ export default function RegisterPage() {
                   </div>
                 </div>
                 <div className="border-t pt-4">
-                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-3">Restaurant Details</p>
+                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-3">
+                    {form.businessType === "hotel" ? "Hotel Details" : "Restaurant Details"}
+                  </p>
                   <div className="space-y-3">
                     <div className="space-y-1.5">
-                      <Label>Restaurant Name <span className="text-red-500">*</span></Label>
+                      <Label>Property Type</Label>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        {(
+                          [
+                            { value: "restaurant", label: "Restaurant", desc: "Dine-in & takeaway" },
+                            { value: "hotel", label: "Hotel", desc: "Rooms + dining + takeaway" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setForm((f) => ({ ...f, businessType: opt.value }))}
+                            className={cn(
+                              "p-3 rounded-xl border-2 text-left transition-all",
+                              form.businessType === opt.value
+                                ? "border-orange-500 bg-orange-50"
+                                : "border-slate-200 hover:border-orange-200",
+                            )}
+                          >
+                            <p className="text-sm font-bold text-slate-900">{opt.label}</p>
+                            <p className="text-[11px] text-slate-500 mt-0.5">{opt.desc}</p>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label>{form.businessType === "hotel" ? "Hotel Name" : "Restaurant Name"} <span className="text-red-500">*</span></Label>
                       <Input
-                        placeholder="e.g. Spice Garden"
+                        placeholder={form.businessType === "hotel" ? "e.g. Grand Horizon Hotel" : "e.g. Spice Garden"}
                         value={form.restaurantName}
                         onChange={set("restaurantName")}
                         className={cn(step1Submitted && !form.restaurantName && "border-red-400 focus-visible:ring-red-300")}
                       />
-                      {step1Submitted && !form.restaurantName && <p className="text-xs text-red-500">Restaurant name is required</p>}
+                      {step1Submitted && !form.restaurantName && (
+                        <p className="text-xs text-red-500">
+                          {form.businessType === "hotel" ? "Hotel name is required" : "Restaurant name is required"}
+                        </p>
+                      )}
                     </div>
                     <div className="space-y-1.5">
                       <Label>Phone <span className="text-red-500">*</span></Label>
@@ -518,18 +572,20 @@ export default function RegisterPage() {
                       onLocalityChange={(loc) => setForm((f) => ({ ...f, restaurantLocality: loc }))}
                       onCoordinatesChange={({ latitude, longitude }) => setForm((f) => ({ ...f, latitude, longitude }))}
                     />
-                    <div className="space-y-1.5">
-                      <Label>Cuisine Type</Label>
-                      <select
-                        className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        value={form.cuisineType}
-                        onChange={set("cuisineType")}
-                      >
-                        {CUISINE_TYPES.map((c) => (
-                          <option key={c.value} value={c.value}>{c.label}</option>
-                        ))}
-                      </select>
-                    </div>
+                    {form.businessType !== "hotel" && (
+                      <div className="space-y-1.5">
+                        <Label>Cuisine Type</Label>
+                        <select
+                          className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          value={form.cuisineType}
+                          onChange={set("cuisineType")}
+                        >
+                          {CUISINE_TYPES.map((c) => (
+                            <option key={c.value} value={c.value}>{c.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
 
                     {/* Partner Referral Code */}
                     <div className="pt-2">
@@ -942,7 +998,11 @@ export default function RegisterPage() {
                     <span className="font-medium">{form.email}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-500">Restaurant</span>
+                    <span className="text-slate-500">Property Type</span>
+                    <span className="font-medium capitalize">{form.businessType}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">{form.businessType === "hotel" ? "Hotel" : "Restaurant"}</span>
                     <span className="font-medium">{form.restaurantName}</span>
                   </div>
                   <div className="flex justify-between">
@@ -980,6 +1040,38 @@ export default function RegisterPage() {
                   )}
                 </div>
 
+                <label className="flex items-start gap-2.5 cursor-pointer mb-4">
+                  <input
+                    type="checkbox"
+                    checked={termsAccepted}
+                    onChange={(e) => {
+                      setTermsAccepted(e.target.checked);
+                      if (e.target.checked) setError("");
+                    }}
+                    className="mt-0.5 w-4 h-4 rounded border-slate-300 text-orange-500 accent-orange-500 cursor-pointer shrink-0"
+                  />
+                  <span className="text-xs text-slate-600 leading-relaxed">
+                    I agree to the{" "}
+                    <a
+                      href="/portal/terms"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-orange-600 font-semibold hover:underline"
+                    >
+                      Terms &amp; Conditions
+                    </a>
+                    {" "}and{" "}
+                    <a
+                      href="/portal/privacy-policy"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-orange-600 font-semibold hover:underline"
+                    >
+                      Privacy Policy
+                    </a>
+                  </span>
+                </label>
+
                 {error && (
                   <div className="flex items-start gap-2 bg-red-50 border border-red-200 text-red-700 rounded-lg px-4 py-2.5 text-sm mb-4">
                     <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
@@ -989,7 +1081,7 @@ export default function RegisterPage() {
 
                 <Button
                   className="w-full bg-orange-500 hover:bg-orange-600 text-white h-11 text-base font-semibold"
-                  disabled={loading}
+                  disabled={loading || !termsAccepted}
                   onClick={handleSubmit}
                 >
                   {loading

@@ -302,6 +302,34 @@
       "when": 1786780800000,
       "tag": "0042_profile_pin_concurrency_and_otp_unique",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1796200000000,
+      "tag": "0043_hotel_support",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796286400000,
+      "tag": "0044_hotel_checkout_reconciliation",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1796372800000,
+      "tag": "0045_consolidated_hotel_checkout",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1796459200000,
+      "tag": "0046_hotel_concurrency_and_parity_hardening",
+      "breakpoints": true
     }
   ]
 }

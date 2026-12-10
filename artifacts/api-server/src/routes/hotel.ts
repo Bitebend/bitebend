@@ -1,0 +1,1585 @@
+import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import {
+  db,
+  hotelFloors,
+  hotelRooms,
+  hotelStayActivityLogs,
+  hotelStaySessions,
+  orders,
+  restaurants,
+  restaurantTables,
+  sessionBills,
+  tableSessions,
+} from "@workspace/db";
+import { requireOwner } from "../middlewares/auth";
+import { normalizePhone } from "../lib/profilePinCrypto";
+import {
+  buildStayCheckoutSummary,
+  buildStayOrdersDetail,
+  confirmHotelCheckoutSettlement,
+  getHotelRevenueAnalytics,
+  getStaySettlementSummaries,
+  listStaySettlements,
+  normalizeFloorNameValue,
+  normalizeRoomNumberValue,
+  recordHotelStayLog,
+  type BusinessType,
+  type ConfirmHotelCheckoutPaymentStatus,
+  type HotelOrderHandlingMode,
+} from "../lib/hotelService";
+
+const router = Router();
+
+function getCommonMenuUrl(slug: string): string {
+  if (process.env.SITE_URL) {
+    return `${process.env.SITE_URL.replace(/\/$/, "")}/menu/${slug}`;
+  }
+  const customDomain = process.env.REPLIT_DOMAINS?.split(",")[0]?.trim();
+  if (customDomain) {
+    return `https://${customDomain}/menu/${slug}`;
+  }
+  if (process.env.REPLIT_DEV_DOMAIN) {
+    return `https://${process.env.REPLIT_DEV_DOMAIN}/menu/${slug}`;
+  }
+  return `https://menu.bitebend.in/${slug}`;
+}
+
+function getPgCode(err: unknown): string | undefined {
+  let cur: unknown = err;
+  for (let i = 0; i < 6 && cur && typeof cur === "object"; i++) {
+    const rec = cur as { code?: unknown; cause?: unknown; originalError?: unknown };
+    if (typeof rec.code === "string" && rec.code.length > 0) return rec.code;
+    cur = rec.cause ?? rec.originalError;
+  }
+  return undefined;
+}
+
+const requireHotelBusiness: RequestHandler = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) => {
+  const user = req.user;
+  if (!user?.restaurantId) {
+    res.status(404).json({ error: "No property found for this account" });
+    return;
+  }
+
+  const [rest] = await db
+    .select({ id: restaurants.id, businessType: restaurants.businessType })
+    .from(restaurants)
+    .where(eq(restaurants.id, user.restaurantId))
+    .limit(1);
+
+  if (!rest) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+
+  if (rest.businessType !== "hotel") {
+    res.status(403).json({
+      error: "Hotel features are restricted to hotel properties.",
+      code: "HOTEL_MODE_REQUIRED",
+    });
+    return;
+  }
+
+  next();
+};
+
+// ── GET /api/owner/hotel/overview ─────────────────────────────────────────────
+router.get("/owner/hotel/overview", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found for this account" });
+    return;
+  }
+
+  const [rest] = await db
+    .select({
+      id: restaurants.id,
+      name: restaurants.name,
+      slug: restaurants.slug,
+      businessType: restaurants.businessType,
+      hotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
+    })
+    .from(restaurants)
+    .where(eq(restaurants.id, user.restaurantId))
+    .limit(1);
+
+  if (!rest) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+
+  const [floorRows, roomRows, activeStayRows, checkedOutStayRows] = await Promise.all([
+    db
+      .select()
+      .from(hotelFloors)
+      .where(eq(hotelFloors.restaurantId, user.restaurantId))
+      .orderBy(asc(hotelFloors.floorNumber), asc(hotelFloors.name)),
+    db
+      .select()
+      .from(hotelRooms)
+      .where(eq(hotelRooms.restaurantId, user.restaurantId))
+      .orderBy(asc(hotelRooms.floorId), asc(hotelRooms.roomNumber)),
+    db
+      .select()
+      .from(hotelStaySessions)
+      .where(
+        and(
+          eq(hotelStaySessions.restaurantId, user.restaurantId),
+          eq(hotelStaySessions.status, "active"),
+        ),
+      )
+      .orderBy(desc(hotelStaySessions.checkedInAt)),
+    db
+      .select()
+      .from(hotelStaySessions)
+      .where(
+        and(
+          eq(hotelStaySessions.restaurantId, user.restaurantId),
+          eq(hotelStaySessions.status, "checked_out"),
+        ),
+      )
+      .orderBy(desc(hotelStaySessions.checkedOutAt))
+      .limit(25),
+  ]);
+
+  const allStayIds = [
+    ...activeStayRows.map((s) => s.id),
+    ...checkedOutStayRows.map((s) => s.id),
+  ];
+  const summaries = await getStaySettlementSummaries(user.restaurantId, allStayIds);
+
+  const floorById = new Map(floorRows.map((f) => [f.id, f]));
+  const activeStayByRoom = new Map(activeStayRows.map((s) => [s.roomId, s]));
+
+  const formattedRooms = roomRows.map((r) => {
+    const activeStay = activeStayByRoom.get(r.id) ?? null;
+    const summary = activeStay ? summaries.get(activeStay.id) ?? null : null;
+    return {
+      id: r.id,
+      floorId: r.floorId,
+      floorName: floorById.get(r.floorId)?.name ?? null,
+      roomNumber: r.roomNumber,
+      roomType: r.roomType ?? null,
+      isActive: r.isActive,
+      isOccupied: Boolean(activeStay),
+      activeStay: activeStay
+        ? {
+            id: activeStay.id,
+            guestName: activeStay.guestName ?? null,
+            customerPhone: activeStay.customerPhone,
+            roomPhoneLock: activeStay.roomPhoneLock,
+            status: activeStay.status,
+            checkedInAt: activeStay.checkedInAt.toISOString(),
+            summary,
+          }
+        : null,
+      createdAt: r.createdAt.toISOString(),
+    };
+  });
+
+  const formatStay = (s: typeof activeStayRows[0]) => ({
+    id: s.id,
+    roomId: s.roomId,
+    floorId: s.floorId,
+    roomNumber: s.roomNumberSnapshot,
+    floorName: s.floorNameSnapshot,
+    guestName: s.guestName ?? null,
+    customerPhone: s.customerPhone,
+    roomPhoneLock: s.roomPhoneLock,
+    status: s.status,
+    notes: s.notes ?? null,
+    checkedInAt: s.checkedInAt.toISOString(),
+    checkedOutAt: s.checkedOutAt?.toISOString() ?? null,
+    summary: summaries.get(s.id) ?? null,
+  });
+
+  res.json({
+    businessType: rest.businessType,
+    hotelOrderHandlingMode: rest.hotelOrderHandlingMode,
+    commonQrUrl: getCommonMenuUrl(rest.slug),
+    floors: floorRows.map((f) => ({
+      id: f.id,
+      name: f.name,
+      floorNumber: f.floorNumber,
+      isActive: f.isActive,
+      roomCount: roomRows.filter((r) => r.floorId === f.id).length,
+      createdAt: f.createdAt.toISOString(),
+    })),
+    rooms: formattedRooms,
+    activeStays: activeStayRows.map(formatStay),
+    checkedOutStays: checkedOutStayRows.map(formatStay),
+  });
+});
+
+// ── PATCH /api/owner/hotel/settings ───────────────────────────────────────────
+router.patch("/owner/hotel/settings", requireOwner, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found for this account" });
+    return;
+  }
+
+  const { businessType, hotelOrderHandlingMode } = req.body as {
+    businessType?: unknown;
+    hotelOrderHandlingMode?: unknown;
+  };
+
+  const updates: Partial<{
+    businessType: BusinessType;
+    hotelOrderHandlingMode: HotelOrderHandlingMode;
+  }> = {};
+
+  if (businessType !== undefined) {
+    if (businessType !== "restaurant" && businessType !== "hotel") {
+      res.status(400).json({ error: "businessType must be 'restaurant' or 'hotel'" });
+      return;
+    }
+    updates.businessType = businessType;
+  }
+
+  if (hotelOrderHandlingMode !== undefined) {
+    if (hotelOrderHandlingMode !== "combined" && hotelOrderHandlingMode !== "separate") {
+      res.status(400).json({ error: "hotelOrderHandlingMode must be 'combined' or 'separate'" });
+      return;
+    }
+    updates.hotelOrderHandlingMode = hotelOrderHandlingMode;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    res.status(400).json({ error: "No valid hotel settings supplied" });
+    return;
+  }
+
+  const outcome = await db.transaction(async (tx) => {
+    // Lock parent property row first (consistent with check-in) so downgrade and
+    // concurrent guest check-ins serialize cleanly on the same restaurant row.
+    const [rest] = await tx
+      .select({ id: restaurants.id })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .limit(1)
+      .for("update");
+
+    if (!rest) {
+      return { ok: false as const, status: 404, error: "Property not found" };
+    }
+
+    if (updates.businessType === "restaurant") {
+      const [activeStay] = await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.restaurantId, user.restaurantId!),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        )
+        .limit(1);
+      if (activeStay) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "ACTIVE_HOTEL_STAYS_EXIST",
+          error: "Please check out all active hotel stays before switching business type to restaurant.",
+        };
+      }
+    }
+
+    const [updated] = await tx
+      .update(restaurants)
+      .set(updates)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .returning({
+        businessType: restaurants.businessType,
+        hotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
+      });
+
+    if (!updated) {
+      return { ok: false as const, status: 404, error: "Property not found" };
+    }
+
+    return { ok: true as const, data: updated };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({
+      error: outcome.error,
+      ...("code" in outcome && outcome.code ? { code: outcome.code } : {}),
+    });
+    return;
+  }
+
+  res.json(outcome.data);
+});
+
+// ── Floors CRUD ───────────────────────────────────────────────────────────────
+router.post("/owner/hotel/floors", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const name = normalizeFloorNameValue((req.body as any)?.name);
+  const floorNumberRaw = (req.body as any)?.floorNumber;
+  const floorNumber =
+    floorNumberRaw !== undefined && floorNumberRaw !== null && Number.isInteger(Number(floorNumberRaw))
+      ? Number(floorNumberRaw)
+      : 0;
+  const isActive = (req.body as any)?.isActive !== false;
+
+  if (!name || name.length > 60) {
+    res.status(400).json({ error: "Floor name is required (max 60 characters)." });
+    return;
+  }
+
+  try {
+    const [created] = await db
+      .insert(hotelFloors)
+      .values({
+        restaurantId: user.restaurantId,
+        name,
+        floorNumber,
+        isActive,
+      })
+      .returning();
+
+    res.status(201).json(created);
+  } catch (err) {
+    if (getPgCode(err) === "23505") {
+      res.status(409).json({ error: `Floor "${name}" already exists.`, code: "FLOOR_NAME_EXISTS" });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.patch("/owner/hotel/floors/:floorId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const floorId = parseInt(String(req.params.floorId));
+  if (isNaN(floorId)) {
+    res.status(400).json({ error: "Invalid floor ID" });
+    return;
+  }
+
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  if ((req.body as any)?.name !== undefined) {
+    const name = normalizeFloorNameValue((req.body as any).name);
+    if (!name || name.length > 60) {
+      res.status(400).json({ error: "Floor name must be 1–60 characters." });
+      return;
+    }
+    updates.name = name;
+  }
+  if ((req.body as any)?.floorNumber !== undefined) {
+    const num = Number((req.body as any).floorNumber);
+    if (!Number.isInteger(num)) {
+      res.status(400).json({ error: "floorNumber must be an integer." });
+      return;
+    }
+    updates.floorNumber = num;
+  }
+  if ((req.body as any)?.isActive !== undefined) {
+    updates.isActive = Boolean((req.body as any).isActive);
+  }
+
+  try {
+    const [updated] = await db
+      .update(hotelFloors)
+      .set(updates)
+      .where(and(eq(hotelFloors.id, floorId), eq(hotelFloors.restaurantId, user.restaurantId)))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: "Floor not found" });
+      return;
+    }
+
+    if (typeof updates.name === "string") {
+      await db
+        .update(hotelStaySessions)
+        .set({ floorNameSnapshot: updates.name, updatedAt: new Date() })
+        .where(
+          and(
+            eq(hotelStaySessions.restaurantId, user.restaurantId),
+            eq(hotelStaySessions.floorId, floorId),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        );
+    }
+
+    res.json(updated);
+  } catch (err) {
+    if (getPgCode(err) === "23505") {
+      res.status(409).json({ error: "A floor with this name already exists.", code: "FLOOR_NAME_EXISTS" });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.delete("/owner/hotel/floors/:floorId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const floorId = parseInt(String(req.params.floorId));
+  if (isNaN(floorId)) {
+    res.status(400).json({ error: "Invalid floor ID" });
+    return;
+  }
+
+  const [existingRoom] = await db
+    .select({ id: hotelRooms.id })
+    .from(hotelRooms)
+    .where(and(eq(hotelRooms.floorId, floorId), eq(hotelRooms.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (existingRoom) {
+    res.status(409).json({
+      error: "Remove or move all rooms on this floor before deleting it.",
+      code: "FLOOR_HAS_ROOMS",
+    });
+    return;
+  }
+
+  const [deleted] = await db
+    .delete(hotelFloors)
+    .where(and(eq(hotelFloors.id, floorId), eq(hotelFloors.restaurantId, user.restaurantId)))
+    .returning();
+
+  if (!deleted) {
+    res.status(404).json({ error: "Floor not found" });
+    return;
+  }
+
+  res.json({ ok: true, id: deleted.id });
+});
+
+// ── Rooms CRUD (ZERO room-specific QR URLs or tokens) ─────────────────────────
+router.post("/owner/hotel/rooms", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const floorId = parseInt(String((req.body as any)?.floorId));
+  const roomNumber = normalizeRoomNumberValue((req.body as any)?.roomNumber);
+  const roomType = typeof (req.body as any)?.roomType === "string" ? (req.body as any).roomType.trim() || null : null;
+  const isActive = (req.body as any)?.isActive !== false;
+
+  if (isNaN(floorId)) {
+    res.status(400).json({ error: "Valid floorId is required." });
+    return;
+  }
+  if (!roomNumber || roomNumber.length > 30) {
+    res.status(400).json({ error: "Room number is required (max 30 characters)." });
+    return;
+  }
+
+  const [floor] = await db
+    .select({ id: hotelFloors.id, name: hotelFloors.name })
+    .from(hotelFloors)
+    .where(and(eq(hotelFloors.id, floorId), eq(hotelFloors.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (!floor) {
+    res.status(404).json({ error: "Selected floor does not belong to this hotel." });
+    return;
+  }
+
+  try {
+    const [created] = await db
+      .insert(hotelRooms)
+      .values({
+        restaurantId: user.restaurantId,
+        floorId,
+        roomNumber,
+        roomType,
+        isActive,
+      })
+      .returning();
+
+    res.status(201).json({
+      id: created.id,
+      floorId: created.floorId,
+      floorName: floor.name,
+      roomNumber: created.roomNumber,
+      roomType: created.roomType,
+      isActive: created.isActive,
+      createdAt: created.createdAt.toISOString(),
+    });
+  } catch (err) {
+    if (getPgCode(err) === "23505") {
+      res.status(409).json({
+        error: `Room "${roomNumber}" already exists in this hotel.`,
+        code: "ROOM_NUMBER_EXISTS",
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.patch("/owner/hotel/rooms/:roomId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const roomId = parseInt(String(req.params.roomId));
+  if (isNaN(roomId)) {
+    res.status(400).json({ error: "Invalid room ID" });
+    return;
+  }
+
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  let targetFloorName: string | null = null;
+
+  if ((req.body as any)?.floorId !== undefined) {
+    const nextFloorId = parseInt(String((req.body as any).floorId));
+    if (isNaN(nextFloorId)) {
+      res.status(400).json({ error: "Invalid floorId" });
+      return;
+    }
+    const [floor] = await db
+      .select({ id: hotelFloors.id, name: hotelFloors.name })
+      .from(hotelFloors)
+      .where(and(eq(hotelFloors.id, nextFloorId), eq(hotelFloors.restaurantId, user.restaurantId)))
+      .limit(1);
+    if (!floor) {
+      res.status(404).json({ error: "Selected floor does not belong to this hotel." });
+      return;
+    }
+    updates.floorId = nextFloorId;
+    targetFloorName = floor.name;
+  }
+
+  if ((req.body as any)?.roomNumber !== undefined) {
+    const roomNumber = normalizeRoomNumberValue((req.body as any).roomNumber);
+    if (!roomNumber || roomNumber.length > 30) {
+      res.status(400).json({ error: "Room number must be 1–30 characters." });
+      return;
+    }
+    updates.roomNumber = roomNumber;
+  }
+
+  if ((req.body as any)?.roomType !== undefined) {
+    updates.roomType =
+      typeof (req.body as any).roomType === "string"
+        ? (req.body as any).roomType.trim() || null
+        : null;
+  }
+
+  if ((req.body as any)?.isActive !== undefined) {
+    const nextActive = Boolean((req.body as any).isActive);
+    if (!nextActive) {
+      const [activeStay] = await db
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.restaurantId, user.restaurantId),
+            eq(hotelStaySessions.roomId, roomId),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        )
+        .limit(1);
+      if (activeStay) {
+        res.status(409).json({
+          error: "Cannot deactivate a room with an active checked-in guest stay.",
+          code: "ROOM_HAS_ACTIVE_STAY",
+        });
+        return;
+      }
+    }
+    updates.isActive = nextActive;
+  }
+
+  try {
+    const [updated] = await db
+      .update(hotelRooms)
+      .set(updates)
+      .where(and(eq(hotelRooms.id, roomId), eq(hotelRooms.restaurantId, user.restaurantId)))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: "Room not found" });
+      return;
+    }
+
+    if (typeof updates.roomNumber === "string" || typeof updates.floorId === "number") {
+      const stayPatch: Record<string, unknown> = { updatedAt: new Date() };
+      if (typeof updates.roomNumber === "string") stayPatch.roomNumberSnapshot = updates.roomNumber;
+      if (typeof updates.floorId === "number") stayPatch.floorId = updates.floorId;
+      if (targetFloorName) stayPatch.floorNameSnapshot = targetFloorName;
+
+      await db
+        .update(hotelStaySessions)
+        .set(stayPatch)
+        .where(
+          and(
+            eq(hotelStaySessions.restaurantId, user.restaurantId),
+            eq(hotelStaySessions.roomId, roomId),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        );
+    }
+
+    res.json(updated);
+  } catch (err) {
+    if (getPgCode(err) === "23505") {
+      res.status(409).json({ error: "Room number already exists in this hotel.", code: "ROOM_NUMBER_EXISTS" });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.delete("/owner/hotel/rooms/:roomId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const roomId = parseInt(String(req.params.roomId));
+  if (isNaN(roomId)) {
+    res.status(400).json({ error: "Invalid room ID" });
+    return;
+  }
+
+  const [anyStay] = await db
+    .select({ id: hotelStaySessions.id, status: hotelStaySessions.status })
+    .from(hotelStaySessions)
+    .where(and(eq(hotelStaySessions.roomId, roomId), eq(hotelStaySessions.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (anyStay) {
+    res.status(409).json({
+      error:
+        anyStay.status === "active"
+          ? "Cannot delete a room with an active guest stay."
+          : "Cannot delete a room with stay history. Mark it inactive instead.",
+      code: "ROOM_IN_USE",
+    });
+    return;
+  }
+
+  const [deleted] = await db
+    .delete(hotelRooms)
+    .where(and(eq(hotelRooms.id, roomId), eq(hotelRooms.restaurantId, user.restaurantId)))
+    .returning();
+
+  if (!deleted) {
+    res.status(404).json({ error: "Room not found" });
+    return;
+  }
+
+  res.json({ ok: true, id: deleted.id });
+});
+
+// ── Stays: List, Detail, Check-in, Lock, Reassign, Settle Combined, Check-out ─
+router.get("/owner/hotel/stays", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.json([]);
+    return;
+  }
+
+  const { status, floorId, roomId, paymentStatus } = req.query as Record<string, string | undefined>;
+
+  const stayRows = await db
+    .select()
+    .from(hotelStaySessions)
+    .where(
+      and(
+        eq(hotelStaySessions.restaurantId, user.restaurantId),
+        status && status !== "all"
+          ? eq(hotelStaySessions.status, status as "active" | "checked_out")
+          : undefined,
+        floorId && !isNaN(parseInt(floorId))
+          ? eq(hotelStaySessions.floorId, parseInt(floorId))
+          : undefined,
+        roomId && !isNaN(parseInt(roomId))
+          ? eq(hotelStaySessions.roomId, parseInt(roomId))
+          : undefined,
+      ),
+    )
+    .orderBy(desc(hotelStaySessions.checkedInAt));
+
+  const summaries = await getStaySettlementSummaries(
+    user.restaurantId,
+    stayRows.map((s) => s.id),
+  );
+
+  let results = stayRows.map((s) => ({
+    id: s.id,
+    roomId: s.roomId,
+    floorId: s.floorId,
+    roomNumber: s.roomNumberSnapshot,
+    floorName: s.floorNameSnapshot,
+    guestName: s.guestName ?? null,
+    customerPhone: s.customerPhone,
+    roomPhoneLock: s.roomPhoneLock,
+    status: s.status,
+    notes: s.notes ?? null,
+    checkedInAt: s.checkedInAt.toISOString(),
+    checkedOutAt: s.checkedOutAt?.toISOString() ?? null,
+    summary: summaries.get(s.id) ?? null,
+  }));
+
+  if (paymentStatus === "paid") {
+    results = results.filter((r) => (r.summary?.paidTotal ?? 0) > 0 && (r.summary?.pendingTotal ?? 0) === 0);
+  } else if (paymentStatus === "pending") {
+    results = results.filter((r) => (r.summary?.pendingTotal ?? 0) > 0 || (r.summary?.openFoodSessionsCount ?? 0) > 0);
+  }
+
+  res.json(results);
+});
+
+router.get("/owner/hotel/stays/:stayId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  const [stay] = await db
+    .select()
+    .from(hotelStaySessions)
+    .where(and(eq(hotelStaySessions.id, stayId), eq(hotelStaySessions.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (!stay) {
+    res.status(404).json({ error: "Stay not found" });
+    return;
+  }
+
+  const [summaries, detailOrders, logs, linkedSessions] = await Promise.all([
+    getStaySettlementSummaries(user.restaurantId, [stayId]),
+    buildStayOrdersDetail(user.restaurantId, stayId),
+    db
+      .select()
+      .from(hotelStayActivityLogs)
+      .where(
+        and(
+          eq(hotelStayActivityLogs.restaurantId, user.restaurantId),
+          eq(hotelStayActivityLogs.staySessionId, stayId),
+        ),
+      )
+      .orderBy(desc(hotelStayActivityLogs.createdAt)),
+    db
+      .select()
+      .from(tableSessions)
+      .where(
+        and(
+          eq(tableSessions.restaurantId, user.restaurantId),
+          eq(tableSessions.hotelStaySessionId, stayId),
+        ),
+      )
+      .orderBy(desc(tableSessions.createdAt)),
+  ]);
+
+  res.json({
+    stay: {
+      id: stay.id,
+      roomId: stay.roomId,
+      floorId: stay.floorId,
+      roomNumber: stay.roomNumberSnapshot,
+      floorName: stay.floorNameSnapshot,
+      guestName: stay.guestName ?? null,
+      customerPhone: stay.customerPhone,
+      roomPhoneLock: stay.roomPhoneLock,
+      status: stay.status,
+      notes: stay.notes ?? null,
+      checkedInAt: stay.checkedInAt.toISOString(),
+      checkedOutAt: stay.checkedOutAt?.toISOString() ?? null,
+    },
+    summary: summaries.get(stayId) ?? null,
+    orders: detailOrders,
+    paidOrders: detailOrders.filter((o) => o.paymentStatus === "paid" && o.status !== "cancelled" && o.status !== "payment_failed"),
+    pendingOrders: detailOrders.filter((o) => o.paymentStatus !== "paid" && o.status !== "cancelled" && o.status !== "payment_failed"),
+    linkedSessions,
+    logs,
+  });
+});
+
+router.post("/owner/hotel/stays/check-in", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const rawRoomId = (req.body as any)?.roomId;
+  const rawPhone = (req.body as any)?.customerPhone;
+  const guestName = typeof (req.body as any)?.guestName === "string" ? (req.body as any).guestName.trim() || null : null;
+  const roomPhoneLock = (req.body as any)?.roomPhoneLock !== false;
+  const notes = typeof (req.body as any)?.notes === "string" ? (req.body as any).notes.trim() || null : null;
+
+  const roomId = parseInt(String(rawRoomId));
+  if (isNaN(roomId)) {
+    res.status(400).json({ error: "Valid roomId is required." });
+    return;
+  }
+
+  const normalizedPhone = normalizePhone(typeof rawPhone === "string" ? rawPhone : "");
+  if (!normalizedPhone) {
+    res.status(400).json({ error: "Valid guest mobile number is required." });
+    return;
+  }
+
+  try {
+    const outcome = await db.transaction(async (tx) => {
+      const [rest] = await tx
+        .select({ id: restaurants.id, businessType: restaurants.businessType })
+        .from(restaurants)
+        .where(eq(restaurants.id, user.restaurantId!))
+        .for("update");
+
+      if (!rest || rest.businessType !== "hotel") {
+        return {
+          ok: false as const,
+          status: 400,
+          code: "NOT_A_HOTEL",
+          error: "Enable Hotel business type before checking guests into rooms.",
+        };
+      }
+
+      const [room] = await tx
+        .select()
+        .from(hotelRooms)
+        .where(and(eq(hotelRooms.id, roomId), eq(hotelRooms.restaurantId, user.restaurantId!)))
+        .for("update");
+
+      if (!room) {
+        return { ok: false as const, status: 404, code: "ROOM_NOT_FOUND", error: "Room not found." };
+      }
+      if (!room.isActive) {
+        return { ok: false as const, status: 409, code: "ROOM_INACTIVE", error: "This room is marked inactive." };
+      }
+
+      const [existingStay] = await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.roomId, room.id),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        )
+        .limit(1);
+
+      if (existingStay) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "ROOM_ALREADY_OCCUPIED",
+          error: `Room ${room.roomNumber} is already occupied by an active guest stay.`,
+        };
+      }
+
+      const [floor] = await tx
+        .select({ id: hotelFloors.id, name: hotelFloors.name })
+        .from(hotelFloors)
+        .where(eq(hotelFloors.id, room.floorId))
+        .limit(1);
+
+      const now = new Date();
+      const [stay] = await tx
+        .insert(hotelStaySessions)
+        .values({
+          restaurantId: user.restaurantId!,
+          roomId: room.id,
+          floorId: room.floorId,
+          roomNumberSnapshot: room.roomNumber,
+          floorNameSnapshot: floor?.name ?? "Floor",
+          guestName,
+          customerPhone: normalizedPhone,
+          roomPhoneLock,
+          status: "active",
+          notes,
+          checkedInBy: user.id,
+          checkedInAt: now,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .returning();
+
+      await recordHotelStayLog(tx, {
+        restaurantId: user.restaurantId!,
+        staySessionId: stay.id,
+        roomId: room.id,
+        action: "check_in",
+        actorUserId: user.id,
+        metadata: {
+          roomNumber: room.roomNumber,
+          floorName: floor?.name ?? "Floor",
+          roomPhoneLock,
+        },
+      });
+
+      return { ok: true as const, stay };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
+      return;
+    }
+
+    res.status(201).json({
+      id: outcome.stay.id,
+      roomId: outcome.stay.roomId,
+      floorId: outcome.stay.floorId,
+      roomNumber: outcome.stay.roomNumberSnapshot,
+      floorName: outcome.stay.floorNameSnapshot,
+      guestName: outcome.stay.guestName ?? null,
+      customerPhone: outcome.stay.customerPhone,
+      roomPhoneLock: outcome.stay.roomPhoneLock,
+      status: outcome.stay.status,
+      checkedInAt: outcome.stay.checkedInAt.toISOString(),
+    });
+  } catch (err) {
+    if (getPgCode(err) === "23505") {
+      res.status(409).json({
+        error: "Room is already occupied by an active guest stay.",
+        code: "ROOM_ALREADY_OCCUPIED",
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.patch("/owner/hotel/stays/:stayId/lock", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  const roomPhoneLock = Boolean((req.body as any)?.roomPhoneLock);
+  const now = new Date();
+
+  const [updated] = await db.transaction(async (tx) => {
+    const [stay] = await tx
+      .select()
+      .from(hotelStaySessions)
+      .where(
+        and(
+          eq(hotelStaySessions.id, stayId),
+          eq(hotelStaySessions.restaurantId, user.restaurantId!),
+        ),
+      )
+      .for("update");
+
+    if (!stay) return [null];
+    if (stay.status !== "active") {
+      throw Object.assign(new Error("Cannot change lock on a checked-out stay"), { status: 409, code: "STAY_CHECKED_OUT" });
+    }
+
+    const [row] = await tx
+      .update(hotelStaySessions)
+      .set({ roomPhoneLock, updatedAt: now })
+      .where(eq(hotelStaySessions.id, stay.id))
+      .returning();
+
+    await recordHotelStayLog(tx, {
+      restaurantId: user.restaurantId!,
+      staySessionId: stay.id,
+      roomId: stay.roomId,
+      action: roomPhoneLock ? "room_phone_locked" : "room_phone_unlocked",
+      actorUserId: user.id,
+      metadata: { roomPhoneLock },
+    });
+
+    return [row];
+  }).catch((err) => {
+    if ((err as { status?: number }).status === 409) {
+      res.status(409).json({ error: (err as Error).message, code: "STAY_CHECKED_OUT" });
+      return [undefined];
+    }
+    throw err;
+  });
+
+  if (updated === undefined) return;
+  if (!updated) {
+    res.status(404).json({ error: "Stay not found" });
+    return;
+  }
+
+  res.json({
+    id: updated.id,
+    roomPhoneLock: updated.roomPhoneLock,
+    status: updated.status,
+  });
+});
+
+router.patch("/owner/hotel/stays/:stayId/reassign-room", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  const targetRoomId = parseInt(String((req.body as any)?.targetRoomId));
+  if (isNaN(stayId) || isNaN(targetRoomId)) {
+    res.status(400).json({ error: "Valid stayId and targetRoomId are required." });
+    return;
+  }
+
+  try {
+    const outcome = await db.transaction(async (tx) => {
+      const [stay] = await tx
+        .select()
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.id, stayId),
+            eq(hotelStaySessions.restaurantId, user.restaurantId!),
+          ),
+        )
+        .for("update");
+
+      if (!stay) return { ok: false as const, status: 404, code: "STAY_NOT_FOUND", error: "Stay not found." };
+      if (stay.status !== "active") {
+        return { ok: false as const, status: 409, code: "STAY_CHECKED_OUT", error: "Only active stays can be reassigned." };
+      }
+      if (stay.roomId === targetRoomId) {
+        return { ok: true as const, stay };
+      }
+
+      // Deterministic lock order on room rows to prevent deadlocks
+      const lockRoomIds = [stay.roomId, targetRoomId].sort((a, b) => a - b);
+      const lockedRooms = await tx
+        .select()
+        .from(hotelRooms)
+        .where(
+          and(
+            eq(hotelRooms.restaurantId, user.restaurantId!),
+            inArray(hotelRooms.id, lockRoomIds),
+          ),
+        )
+        .orderBy(asc(hotelRooms.id))
+        .for("update");
+
+      const targetRoom = lockedRooms.find((r) => r.id === targetRoomId);
+      if (!targetRoom) {
+        return { ok: false as const, status: 404, code: "TARGET_ROOM_NOT_FOUND", error: "Target room not found." };
+      }
+      if (!targetRoom.isActive) {
+        return { ok: false as const, status: 409, code: "TARGET_ROOM_INACTIVE", error: "Target room is inactive." };
+      }
+
+      const [occupyingStay] = await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.roomId, targetRoomId),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        )
+        .limit(1);
+
+      if (occupyingStay) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "TARGET_ROOM_OCCUPIED",
+          error: `Room ${targetRoom.roomNumber} is currently occupied.`,
+        };
+      }
+
+      const [targetFloor] = await tx
+        .select({ id: hotelFloors.id, name: hotelFloors.name })
+        .from(hotelFloors)
+        .where(eq(hotelFloors.id, targetRoom.floorId))
+        .limit(1);
+
+      const newFloorName = targetFloor?.name ?? "Floor";
+      const now = new Date();
+      const previousRoomNumber = stay.roomNumberSnapshot;
+
+      const [updatedStay] = await tx
+        .update(hotelStaySessions)
+        .set({
+          roomId: targetRoom.id,
+          floorId: targetRoom.floorId,
+          roomNumberSnapshot: targetRoom.roomNumber,
+          floorNameSnapshot: newFloorName,
+          updatedAt: now,
+        })
+        .where(eq(hotelStaySessions.id, stay.id))
+        .returning();
+
+      // Update open room_service food sessions & stay-linked orders cleanly
+      await tx
+        .update(tableSessions)
+        .set({
+          hotelRoomId: targetRoom.id,
+          hotelFloorId: targetRoom.floorId,
+          roomNumber: targetRoom.roomNumber,
+          floorName: newFloorName,
+          tableNumber: sql`CASE WHEN ${tableSessions.sessionType} = 'room_service' THEN ${`Room ${targetRoom.roomNumber}`} ELSE ${tableSessions.tableNumber} END`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(tableSessions.restaurantId, user.restaurantId!),
+            eq(tableSessions.hotelStaySessionId, stay.id),
+            ne(tableSessions.status, "closed"),
+          ),
+        );
+
+      await tx
+        .update(orders)
+        .set({
+          hotelRoomId: targetRoom.id,
+          hotelFloorId: targetRoom.floorId,
+          roomNumber: targetRoom.roomNumber,
+          floorName: newFloorName,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(orders.restaurantId, user.restaurantId!),
+            eq(orders.hotelStaySessionId, stay.id),
+          ),
+        );
+
+      await recordHotelStayLog(tx, {
+        restaurantId: user.restaurantId!,
+        staySessionId: stay.id,
+        roomId: targetRoom.id,
+        action: "room_reassigned",
+        actorUserId: user.id,
+        metadata: {
+          fromRoomId: stay.roomId,
+          fromRoomNumber: previousRoomNumber,
+          toRoomId: targetRoom.id,
+          toRoomNumber: targetRoom.roomNumber,
+          toFloorName: newFloorName,
+        },
+      });
+
+      return { ok: true as const, stay: updatedStay };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
+      return;
+    }
+
+    res.json({
+      id: outcome.stay.id,
+      roomId: outcome.stay.roomId,
+      floorId: outcome.stay.floorId,
+      roomNumber: outcome.stay.roomNumberSnapshot,
+      floorName: outcome.stay.floorNameSnapshot,
+      status: outcome.stay.status,
+    });
+  } catch (err) {
+    if (getPgCode(err) === "23505") {
+      res.status(409).json({ error: "Target room is already occupied.", code: "TARGET_ROOM_OCCUPIED" });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.post("/owner/hotel/stays/:stayId/settle-combined", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  res.status(410).json({
+    error: "Legacy combined stay settlement has been retired. Use /owner/hotel/stays/:stayId/checkout-summary and /owner/hotel/stays/:stayId/checkout/confirm.",
+    code: "LEGACY_SETTLEMENT_RETIRED",
+  });
+});
+
+router.get("/owner/hotel/stays/:stayId/checkout-summary", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  const summary = await buildStayCheckoutSummary({
+    restaurantId: user.restaurantId,
+    stayId,
+  });
+
+  if (!summary) {
+    res.status(404).json({ error: "Hotel stay session not found." });
+    return;
+  }
+
+  res.json(summary);
+});
+
+router.get("/owner/hotel/stays/:stayId/settlements", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  const [stay] = await db
+    .select({ id: hotelStaySessions.id })
+    .from(hotelStaySessions)
+    .where(and(eq(hotelStaySessions.id, stayId), eq(hotelStaySessions.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (!stay) {
+    res.status(404).json({ error: "Hotel stay session not found." });
+    return;
+  }
+
+  const settlements = await listStaySettlements({
+    restaurantId: user.restaurantId,
+    stayId,
+  });
+
+  res.json({ stayId, settlements });
+});
+
+router.post("/owner/hotel/stays/:stayId/checkout/confirm", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  const body = (req.body ?? {}) as {
+    idempotencyKey?: unknown;
+    paymentMethod?: unknown;
+    paymentStatus?: unknown;
+    expectedTotal?: unknown;
+    paymentReference?: unknown;
+    notes?: unknown;
+  };
+
+  if (typeof body.idempotencyKey !== "string") {
+    res.status(400).json({
+      error: "idempotencyKey string is required.",
+      code: "IDEMPOTENCY_KEY_REQUIRED",
+    });
+    return;
+  }
+
+  if (typeof body.paymentStatus !== "string" || !body.paymentStatus.trim()) {
+    res.status(400).json({
+      error: "paymentStatus is required (paid, pending, awaiting_verification, or failed).",
+      code: "PAYMENT_STATUS_REQUIRED",
+    });
+    return;
+  }
+
+  try {
+    const outcome = await confirmHotelCheckoutSettlement({
+      restaurantId: user.restaurantId,
+      stayId,
+      actorUserId: user.id,
+      idempotencyKey: body.idempotencyKey,
+      paymentMethod: typeof body.paymentMethod === "string" ? body.paymentMethod : null,
+      paymentStatus: body.paymentStatus.trim() as ConfirmHotelCheckoutPaymentStatus,
+      expectedTotal:
+        body.expectedTotal !== undefined && body.expectedTotal !== null
+          ? Number(body.expectedTotal)
+          : null,
+      paymentReference: typeof body.paymentReference === "string" ? body.paymentReference : null,
+      notes: typeof body.notes === "string" ? body.notes : null,
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({
+        error: outcome.error,
+        code: outcome.code,
+        ...(outcome.details ? { details: outcome.details } : {}),
+      });
+      return;
+    }
+
+    res.json(outcome);
+  } catch (err) {
+    const pgCode = getPgCode(err);
+    if (pgCode === "23505") {
+      res.status(409).json({
+        error: "Concurrent checkout settlement conflict detected. Please refresh and retry.",
+        code: "CHECKOUT_SETTLEMENT_CONFLICT",
+      });
+      return;
+    }
+    throw err;
+  }
+});
+
+router.patch("/owner/hotel/stays/:stayId/checkout", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+  const force = Boolean((req.body as any)?.force);
+
+  const outcome = await db.transaction(async (tx) => {
+    // Global Lock Order Step 1: hotel_stay_sessions
+    const [stay] = await tx
+      .select()
+      .from(hotelStaySessions)
+      .where(
+        and(
+          eq(hotelStaySessions.id, stayId),
+          eq(hotelStaySessions.restaurantId, user.restaurantId!),
+        ),
+      )
+      .for("update");
+
+    if (!stay) {
+      return { ok: false as const, status: 404, code: "STAY_NOT_FOUND", error: "Stay not found." };
+    }
+    if (stay.status === "checked_out") {
+      return {
+        ok: true as const,
+        alreadyCheckedOut: true,
+        stay,
+      };
+    }
+
+    // Global Lock Order Step 2-4: table_sessions -> session_bills -> orders (ORDER BY id ASC)
+    const stayFoodSessions = await tx
+      .select()
+      .from(tableSessions)
+      .where(
+        and(
+          eq(tableSessions.restaurantId, user.restaurantId!),
+          eq(tableSessions.hotelStaySessionId, stay.id),
+        ),
+      )
+      .orderBy(asc(tableSessions.id))
+      .for("update");
+
+    const allSessionIds = stayFoodSessions.map((s) => s.id);
+    if (allSessionIds.length > 0) {
+      await tx
+        .select({ id: sessionBills.id })
+        .from(sessionBills)
+        .where(
+          and(
+            eq(sessionBills.restaurantId, user.restaurantId!),
+            inArray(sessionBills.sessionId, allSessionIds),
+            ne(sessionBills.status, "cancelled" as const),
+          ),
+        )
+        .orderBy(asc(sessionBills.id))
+        .for("update");
+
+      await tx
+        .select({ id: orders.id })
+        .from(orders)
+        .where(
+          and(
+            eq(orders.restaurantId, user.restaurantId!),
+            inArray(orders.sessionId, allSessionIds),
+          ),
+        )
+        .orderBy(asc(orders.id))
+        .for("update");
+    }
+
+    const summaryMap = await getStaySettlementSummaries(user.restaurantId!, [stayId], tx);
+    const summary = summaryMap.get(stayId);
+
+    if (!force && summary && !summary.canCheckoutCleanly) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "UNSETTLED_STAY_OBLIGATIONS",
+        error: `This stay has ${summary.unsettledOrdersCount} unsettled order(s) totaling ₹${Math.round(summary.pendingTotal)} or ${summary.openFoodSessionsCount} open food session(s). Settle payments or confirm forced checkout.`,
+        summary,
+      };
+    }
+
+    const now = new Date();
+    const [updatedStay] = await tx
+      .update(hotelStaySessions)
+      .set({
+        status: "checked_out",
+        roomPhoneLock: false,
+        checkedOutBy: user.id,
+        checkedOutAt: now,
+        updatedAt: now,
+      })
+      .where(eq(hotelStaySessions.id, stay.id))
+      .returning();
+
+    const nonClosedSessionIds = stayFoodSessions
+      .filter((s) => s.status !== "closed")
+      .map((s) => s.id);
+
+    if (force && nonClosedSessionIds.length > 0) {
+      await tx
+        .update(tableSessions)
+        .set({ status: "closed", updatedAt: now })
+        .where(inArray(tableSessions.id, nonClosedSessionIds));
+
+      await tx
+        .update(sessionBills)
+        .set({ status: "cancelled", updatedAt: now })
+        .where(
+          and(
+            inArray(sessionBills.sessionId, nonClosedSessionIds),
+            inArray(sessionBills.status, ["generated", "sent", "awaiting_verification"]),
+          ),
+        );
+
+      const linkedOrders = await tx
+        .select({ tableId: orders.tableId })
+        .from(orders)
+        .where(inArray(orders.sessionId, nonClosedSessionIds));
+      const tableIds = [
+        ...new Set(linkedOrders.map((o) => o.tableId).filter((id): id is number => id !== null)),
+      ];
+      if (tableIds.length > 0) {
+        const stillOpenTableRows = await tx
+          .select({ tableId: orders.tableId })
+          .from(tableSessions)
+          .innerJoin(orders, eq(orders.sessionId, tableSessions.id))
+          .where(
+            and(
+              eq(tableSessions.restaurantId, user.restaurantId!),
+              eq(tableSessions.sessionType, "dine_in"),
+              inArray(tableSessions.status, ["active", "awaiting_payment", "awaiting_verification"]),
+              inArray(orders.tableId, tableIds),
+            ),
+          );
+        const stillHeld = new Set(
+          stillOpenTableRows.map((r) => r.tableId).filter((id): id is number => id !== null),
+        );
+        const toRelease = tableIds.filter((tid) => !stillHeld.has(tid));
+        if (toRelease.length > 0) {
+          await tx
+            .update(restaurantTables)
+            .set({ isOccupied: false })
+            .where(
+              and(
+                eq(restaurantTables.restaurantId, user.restaurantId!),
+                inArray(restaurantTables.id, toRelease),
+              ),
+            );
+        }
+      }
+    } else if (!force && nonClosedSessionIds.length > 0) {
+      // Close any remaining paid or empty-cancelled food sessions cleanly on clean checkout
+      await tx
+        .update(tableSessions)
+        .set({ status: "closed", updatedAt: now })
+        .where(inArray(tableSessions.id, nonClosedSessionIds));
+    }
+
+    await recordHotelStayLog(tx, {
+      restaurantId: user.restaurantId!,
+      staySessionId: stay.id,
+      roomId: stay.roomId,
+      action: force ? "forced_check_out" : "check_out",
+      actorUserId: user.id,
+      metadata: {
+        roomNumber: stay.roomNumberSnapshot,
+        pendingTotalAtCheckout: summary?.pendingTotal ?? 0,
+      },
+    });
+
+    return { ok: true as const, alreadyCheckedOut: false, stay: updatedStay };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({
+      error: outcome.error,
+      code: outcome.code,
+      ...(outcome.summary ? { summary: outcome.summary } : {}),
+    });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    id: outcome.stay.id,
+    status: outcome.stay.status,
+    checkedOutAt: outcome.stay.checkedOutAt?.toISOString() ?? null,
+    alreadyCheckedOut: outcome.alreadyCheckedOut,
+  });
+});
+
+// ── Hotel Analytics (Room Service + Table Dine-in + Combined, zero double count) ─
+router.get("/owner/hotel/analytics", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const dateRange = typeof req.query.dateRange === "string" ? req.query.dateRange : "30days";
+  const fromParam = typeof req.query.from === "string" ? req.query.from : undefined;
+  const toParam = typeof req.query.to === "string" ? req.query.to : undefined;
+
+  const analytics = await getHotelRevenueAnalytics({
+    restaurantId: user.restaurantId,
+    dateRange,
+    fromParam,
+    toParam,
+  });
+
+  res.json(analytics);
+});
+
+export default router;

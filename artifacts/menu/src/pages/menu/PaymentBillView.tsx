@@ -4,10 +4,10 @@ import {
   ArrowLeft, ArrowRight, Loader2, Upload,
   BadgeCheck, AlertTriangle, QrCode,
   UtensilsCrossed, ShoppingBag, ReceiptText,
-  Banknote,
+  Banknote, BedDouble,
 } from "lucide-react";
 import type { RestaurantData, OrderType, PlacedOrderItem } from "./types";
-import { generateUPILink } from "./utils";
+import { generateUPILink, formatHotelRoomLabel } from "./utils";
 
 export type UploadStage = "idle" | "uploading" | "verifying";
 
@@ -36,6 +36,8 @@ interface Props {
   onCashPayment: () => void;
   billNumber?: string;
   readOnly?: boolean;
+  roomNumber?: string | null;
+  floorName?: string | null;
 }
 
 const C = {
@@ -69,8 +71,11 @@ export function PaymentBillView({
   onCashPayment,
   billNumber,
   readOnly = false,
+  roomNumber,
+  floorName,
 }: Props) {
   const isTakeAway = orderType === "take_away";
+  const isRoomService = orderType === "room_service";
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -183,13 +188,19 @@ export function PaymentBillView({
           <div style={{ padding: "14px 16px", borderBottom: `1px solid ${C.border}`, backgroundColor: "#fffbf5" }}>
             <p style={{ fontWeight: 800, fontSize: "16px", color: C.ink, marginBottom: "3px" }}>{restaurant.name}</p>
             <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "12px", color: C.muted }}>
-              {isTakeAway
-                ? <ShoppingBag style={{ width: "12px", height: "12px", flexShrink: 0 }} />
-                : <UtensilsCrossed style={{ width: "12px", height: "12px", flexShrink: 0 }} />}
+              {isTakeAway ? (
+                <ShoppingBag style={{ width: "12px", height: "12px", flexShrink: 0 }} />
+              ) : isRoomService ? (
+                <BedDouble style={{ width: "12px", height: "12px", flexShrink: 0 }} />
+              ) : (
+                <UtensilsCrossed style={{ width: "12px", height: "12px", flexShrink: 0 }} />
+              )}
               <span>
                 {isTakeAway
                   ? `Take Away · ${customerName}`
-                  : `${restaurant.seatingLabel ?? "Table"} ${manualTableNumber} · ${customerName}`}
+                  : isRoomService
+                    ? `${formatHotelRoomLabel(roomNumber, floorName)} · ${customerName}`
+                    : `${restaurant.seatingLabel ?? "Table"} ${manualTableNumber} · ${customerName}`}
               </span>
             </div>
           </div>

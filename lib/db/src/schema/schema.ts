@@ -143,8 +143,25 @@ export const restaurants = pgTable("restaurants", {
   whatsappStatus: text("whatsapp_status").notNull().default("disconnected"),
   whatsappPhone: text("whatsapp_phone"),
   chefDashboardEnabled: boolean("chef_dashboard_enabled").notNull().default(false),
+  businessType: text("business_type", { enum: ["restaurant", "hotel"] })
+    .notNull()
+    .default("restaurant"),
+  hotelOrderHandlingMode: text("hotel_order_handling_mode", {
+    enum: ["combined", "separate"],
+  })
+    .notNull()
+    .default("combined"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
-});
+}, (t) => [
+  check(
+    "restaurants_business_type_check",
+    sql`${t.businessType} IN ('restaurant', 'hotel')`,
+  ),
+  check(
+    "restaurants_hotel_order_handling_mode_check",
+    sql`${t.hotelOrderHandlingMode} IN ('combined', 'separate')`,
+  ),
+]);
 
 export const subscriptionTransactions = pgTable("subscription_transactions", {
   id: serial("id").primaryKey(),
@@ -252,13 +269,13 @@ export const tableSessions = pgTable(
     })
       .notNull()
       .default("active"),
-    /** Discriminator: 'dine_in' (default) | 'takeaway' */
-    sessionType: text("session_type", { enum: ["dine_in", "takeaway"] })
+    /** Discriminator: 'dine_in' (default) | 'takeaway' | 'room_service' */
+    sessionType: text("session_type", { enum: ["dine_in", "takeaway", "room_service"] })
       .notNull()
       .default("dine_in"),
     /**
      * Normalized phone for session ownership (e.g. "919876543210").
-     * Always stored for all session types (dine_in + takeaway).
+     * Always stored for all session types (dine_in + takeaway + room_service).
      * Used for:
      *  - Phone-first session reuse across tables (Rule 1)
      *  - Table ownership conflict detection (Rule 3)
@@ -267,19 +284,29 @@ export const tableSessions = pgTable(
      */
     customerPhone: text("customer_phone"),
     assignedWaiterId: integer("assigned_waiter_id"),
+    /** Optional hotel linkage (set for room_service or stay-linked hotel dine_in sessions) */
+    hotelStaySessionId: integer("hotel_stay_session_id"),
+    hotelRoomId: integer("hotel_room_id"),
+    hotelFloorId: integer("hotel_floor_id"),
+    roomNumber: text("room_number"),
+    floorName: text("floor_name"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (t) => [
     unique("table_sessions_restaurant_id_id_unique").on(t.restaurantId, t.id),
+    unique("uq_table_sessions_id_rest_stay").on(t.id, t.restaurantId, t.hotelStaySessionId),
     index("idx_table_sessions_restaurant_id").on(t.restaurantId),
     index("idx_table_sessions_status").on(t.status),
     index("idx_table_sessions_restaurant_status").on(t.restaurantId, t.status),
     index("idx_table_sessions_assigned_waiter").on(t.restaurantId, t.assignedWaiterId),
+    index("idx_table_sessions_hotel_stay").on(t.restaurantId, t.hotelStaySessionId),
     // Partial index: fast dine-in session lookup by phone (Rule 1 & Rule 3)
     index("idx_table_sessions_dine_in_phone").on(t.restaurantId, t.customerPhone, t.status).where(sql`${t.sessionType} = 'dine_in'`),
     // Partial index: fast takeaway session lookup by phone
     index("idx_table_sessions_takeaway_phone").on(t.restaurantId, t.customerPhone, t.status).where(sql`${t.sessionType} = 'takeaway'`),
+    // Partial index: fast room_service session lookup by hotel stay
+    index("idx_table_sessions_room_service_stay").on(t.restaurantId, t.hotelStaySessionId, t.status).where(sql`${t.sessionType} = 'room_service'`),
     foreignKey({
       columns: [t.restaurantId, t.assignedWaiterId],
       foreignColumns: [restaurantStaff.restaurantId, restaurantStaff.id],
@@ -291,7 +318,11 @@ export const tableSessions = pgTable(
     ),
     check(
       "table_sessions_session_type_check",
-      sql`${t.sessionType} IN ('dine_in','takeaway')`,
+      sql`${t.sessionType} IN ('dine_in','takeaway','room_service')`,
+    ),
+    check(
+      "chk_table_sessions_type_stay",
+      sql`(${t.sessionType} = 'room_service' AND ${t.hotelStaySessionId} IS NOT NULL) OR (${t.sessionType} = 'takeaway' AND ${t.hotelStaySessionId} IS NULL) OR (${t.sessionType} = 'dine_in')`,
     ),
   ],
 );
@@ -310,6 +341,7 @@ export const orders = pgTable(
   assignmentSource: text("assignment_source", { enum: ["inherited", "manual_override"] }),
   customerName: text("customer_name").notNull(),
   customerPhone: text("customer_phone").notNull(),
+  customerPhoneDigits: text("customer_phone_digits"),
   status: text("status", {
     enum: [
       "ordered",
@@ -346,18 +378,37 @@ export const orders = pgTable(
   razorpayOrderId: text("razorpay_order_id"),
   razorpayPaymentId: text("razorpay_payment_id"),
   paidAt: timestamp("paid_at"),
+  /** Additive hotel / order-mode attribution (nullable for legacy restaurant orders) */
+  orderMode: text("order_mode", { enum: ["dine_in", "takeaway", "room_service"] }),
+  hotelStaySessionId: integer("hotel_stay_session_id"),
+  hotelRoomId: integer("hotel_room_id"),
+  hotelFloorId: integer("hotel_floor_id"),
+  roomNumber: text("room_number"),
+  floorName: text("floor_name"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (t) => [
     unique("orders_restaurant_id_id_unique").on(t.restaurantId, t.id),
+    unique("uq_orders_composite_stay").on(t.id, t.restaurantId, t.sessionId, t.hotelStaySessionId),
     index("idx_orders_session_id").on(t.sessionId),
     index("idx_orders_assigned_waiter").on(t.restaurantId, t.assignedWaiterId),
+    index("idx_orders_hotel_stay").on(t.restaurantId, t.hotelStaySessionId),
+    index("idx_orders_order_mode").on(t.restaurantId, t.orderMode),
+    index("idx_orders_rest_phone_digits_created").on(t.restaurantId, t.customerPhoneDigits, t.createdAt),
     foreignKey({
       columns: [t.restaurantId, t.assignedWaiterId],
       foreignColumns: [restaurantStaff.restaurantId, restaurantStaff.id],
       name: "fk_orders_staff",
     }).onDelete("restrict"),
+    check(
+      "orders_order_mode_check",
+      sql`${t.orderMode} IS NULL OR ${t.orderMode} IN ('dine_in', 'takeaway', 'room_service')`,
+    ),
+    check(
+      "chk_orders_mode_stay",
+      sql`(${t.orderMode} = 'room_service' AND ${t.hotelStaySessionId} IS NOT NULL) OR (${t.orderMode} = 'takeaway' AND ${t.hotelStaySessionId} IS NULL) OR (${t.orderMode} IS NULL OR ${t.orderMode} = 'dine_in')`,
+    ),
   ],
 );
 
@@ -558,13 +609,19 @@ export const sessionBills = pgTable(
      * existing phone-match and LID-fallback strategies unchanged.
      */
     chatJid: text("chat_jid"),
+    hotelStaySessionId: integer("hotel_stay_session_id"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
     updatedAt: timestamp("updated_at").defaultNow().notNull(),
   },
   (t) => [
+    unique("uq_session_bills_composite_stay").on(t.id, t.restaurantId, t.sessionId, t.hotelStaySessionId),
+    uniqueIndex("uq_session_bills_one_active_per_session")
+      .on(t.sessionId)
+      .where(sql`${t.status} <> 'cancelled'`),
     index("idx_session_bills_session_id").on(t.sessionId),
     index("idx_session_bills_restaurant_id").on(t.restaurantId),
     index("idx_session_bills_chat_jid").on(t.restaurantId, t.chatJid),
+    index("idx_session_bills_hotel_stay").on(t.restaurantId, t.hotelStaySessionId),
     check(
       "session_bills_status_check",
       sql`${t.status} IN ('generated','sent','awaiting_verification','paid','cancelled')`,
@@ -994,5 +1051,320 @@ export const ownerSecurityAuditLogs = pgTable(
     index("idx_owner_sec_audit_rest_created").on(t.restaurantIdSnapshot, t.createdAt),
     index("idx_owner_sec_audit_owner_created").on(t.ownerUserIdSnapshot, t.createdAt),
     index("idx_owner_sec_audit_event_created").on(t.eventType, t.createdAt),
+  ],
+);
+
+// ── Hotel Support: Floors, Rooms, Stays & Customer Phone OTP (migration 0043) ─
+export const hotelFloors = pgTable(
+  "hotel_floors",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    floorNumber: integer("floor_number").notNull().default(0),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique("hotel_floors_restaurant_id_id_unique").on(t.restaurantId, t.id),
+    uniqueIndex("uq_hotel_floors_rest_name_norm").on(t.restaurantId, sql`lower(btrim(${t.name}))`),
+    index("idx_hotel_floors_restaurant").on(t.restaurantId, t.floorNumber),
+  ],
+);
+
+export const hotelRooms = pgTable(
+  "hotel_rooms",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    floorId: integer("floor_id")
+      .notNull()
+      .references(() => hotelFloors.id, { onDelete: "restrict" }),
+    roomNumber: text("room_number").notNull(),
+    roomType: text("room_type"),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique("hotel_rooms_restaurant_id_id_unique").on(t.restaurantId, t.id),
+    uniqueIndex("uq_hotel_rooms_rest_room_norm").on(t.restaurantId, sql`lower(btrim(${t.roomNumber}))`),
+    index("idx_hotel_rooms_restaurant_floor").on(t.restaurantId, t.floorId),
+    foreignKey({
+      columns: [t.restaurantId, t.floorId],
+      foreignColumns: [hotelFloors.restaurantId, hotelFloors.id],
+      name: "fk_hotel_rooms_rest_floor",
+    }).onDelete("restrict"),
+  ],
+);
+
+export const hotelStaySessions = pgTable(
+  "hotel_stay_sessions",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    roomId: integer("room_id")
+      .notNull()
+      .references(() => hotelRooms.id, { onDelete: "restrict" }),
+    floorId: integer("floor_id")
+      .notNull()
+      .references(() => hotelFloors.id, { onDelete: "restrict" }),
+    roomNumberSnapshot: text("room_number_snapshot").notNull(),
+    floorNameSnapshot: text("floor_name_snapshot").notNull(),
+    guestName: text("guest_name"),
+    customerPhone: text("customer_phone").notNull(),
+    roomPhoneLock: boolean("room_phone_lock").notNull().default(true),
+    status: text("status", { enum: ["active", "checked_out"] })
+      .notNull()
+      .default("active"),
+    notes: text("notes"),
+    checkedInBy: integer("checked_in_by").references(() => users.id, { onDelete: "set null" }),
+    checkedOutBy: integer("checked_out_by").references(() => users.id, { onDelete: "set null" }),
+    checkedInAt: timestamp("checked_in_at", { withTimezone: true }).defaultNow().notNull(),
+    checkedOutAt: timestamp("checked_out_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique("hotel_stay_sessions_restaurant_id_id_unique").on(t.restaurantId, t.id),
+    uniqueIndex("uq_hotel_stay_active_room")
+      .on(t.roomId)
+      .where(sql`${t.status} = 'active'`),
+    index("idx_hotel_stays_restaurant_status").on(t.restaurantId, t.status),
+    index("idx_hotel_stays_restaurant_phone_status").on(t.restaurantId, t.customerPhone, t.status),
+    foreignKey({
+      columns: [t.restaurantId, t.roomId],
+      foreignColumns: [hotelRooms.restaurantId, hotelRooms.id],
+      name: "fk_hotel_stays_rest_room",
+    }).onDelete("restrict"),
+    check(
+      "hotel_stay_sessions_status_check",
+      sql`${t.status} IN ('active', 'checked_out')`,
+    ),
+  ],
+);
+
+export const hotelStayActivityLogs = pgTable(
+  "hotel_stay_activity_logs",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    staySessionId: integer("stay_session_id")
+      .notNull()
+      .references(() => hotelStaySessions.id, { onDelete: "restrict" }),
+    roomId: integer("room_id")
+      .notNull()
+      .references(() => hotelRooms.id, { onDelete: "restrict" }),
+    action: text("action").notNull(),
+    actorUserId: integer("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_hotel_stay_logs_rest_stay").on(t.restaurantId, t.staySessionId, t.createdAt),
+    index("idx_hotel_stay_logs_room").on(t.roomId, t.createdAt),
+  ],
+);
+
+export const customerPhoneOtpChallenges = pgTable(
+  "customer_phone_otp_challenges",
+  {
+    id: uuid("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    customerPhone: text("customer_phone").notNull(),
+    roomId: integer("room_id").references(() => hotelRooms.id, { onDelete: "set null" }),
+    purpose: text("purpose").notNull().default("hotel_verification"),
+    otpHmac: text("otp_hmac").notNull(),
+    otpPepperVersion: integer("otp_pepper_version").notNull().default(1),
+    attempts: integer("attempts").notNull().default(0),
+    maxAttempts: integer("max_attempts").notNull().default(5),
+    deliveryStatus: text("delivery_status", {
+      enum: ["pending", "delivered", "failed", "skipped"],
+    })
+      .notNull()
+      .default("pending"),
+    failureCode: text("failure_code"),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    invalidatedAt: timestamp("invalidated_at", { withTimezone: true }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_cust_otp_rest_phone_created").on(t.restaurantId, t.customerPhone, t.createdAt),
+    index("idx_cust_otp_expires_at").on(t.expiresAt),
+    check(
+      "chk_cust_otp_delivery_status",
+      sql`${t.deliveryStatus} IN ('pending', 'delivered', 'failed', 'skipped')`,
+    ),
+  ],
+);
+
+// ── Hotel Checkout Settlements & Order-Level Items (migrations 0044 & 0045) ──
+export const hotelCheckoutSettlements = pgTable(
+  "hotel_checkout_settlements",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    staySessionId: integer("stay_session_id")
+      .notNull()
+      .references(() => hotelStaySessions.id, { onDelete: "restrict" }),
+    idempotencyKey: text("idempotency_key").notNull(),
+    finalBillNumber: text("final_bill_number"),
+    status: text("status", {
+      enum: ["pending", "awaiting_verification", "paid", "failed", "cancelled"],
+    })
+      .notNull()
+      .default("pending"),
+    paymentMethod: text("payment_method"),
+    subtotalAmount: doublePrecision("subtotal_amount").notNull().default(0),
+    taxAmount: doublePrecision("tax_amount").notNull().default(0),
+    totalPayableAmount: doublePrecision("total_payable_amount").notNull().default(0),
+    roomServiceTotal: doublePrecision("room_service_total").notNull().default(0),
+    roomServicePaidAmount: doublePrecision("room_service_paid_amount").notNull().default(0),
+    dineInTotal: doublePrecision("dine_in_total").notNull().default(0),
+    dineInPaidAmount: doublePrecision("dine_in_paid_amount").notNull().default(0),
+    roomServiceBillsTotal: doublePrecision("room_service_bills_total").notNull().default(0),
+    dineInBillsTotal: doublePrecision("dine_in_bills_total").notNull().default(0),
+    settledAmount: doublePrecision("settled_amount").notNull().default(0),
+    previouslyPaidAmount: doublePrecision("previously_paid_amount").notNull().default(0),
+    paymentReference: text("payment_reference"),
+    notes: text("notes"),
+    settledBy: integer("settled_by").references(() => users.id, { onDelete: "set null" }),
+    settledAt: timestamp("settled_at", { withTimezone: true }),
+    verifiedBy: integer("verified_by").references(() => users.id, { onDelete: "set null" }),
+    verifiedAt: timestamp("verified_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique("uq_hcs_id_rest_stay").on(t.id, t.restaurantId, t.staySessionId),
+    unique("uq_hcs_composite_status").on(t.restaurantId, t.id, t.staySessionId, t.status),
+    unique("uq_hcs_stay_idempotency").on(t.staySessionId, t.idempotencyKey),
+    uniqueIndex("uq_hcs_final_bill_number")
+      .on(t.finalBillNumber)
+      .where(sql`${t.finalBillNumber} IS NOT NULL`),
+    uniqueIndex("uq_hcs_one_paid_per_stay")
+      .on(t.staySessionId)
+      .where(sql`${t.status} = 'paid'`),
+    uniqueIndex("uq_hcs_one_pending_per_stay")
+      .on(t.staySessionId)
+      .where(sql`${t.status} IN ('pending', 'awaiting_verification')`),
+    index("idx_hcs_rest_stay_created").on(t.restaurantId, t.staySessionId, t.createdAt),
+    foreignKey({
+      columns: [t.restaurantId, t.staySessionId],
+      foreignColumns: [hotelStaySessions.restaurantId, hotelStaySessions.id],
+      name: "fk_hcs_rest_stay",
+    }).onDelete("restrict"),
+    check(
+      "chk_hcs_status",
+      sql`${t.status} IN ('pending', 'awaiting_verification', 'paid', 'failed', 'cancelled')`,
+    ),
+  ],
+);
+
+export const hotelCheckoutSettlementItems = pgTable(
+  "hotel_checkout_settlement_items",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    checkoutSettlementId: integer("checkout_settlement_id")
+      .notNull()
+      .references(() => hotelCheckoutSettlements.id, { onDelete: "cascade" }),
+    staySessionId: integer("stay_session_id")
+      .notNull()
+      .references(() => hotelStaySessions.id, { onDelete: "restrict" }),
+    sessionId: integer("session_id")
+      .notNull()
+      .references(() => tableSessions.id, { onDelete: "restrict" }),
+    billId: integer("bill_id").references(() => sessionBills.id, { onDelete: "restrict" }),
+    orderId: integer("order_id").references(() => orders.id, { onDelete: "restrict" }),
+    sessionType: text("session_type", { enum: ["room_service", "dine_in"] }).notNull(),
+    orderMode: text("order_mode", { enum: ["room_service", "dine_in"] }),
+    billNumber: text("bill_number"),
+    orderSubtotal: doublePrecision("order_subtotal").notNull().default(0),
+    orderTax: doublePrecision("order_tax").notNull().default(0),
+    orderTotal: doublePrecision("order_total").notNull().default(0),
+    originalPaymentStatus: text("original_payment_status"),
+    originalBillTotal: doublePrecision("original_bill_total").notNull(),
+    settledAmount: doublePrecision("settled_amount").notNull(),
+    settlementStatus: text("settlement_status", {
+      enum: ["pending", "paid", "failed", "cancelled"],
+    })
+      .notNull()
+      .default("pending"),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique("uq_hcsi_settlement_bill").on(t.checkoutSettlementId, t.billId),
+    unique("uq_hcsi_settlement_order").on(t.checkoutSettlementId, t.orderId),
+    uniqueIndex("uq_hcsi_one_paid_bill")
+      .on(t.billId)
+      .where(sql`${t.settlementStatus} = 'paid'`),
+    uniqueIndex("uq_hcsi_one_paid_order")
+      .on(t.orderId)
+      .where(sql`${t.settlementStatus} = 'paid' AND ${t.orderId} IS NOT NULL`),
+    index("idx_hcsi_settlement").on(t.checkoutSettlementId),
+    index("idx_hcsi_rest_stay").on(t.restaurantId, t.staySessionId),
+    index("idx_hcsi_order_id").on(t.orderId),
+    foreignKey({
+      columns: [t.checkoutSettlementId, t.restaurantId, t.staySessionId],
+      foreignColumns: [
+        hotelCheckoutSettlements.id,
+        hotelCheckoutSettlements.restaurantId,
+        hotelCheckoutSettlements.staySessionId,
+      ],
+      name: "fk_hcsi_settlement",
+    }).onDelete("cascade"),
+    foreignKey({
+      columns: [t.sessionId, t.restaurantId, t.staySessionId],
+      foreignColumns: [tableSessions.id, tableSessions.restaurantId, tableSessions.hotelStaySessionId],
+      name: "fk_hcsi_session_stay",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.billId, t.restaurantId, t.sessionId, t.staySessionId],
+      foreignColumns: [
+        sessionBills.id,
+        sessionBills.restaurantId,
+        sessionBills.sessionId,
+        sessionBills.hotelStaySessionId,
+      ],
+      name: "fk_hcsi_bill_stay",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.orderId, t.restaurantId, t.sessionId, t.staySessionId],
+      foreignColumns: [
+        orders.id,
+        orders.restaurantId,
+        orders.sessionId,
+        orders.hotelStaySessionId,
+      ],
+      name: "fk_hcsi_order_stay",
+    }).onDelete("restrict"),
+    check("chk_hcsi_session_type", sql`${t.sessionType} IN ('room_service', 'dine_in')`),
+    check(
+      "chk_hcsi_order_mode",
+      sql`${t.orderMode} IS NULL OR ${t.orderMode} IN ('room_service', 'dine_in')`,
+    ),
+    check("chk_hcsi_bill_or_order", sql`${t.billId} IS NOT NULL OR ${t.orderId} IS NOT NULL`),
+    check(
+      "chk_hcsi_status",
+      sql`${t.settlementStatus} IN ('pending', 'paid', 'failed', 'cancelled')`,
+    ),
   ],
 );

@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useToast } from "@/hooks/use-toast";
+import { API_BASE, getAuthToken } from "@/lib/api";
+import { formatSingleTableLabel } from "@/lib/tableLabel";
 
 interface OrderEvent {
   id: number;
@@ -64,9 +66,9 @@ interface UseOrderNotificationsOptions {
   onScreenshotInboxReceived?: () => void;
 }
 
-function parseEvent<T>(event: MessageEvent): T | null {
+function parseEventData<T>(raw: string): T | null {
   try {
-    return JSON.parse(String(event.data)) as T;
+    return JSON.parse(raw) as T;
   } catch {
     return null;
   }
@@ -80,7 +82,7 @@ export function useOrderNotifications({
 }: UseOrderNotificationsOptions): void {
   const { toast } = useToast();
 
-  const esRef = useRef<EventSource | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryDelayRef = useRef(1000);
   const stoppedRef = useRef(false);
@@ -120,34 +122,21 @@ export function useOrderNotifications({
 
       retryTimerRef.current = setTimeout(() => {
         retryTimerRef.current = null;
-        connect();
+        void connect();
       }, delay);
     };
 
-    function connect() {
-      if (stoppedRef.current) return;
+    const handleSseEvent = (eventName: string, rawData: string) => {
+      retryDelayRef.current = 1000;
 
-      const es = new EventSource("/api/owner/orders/stream", {
-        withCredentials: true,
-      });
-
-      esRef.current?.close();
-      esRef.current = es;
-
-      es.addEventListener("open", () => {
-        retryDelayRef.current = 1000;
-      });
-
-      es.addEventListener("new-order", (event: MessageEvent) => {
-        retryDelayRef.current = 1000;
-
-        const order = parseEvent<OrderEvent>(event);
+      if (eventName === "new-order") {
+        const order = parseEventData<OrderEvent>(rawData);
         if (!order) return;
 
         playNotificationSound();
 
         const table = order.tableNumber
-          ? `Table ${order.tableNumber}`
+          ? formatSingleTableLabel(order.tableNumber)
           : "Take-away";
         const name = order.customerName ? ` · ${order.customerName}` : "";
         const amount = `₹${Number(order.total).toLocaleString("en-IN")}`;
@@ -160,12 +149,8 @@ export function useOrderNotifications({
         });
 
         onNewOrderRef.current?.();
-      });
-
-      es.addEventListener("screenshot-received", (event: MessageEvent) => {
-        retryDelayRef.current = 1000;
-
-        const data = parseEvent<ScreenshotEvent>(event);
+      } else if (eventName === "screenshot-received") {
+        const data = parseEventData<ScreenshotEvent>(rawData);
         if (!data) return;
 
         playNotificationSound();
@@ -179,83 +164,131 @@ export function useOrderNotifications({
         });
 
         onNewOrderRef.current?.();
-      });
+      } else if (eventName === "session-screenshot-received") {
+        const data = parseEventData<SessionScreenshotEvent>(rawData);
+        if (!data) return;
 
-      es.addEventListener(
-        "session-screenshot-received",
-        (event: MessageEvent) => {
-          retryDelayRef.current = 1000;
+        playNotificationSound();
 
-          const data = parseEvent<SessionScreenshotEvent>(event);
-          if (!data) return;
+        const tableLabel = formatSingleTableLabel(data.tableNumber);
+        toast({
+          title: "📸 Payment Screenshot Received",
+          description: `${tableLabel} — ${data.billNumber} — ₹${Number(
+            data.total,
+          ).toLocaleString("en-IN")}`,
+        });
 
-          playNotificationSound();
+        onSessionScreenshotRef.current?.(data.sessionId);
+        onNewOrderRef.current?.();
+      } else if (eventName === "screenshot-inbox-received") {
+        const data = parseEventData<ScreenshotInboxReceivedEvent>(rawData);
+        if (!data) return;
 
+        playNotificationSound();
+
+        if (data.matchStatus === "matched") {
           toast({
             title: "📸 Payment Screenshot Received",
-            description: `Table ${data.tableNumber} — ${data.billNumber} — ₹${Number(
-              data.total,
-            ).toLocaleString("en-IN")}`,
+            description: data.isDuplicate
+              ? "Duplicate screenshot received and retained in the inbox"
+              : "Payment screenshot matched successfully",
           });
-
-          onSessionScreenshotRef.current?.(data.sessionId);
-          onNewOrderRef.current?.();
-        },
-      );
-
-      es.addEventListener(
-        "screenshot-inbox-received",
-        (event: MessageEvent) => {
-          retryDelayRef.current = 1000;
-
-          const data = parseEvent<ScreenshotInboxReceivedEvent>(event);
-          if (!data) return;
-
-          playNotificationSound();
-
-          if (data.matchStatus === "matched") {
-            toast({
-              title: "📸 Payment Screenshot Received",
-              description: data.isDuplicate
-                ? "Duplicate screenshot received and retained in the inbox"
-                : "Payment screenshot matched successfully",
-            });
-          } else {
-            const label = data.matchStatus === "ambiguous" ? "Ambiguous" : "Unmatched";
-            toast({
-              title: data.isDuplicate ? "📸 Duplicate Payment Screenshot" : "⚠️ Payment Screenshot Needs Review",
-              description: `${label} screenshot received — manual review required`,
-            });
-          }
-
-          onScreenshotInboxRef.current?.();
-        },
-      );
-
-
-      es.addEventListener("heartbeat", () => {
-        retryDelayRef.current = 1000;
-      });
-
-      es.onerror = () => {
-        es.close();
-
-        if (esRef.current === es) {
-          esRef.current = null;
+        } else {
+          const label = data.matchStatus === "ambiguous" ? "Ambiguous" : "Unmatched";
+          toast({
+            title: data.isDuplicate ? "📸 Duplicate Payment Screenshot" : "⚠️ Payment Screenshot Needs Review",
+            description: `${label} screenshot received — manual review required`,
+          });
         }
 
-        scheduleReconnect();
+        onScreenshotInboxRef.current?.();
+      }
+    };
+
+    async function connect() {
+      if (stoppedRef.current) return;
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      const token = getAuthToken();
+      const headers: Record<string, string> = {
+        Accept: "text/event-stream",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       };
+
+      try {
+        const res = await fetch(`${API_BASE}/owner/orders/stream`, {
+          method: "GET",
+          credentials: "include",
+          headers,
+          signal: controller.signal,
+        });
+
+        if (res.status === 401 || res.status === 403) {
+          // Stop retry loop cleanly when unauthenticated/unauthorized
+          return;
+        }
+
+        if (!res.ok || !res.body) {
+          scheduleReconnect();
+          return;
+        }
+
+        retryDelayRef.current = 1000;
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (!stoppedRef.current) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          // Normalize CRLF -> LF for SSE frame splitting
+          buffer = buffer.replace(/\r\n/g, "\n");
+
+          let sepIdx: number;
+          while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+            const rawFrame = buffer.slice(0, sepIdx);
+            buffer = buffer.slice(sepIdx + 2);
+
+            let eventName = "message";
+            const dataLines: string[] = [];
+            for (const line of rawFrame.split("\n")) {
+              if (!line || line.startsWith(":")) continue;
+              if (line.startsWith("event:")) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+
+            if (dataLines.length > 0) {
+              handleSseEvent(eventName, dataLines.join("\n"));
+            }
+          }
+        }
+
+        if (!stoppedRef.current && !controller.signal.aborted) {
+          scheduleReconnect();
+        }
+      } catch {
+        if (!stoppedRef.current && !controller.signal.aborted) {
+          scheduleReconnect();
+        }
+      }
     }
 
-    connect();
+    void connect();
 
     return () => {
       stoppedRef.current = true;
       clearRetry();
-
-      esRef.current?.close();
-      esRef.current = null;
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, [enabled, toast]);
 }

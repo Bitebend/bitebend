@@ -1,1 +1,1 @@
-{"allowedDeprecatedVersions":{},"allowedBuildScripts":{"core-js":"*","esbuild":"*","puppeteer":"*","sharp":"*","@electric-sql/pglite":"*"}}
+{"allowedDeprecatedVersions":{},"allowedBuildScripts":{"core-js":"*","esbuild":"*","sharp":"*","@electric-sql/pglite":"*"}}

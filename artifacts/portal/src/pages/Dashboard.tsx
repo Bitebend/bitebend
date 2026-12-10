@@ -13,6 +13,11 @@ import type {
   ScreenshotInboxEntry,
   ScreenshotInboxPage,
   ActiveWaiter,
+  HotelFloor,
+  HotelRoom,
+  HotelOverviewResponse,
+  OwnerPhoneSearchOrder,
+  OwnerPhoneSearchResponse,
 } from "@/lib/types";
 import { HistoryTab } from "@/pages/history/HistoryTab";
 import {
@@ -53,8 +58,13 @@ import {
   VolumeX,
   Undo2,
   User,
+  BedDouble,
+  Search,
+  Phone,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Dialog,
   DialogContent,
@@ -63,7 +73,15 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import { formatTableSessionCardLabel } from "@/lib/tableLabel";
+import { formatTableSessionCardLabel, formatSingleTableLabel, splitSessionTableLabel } from "@/lib/tableLabel";
+
+const NEW_BADGE_ELIGIBLE_ORDER_STATUSES = new Set([
+  "ordered",
+  "pending_payment",
+  "awaiting_confirmation",
+  "pending",
+  "confirmed",
+]);
 
 // ─── Status config ─────────────────────────────────────────────────────────────
 
@@ -277,6 +295,35 @@ export default function Dashboard() {
   // View Bill modal — shows itemized bill for a session
   const [viewingBillSessionId, setViewingBillSessionId] = useState<number | null>(null);
 
+  // ── Hotel Filters ────────────────────────────────────────────────────────
+  const [hotelOrderFilter, setHotelOrderFilter] = useState<"all" | "room_service" | "dine_in" | "takeaway">("all");
+  const [hotelPaymentFilter, setHotelPaymentFilter] = useState<"all" | "paid" | "pending">("all");
+  const [hotelFloorFilter, setHotelFloorFilter] = useState<string>("all");
+  const [hotelRoomFilter, setHotelRoomFilter] = useState<string>("all");
+  const [hotelFloors, setHotelFloors] = useState<HotelFloor[]>([]);
+  const [hotelRooms, setHotelRooms] = useState<HotelRoom[]>([]);
+
+  // ── Read-Only Owner Phone-Number Order Search ────────────────────────────
+  const [phoneSearchOpen, setPhoneSearchOpen] = useState(false);
+  const [phoneQuery, setPhoneQuery] = useState("");
+  const [phoneSearchMode, setPhoneSearchMode] = useState<"all" | "dine_in" | "takeaway" | "room_service">("all");
+  const [phoneSearchPayment, setPhoneSearchPayment] = useState<"all" | "paid" | "unpaid" | "awaiting_verification">("all");
+  const [phoneSearchStatus, setPhoneSearchStatus] = useState<string>("all");
+  const [phoneSearchFloorId, setPhoneSearchFloorId] = useState<string>("all");
+  const [phoneSearchRoomId, setPhoneSearchRoomId] = useState<string>("all");
+  const [phoneSearchFrom, setPhoneSearchFrom] = useState("");
+  const [phoneSearchTo, setPhoneSearchTo] = useState("");
+  const [phoneSearchReveal, setPhoneSearchReveal] = useState(false);
+  const [phoneSearchPage, setPhoneSearchPage] = useState(1);
+  const [phoneSearchLoading, setPhoneSearchLoading] = useState(false);
+  const [phoneSearchError, setPhoneSearchError] = useState<string | null>(null);
+  const [phoneSearchResult, setPhoneSearchResult] = useState<OwnerPhoneSearchResponse | null>(null);
+  const [inspectedPhoneOrder, setInspectedPhoneOrder] = useState<OwnerPhoneSearchOrder | null>(null);
+  const [phoneOrderScreenshotUrl, setPhoneOrderScreenshotUrl] = useState<string | null>(null);
+  const [phoneOrderScreenshotLoading, setPhoneOrderScreenshotLoading] = useState(false);
+  const [phoneOrderScreenshotError, setPhoneOrderScreenshotError] = useState<string | null>(null);
+  const [phoneOrderScreenshotZoomed, setPhoneOrderScreenshotZoomed] = useState(false);
+
   // ── Waiter Assignment & Floor Management ──────────────────────────────────
   const [activeWaiters, setActiveWaiters] = useState<ActiveWaiter[]>([]);
   const [assigningSessionId, setAssigningSessionId] = useState<number | null>(null);
@@ -432,10 +479,17 @@ export default function Dashboard() {
   const fetchData = useCallback(async () => {
     if (!user) return;
     try {
+      const sessionParams = new URLSearchParams();
+      if (hotelOrderFilter !== "all") sessionParams.set("sessionType", hotelOrderFilter);
+      if (hotelPaymentFilter !== "all") sessionParams.set("paymentFilter", hotelPaymentFilter);
+      if (hotelFloorFilter !== "all") sessionParams.set("floorId", hotelFloorFilter);
+      if (hotelRoomFilter !== "all") sessionParams.set("roomId", hotelRoomFilter);
+      const sessionQuery = sessionParams.toString();
+
       const [statsData, sessionsData, inboxData, waitersData] =
         await Promise.all([
           apiFetch<DashboardStats>("/owner/stats"),
-          apiFetch<SessionSummary[]>("/owner/sessions"),
+          apiFetch<SessionSummary[]>(`/owner/sessions${sessionQuery ? `?${sessionQuery}` : ""}`),
           apiFetch<PaymentInboxResponse>(
             `/owner/screenshot-inbox?status=${paymentInboxStatus}`,
           ),
@@ -446,6 +500,14 @@ export default function Dashboard() {
       setPaymentInbox(inboxData.entries);
       setPaymentInboxTotal(inboxData.total);
       setActiveWaiters(waitersData || []);
+      if ((statsData.businessType ?? user.businessType) === "hotel") {
+        apiFetch<HotelOverviewResponse>("/owner/hotel/overview")
+          .then((ov) => {
+            setHotelFloors(ov.floors ?? []);
+            setHotelRooms(ov.rooms ?? []);
+          })
+          .catch(() => {});
+      }
       // Detect new orders added to existing sessions — localStorage-backed so badge survives refresh
       try {
         const storedCounts: Record<string, number> = JSON.parse(
@@ -457,12 +519,18 @@ export default function Dashboard() {
         const badges = new Set<number>(storedBadges);
         const updatedCounts: Record<string, number> = { ...storedCounts };
         for (const session of sessionsData) {
+          const hasUnstartedOrder =
+            session.status === "active" &&
+            session.orders.some((o) => NEW_BADGE_ELIGIBLE_ORDER_STATUSES.has(o.status));
           const knownCount = storedCounts[String(session.id)];
-          if (
+          if (!hasUnstartedOrder) {
+            badges.delete(session.id);
+          } else if (
             knownCount !== undefined &&
             session.orderCount > Number(knownCount)
-          )
+          ) {
             badges.add(session.id);
+          }
           updatedCounts[String(session.id)] = session.orderCount;
         }
         // Clean up badges for sessions that are no longer in the active list
@@ -487,7 +555,7 @@ export default function Dashboard() {
     } finally {
       setLoading(false);
     }
-  }, [user, paymentInboxStatus]);
+  }, [user, paymentInboxStatus, hotelOrderFilter, hotelPaymentFilter, hotelFloorFilter, hotelRoomFilter]);
 
   useEffect(() => {
     if (!user) return;
@@ -495,6 +563,118 @@ export default function Dashboard() {
     const interval = setInterval(fetchData, 8000);
     return () => clearInterval(interval);
   }, [fetchData, user]);
+
+  const executePhoneOrderSearch = useCallback(
+    async (opts?: { page?: number; reveal?: boolean }) => {
+      const digits = phoneQuery.replace(/\D/g, "");
+      if (digits.length < 4) {
+        setPhoneSearchError("Enter at least 4 digits of the customer's phone number.");
+        setPhoneSearchResult(null);
+        return;
+      }
+      const targetPage = opts?.page ?? phoneSearchPage;
+      const targetReveal = opts?.reveal ?? phoneSearchReveal;
+      setPhoneSearchLoading(true);
+      setPhoneSearchError(null);
+      try {
+        const params = new URLSearchParams();
+        params.set("phone", digits);
+        params.set("page", String(targetPage));
+        params.set("limit", "10");
+        if (targetReveal) params.set("reveal", "true");
+        if (phoneSearchMode !== "all") params.set("orderMode", phoneSearchMode);
+        if (phoneSearchPayment !== "all") params.set("paymentStatus", phoneSearchPayment);
+        if (phoneSearchStatus !== "all") params.set("orderStatus", phoneSearchStatus);
+        if (phoneSearchFloorId !== "all") params.set("floorId", phoneSearchFloorId);
+        if (phoneSearchRoomId !== "all") params.set("roomId", phoneSearchRoomId);
+        if (phoneSearchFrom) params.set("from", phoneSearchFrom);
+        if (phoneSearchTo) params.set("to", phoneSearchTo);
+        const data = await apiFetch<OwnerPhoneSearchResponse>(
+          `/owner/orders/search-by-phone?${params.toString()}`,
+        );
+        setPhoneSearchResult(data);
+        setPhoneSearchPage(data.page);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Failed to search orders by phone";
+        setPhoneSearchError(msg);
+      } finally {
+        setPhoneSearchLoading(false);
+      }
+    },
+    [
+      phoneQuery,
+      phoneSearchPage,
+      phoneSearchReveal,
+      phoneSearchMode,
+      phoneSearchPayment,
+      phoneSearchStatus,
+      phoneSearchFloorId,
+      phoneSearchRoomId,
+      phoneSearchFrom,
+      phoneSearchTo,
+    ],
+  );
+
+  const fetchPhoneOrderScreenshot = useCallback(async (orderId: number) => {
+    setPhoneOrderScreenshotLoading(true);
+    setPhoneOrderScreenshotError(null);
+    setPhoneOrderScreenshotUrl(null);
+    try {
+      const data = await apiFetch<{ orderId: number; screenshotUrl: string }>(
+        `/owner/orders/${orderId}/screenshot`,
+        { timeoutMs: 25_000 },
+      );
+      const normalized = normalizeScreenshotSrc(data.screenshotUrl);
+      if (!normalized) {
+        setPhoneOrderScreenshotError("Screenshot data is empty or invalid.");
+        return;
+      }
+      setPhoneOrderScreenshotUrl(normalized);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not load payment screenshot";
+      setPhoneOrderScreenshotError(msg);
+    } finally {
+      setPhoneOrderScreenshotLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setPhoneOrderScreenshotZoomed(false);
+    if (!inspectedPhoneOrder || !inspectedPhoneOrder.hasScreenshot) {
+      setPhoneOrderScreenshotUrl(null);
+      setPhoneOrderScreenshotError(null);
+      setPhoneOrderScreenshotLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPhoneOrderScreenshotLoading(true);
+    setPhoneOrderScreenshotError(null);
+    setPhoneOrderScreenshotUrl(null);
+    apiFetch<{ orderId: number; screenshotUrl: string }>(
+      `/owner/orders/${inspectedPhoneOrder.id}/screenshot`,
+      { timeoutMs: 25_000 },
+    )
+      .then((data) => {
+        if (cancelled) return;
+        const normalized = normalizeScreenshotSrc(data.screenshotUrl);
+        if (!normalized) {
+          setPhoneOrderScreenshotError("Screenshot data is empty or invalid.");
+          return;
+        }
+        setPhoneOrderScreenshotUrl(normalized);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : "Could not load payment screenshot";
+        setPhoneOrderScreenshotError(msg);
+      })
+      .finally(() => {
+        if (!cancelled) setPhoneOrderScreenshotLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectedPhoneOrder]);
 
   // 120s Unassigned Order Audible Alert (debounced)
   useEffect(() => {
@@ -1011,22 +1191,7 @@ export default function Dashboard() {
   // Falls back to session.tableNumber if no per-order table numbers are present.
   const deriveSessionTableLabel = (
     session: SessionSummary,
-  ): { prefix: string; label: string } => {
-    const tables = [
-      ...new Set(
-        session.orders
-          .map((o) => o.tableNumber)
-          .filter((t): t is string => t !== null && t.trim() !== ""),
-      ),
-    ].sort();
-    if (tables.length === 0) {
-      return { prefix: "Table", label: session.tableNumber ?? "" };
-    }
-    return {
-      prefix: tables.length > 1 ? "Tables" : "Table",
-      label: tables.join(", "),
-    };
-  };
+  ): { prefix: string; label: string } => splitSessionTableLabel(session);
 
   // ─── Order card renderer (shared between sessions view and orders list) ──
 
@@ -1076,9 +1241,21 @@ export default function Dashboard() {
             {/* Badges */}
             <div className="flex items-center gap-2 flex-wrap mb-1">
               <span className="font-bold text-sm">#{order.id}</span>
-              {order.tableNumber && (
-                <span className="text-xs bg-muted px-2 py-0.5 rounded-full font-medium">
-                  Table {order.tableNumber}
+              {order.orderMode === "room_service" ? (
+                <span className="text-xs bg-sky-50 text-sky-800 border border-sky-200 px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1">
+                  <BedDouble className="w-3 h-3 text-sky-600" />
+                  Room Service · {[order.floorName, order.roomNumber ? `Room ${order.roomNumber}` : order.tableNumber].filter(Boolean).join(" · ")}
+                </span>
+              ) : (
+                order.tableNumber && (
+                  <span className="text-xs bg-muted px-2 py-0.5 rounded-full font-medium">
+                    {formatSingleTableLabel(order.tableNumber)}
+                  </span>
+                )
+              )}
+              {order.orderMode !== "room_service" && order.hotelStaySessionId && (
+                <span className="text-xs bg-sky-50 text-sky-700 border border-sky-200 px-2 py-0.5 rounded-full font-medium">
+                  Stay{order.roomNumber ? ` · Room ${order.roomNumber}` : ""}
                 </span>
               )}
               {order.paymentStatus === "paid" && (
@@ -1785,7 +1962,11 @@ export default function Dashboard() {
                               → {matchedSession
                                 ? matchedSession.sessionType === "takeaway"
                                   ? "Takeaway"
-                                  : `Table ${matchedSession.tableNumber ?? "?"}`
+                                  : matchedSession.sessionType === "room_service"
+                                    ? `Room Service · Room ${matchedSession.roomNumber ?? "?"}`
+                                    : matchedSession.tableNumber
+                                      ? formatSingleTableLabel(matchedSession.tableNumber)
+                                      : "Table ?"
                                 : `Session #${entry.matchedSessionId}`}
                               {entry.matchedBillId && ` · Bill #${entry.matchedBillId}`}
                             </div>
@@ -2070,17 +2251,435 @@ export default function Dashboard() {
               </div>
             )}
 
+            {(stats?.businessType ?? user?.businessType) === "hotel" && (
+              <div className="bg-card rounded-xl border border-sky-200 p-3.5 flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-sky-800 inline-flex items-center gap-1.5 mr-1">
+                  <BedDouble className="w-3.5 h-3.5 text-sky-600" />
+                  Hotel Filters:
+                </span>
+                <div className="flex gap-1 bg-muted p-0.5 rounded-lg">
+                  {(
+                    [
+                      { key: "all", label: "All" },
+                      { key: "room_service", label: "Room Service" },
+                      { key: "dine_in", label: "Dine In" },
+                      { key: "takeaway", label: "Takeaway" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      onClick={() => setHotelOrderFilter(opt.key)}
+                      className={cn(
+                        "text-xs px-2.5 py-1 rounded-md font-medium transition-all",
+                        hotelOrderFilter === opt.key
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  value={hotelPaymentFilter}
+                  onChange={(e) => setHotelPaymentFilter(e.target.value as "all" | "paid" | "pending")}
+                  className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                >
+                  <option value="all">All Payments</option>
+                  <option value="pending">Pending</option>
+                  <option value="paid">Paid</option>
+                </select>
+
+                {hotelFloors.length > 0 && (
+                  <select
+                    value={hotelFloorFilter}
+                    onChange={(e) => {
+                      setHotelFloorFilter(e.target.value);
+                      setHotelRoomFilter("all");
+                    }}
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="all">All Floors</option>
+                    {hotelFloors.map((f) => (
+                      <option key={f.id} value={String(f.id)}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {hotelRooms.length > 0 && (
+                  <select
+                    value={hotelRoomFilter}
+                    onChange={(e) => setHotelRoomFilter(e.target.value)}
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                  >
+                    <option value="all">All Rooms</option>
+                    {hotelRooms
+                      .filter((r) => hotelFloorFilter === "all" || String(r.floorId) === hotelFloorFilter)
+                      .map((r) => (
+                        <option key={r.id} value={String(r.id)}>
+                          Room {r.roomNumber}
+                        </option>
+                      ))}
+                  </select>
+                )}
+
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs ml-auto border-sky-200 text-sky-700 hover:bg-sky-50"
+                  onClick={() => navigate("/restaurant/hotel")}
+                >
+                  <BedDouble className="w-3.5 h-3.5 mr-1.5" />
+                  Hotel Console
+                </Button>
+              </div>
+            )}
+
+            {/* ── Read-Only Customer Order Search by Phone ───────────────────── */}
+            <div className="bg-card rounded-xl border border-border overflow-hidden">
+              <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-muted/20">
+                <div className="flex items-center gap-2">
+                  <Search className="w-4 h-4 text-sky-600 shrink-0" />
+                  <div>
+                    <h2 className="text-sm font-semibold">Search Orders by Customer Phone</h2>
+                    <p className="text-[11px] text-muted-foreground">
+                      Read-only lookup across Dine-In, Room Service, Takeaway, and Billing history (minimum 4 digits).
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs"
+                  onClick={() => setPhoneSearchOpen((v) => !v)}
+                >
+                  {phoneSearchOpen ? "Hide Search" : "Find by Phone"}
+                </Button>
+              </div>
+
+              {phoneSearchOpen && (
+                <div className="p-4 border-t border-border space-y-3">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void executePhoneOrderSearch({ page: 1 });
+                    }}
+                    className="flex flex-wrap items-center gap-2"
+                  >
+                    <div className="relative flex-1 min-w-[210px]">
+                      <Phone className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+                      <Input
+                        type="tel"
+                        placeholder="Enter 4+ phone digits (e.g. 9876543210 or 3210)"
+                        className="pl-8 h-9 text-xs"
+                        value={phoneQuery}
+                        onChange={(e) => setPhoneQuery(e.target.value)}
+                      />
+                    </div>
+                    <Button
+                      type="submit"
+                      size="sm"
+                      className="h-9 text-xs bg-sky-600 hover:bg-sky-700 text-white"
+                      disabled={phoneSearchLoading}
+                    >
+                      {phoneSearchLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5 mr-1.5" />
+                      )}
+                      Search Orders
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-9 text-xs"
+                      onClick={() => {
+                        const nextReveal = !phoneSearchReveal;
+                        setPhoneSearchReveal(nextReveal);
+                        if (phoneQuery.replace(/\D/g, "").length >= 4 && phoneSearchResult) {
+                          void executePhoneOrderSearch({ page: phoneSearchPage, reveal: nextReveal });
+                        }
+                      }}
+                    >
+                      <Eye className="w-3.5 h-3.5 mr-1.5" />
+                      {phoneSearchReveal ? "Mask Phones" : "Reveal Full Phone"}
+                    </Button>
+                    {phoneSearchResult && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-9 text-xs"
+                        onClick={() => {
+                          setPhoneQuery("");
+                          setPhoneSearchResult(null);
+                          setPhoneSearchError(null);
+                        }}
+                      >
+                        <X className="w-3.5 h-3.5 mr-1" /> Clear
+                      </Button>
+                    )}
+                  </form>
+
+                  {/* Optional Filters */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={phoneSearchMode}
+                      onChange={(e) => setPhoneSearchMode(e.target.value as typeof phoneSearchMode)}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All Modes</option>
+                      <option value="room_service">Room Service</option>
+                      <option value="dine_in">Dine In</option>
+                      <option value="takeaway">Takeaway</option>
+                    </select>
+
+                    <select
+                      value={phoneSearchPayment}
+                      onChange={(e) => setPhoneSearchPayment(e.target.value as typeof phoneSearchPayment)}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All Payment Statuses</option>
+                      <option value="paid">Paid</option>
+                      <option value="unpaid">Unpaid</option>
+                      <option value="awaiting_verification">Awaiting Verification</option>
+                    </select>
+
+                    <select
+                      value={phoneSearchStatus}
+                      onChange={(e) => setPhoneSearchStatus(e.target.value)}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All Order Statuses</option>
+                      <option value="ordered">Ordered</option>
+                      <option value="preparing">Preparing</option>
+                      <option value="ready">Ready</option>
+                      <option value="completed">Completed</option>
+                      <option value="cancelled">Cancelled</option>
+                    </select>
+
+                    {hotelFloors.length > 0 && (
+                      <select
+                        value={phoneSearchFloorId}
+                        onChange={(e) => {
+                          setPhoneSearchFloorId(e.target.value);
+                          setPhoneSearchRoomId("all");
+                        }}
+                        className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                      >
+                        <option value="all">All Floors</option>
+                        {hotelFloors.map((f) => (
+                          <option key={f.id} value={String(f.id)}>
+                            {f.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+
+                    {hotelRooms.length > 0 && (
+                      <select
+                        value={phoneSearchRoomId}
+                        onChange={(e) => setPhoneSearchRoomId(e.target.value)}
+                        className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                      >
+                        <option value="all">All Rooms</option>
+                        {hotelRooms
+                          .filter((r) => phoneSearchFloorId === "all" || String(r.floorId) === phoneSearchFloorId)
+                          .map((r) => (
+                            <option key={r.id} value={String(r.id)}>
+                              Room {r.roomNumber}
+                            </option>
+                          ))}
+                      </select>
+                    )}
+
+                    <Input
+                      type="date"
+                      value={phoneSearchFrom}
+                      onChange={(e) => setPhoneSearchFrom(e.target.value)}
+                      className="h-8 text-xs w-34"
+                      title="From Date"
+                    />
+                    <Input
+                      type="date"
+                      value={phoneSearchTo}
+                      onChange={(e) => setPhoneSearchTo(e.target.value)}
+                      className="h-8 text-xs w-34"
+                      title="To Date"
+                    />
+                  </div>
+
+                  {phoneSearchError && (
+                    <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 flex items-center gap-1.5">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      {phoneSearchError}
+                    </div>
+                  )}
+
+                  {phoneSearchResult && (
+                    <div className="space-y-3">
+                      {/* Read-only Summary Strip */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-muted/40 border border-border rounded-lg p-3 text-xs">
+                        <div>
+                          <p className="text-[11px] text-muted-foreground">Matched Orders</p>
+                          <p className="font-bold text-sm">{phoneSearchResult.summary.totalOrders}</p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-muted-foreground">Paid</p>
+                          <p className="font-bold text-sm text-emerald-700">{phoneSearchResult.summary.paidOrders}</p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-muted-foreground">Unpaid / Pending</p>
+                          <p className="font-bold text-sm text-amber-700">{phoneSearchResult.summary.unpaidOrders}</p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-muted-foreground">Total Value (Non-Cancelled)</p>
+                          <p className="font-bold text-sm">₹{phoneSearchResult.summary.totalRevenue}</p>
+                        </div>
+                      </div>
+
+                      {phoneSearchResult.orders.length === 0 ? (
+                        <p className="text-xs text-muted-foreground text-center py-6 border border-dashed border-border rounded-lg">
+                          No orders found matching phone digits "{phoneSearchResult.queryDigits}".
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-border border border-border rounded-lg">
+                          {phoneSearchResult.orders.map((ord) => (
+                            <div
+                              key={ord.id}
+                              className="p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-muted/20 text-xs"
+                            >
+                              <div className="space-y-1 min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold">#{ord.id}</span>
+                                  <span className="px-2 py-0.5 rounded-full border text-[11px] font-medium bg-muted">
+                                    {ord.orderMode === "room_service"
+                                      ? `Room Service${ord.roomNumber ? ` · Room ${ord.roomNumber}` : ""}`
+                                      : ord.orderMode === "takeaway"
+                                        ? "Takeaway"
+                                        : `Dine In${ord.tableNumber ? ` · ${ord.tableNumber}` : ""}`}
+                                  </span>
+                                  {ord.hotelStaySessionId && ord.orderMode !== "room_service" && (
+                                    <span className="px-2 py-0.5 rounded-full border text-[11px] bg-sky-50 text-sky-700 border-sky-200 font-medium">
+                                      Stay{ord.roomNumber ? ` · Room ${ord.roomNumber}` : ""}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={cn(
+                                      "px-2 py-0.5 rounded-full border text-[11px] font-medium",
+                                      ord.paymentStatus === "paid"
+                                        ? "bg-green-50 text-green-700 border-green-200"
+                                        : "bg-amber-50 text-amber-700 border-amber-200",
+                                    )}
+                                  >
+                                    {ord.paymentStatus === "paid" ? "Paid" : ord.paymentStatus.replace(/_/g, " ")}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded-full border text-[11px] capitalize">
+                                    {ord.status.replace(/_/g, " ")}
+                                  </span>
+                                  {ord.hasScreenshot && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] bg-violet-50 text-violet-700 border-violet-200 font-medium">
+                                      <Camera className="w-3 h-3" />
+                                      Screenshot
+                                    </span>
+                                  )}
+                                  {ord.sessionBill && (
+                                    <span className="font-mono text-[10px] text-muted-foreground">
+                                      Bill {ord.sessionBill.billNumber} ({ord.sessionBill.status})
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-muted-foreground truncate">
+                                  <strong className="text-foreground">{ord.customerName}</strong> ·{" "}
+                                  <span className="font-mono">
+                                    {ord.customerPhone ? `+${ord.customerPhone}` : ord.customerPhoneMasked}
+                                  </span>
+                                  {" · "}
+                                  {ord.items.map((it) => `${it.quantity}× ${it.name}`).join(", ")}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-3 shrink-0">
+                                <div className="text-right">
+                                  <p className="font-bold text-sm">₹{ord.total}</p>
+                                  <p className="text-[10px] text-muted-foreground">
+                                    {new Date(ord.createdAt).toLocaleString("en-IN", {
+                                      day: "numeric",
+                                      month: "short",
+                                      hour: "2-digit",
+                                      minute: "2-digit",
+                                    })}
+                                  </p>
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs"
+                                  onClick={() => setInspectedPhoneOrder(ord)}
+                                >
+                                  <Eye className="w-3 h-3 mr-1" /> Inspect
+                                </Button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {phoneSearchResult.totalPages > 1 && (
+                        <div className="flex items-center justify-between pt-1 text-xs">
+                          <span className="text-muted-foreground">
+                            Page {phoneSearchResult.page} of {phoneSearchResult.totalPages} ({phoneSearchResult.total} orders)
+                          </span>
+                          <div className="flex gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 text-xs"
+                              disabled={phoneSearchResult.page <= 1 || phoneSearchLoading}
+                              onClick={() => void executePhoneOrderSearch({ page: phoneSearchResult.page - 1 })}
+                            >
+                              Previous
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 text-xs"
+                              disabled={phoneSearchResult.page >= phoneSearchResult.totalPages || phoneSearchLoading}
+                              onClick={() => void executePhoneOrderSearch({ page: phoneSearchResult.page + 1 })}
+                            >
+                              Next
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
             {/* ── Table Sessions (active + awaiting payment) ─────────────────── */}
             <div className="bg-card rounded-xl border border-border overflow-hidden">
               <div className="px-4 py-3 border-b border-border flex items-center gap-2">
                 <UtensilsCrossed className="w-4 h-4 text-orange-500 shrink-0" />
                 <h2 className="text-base font-semibold">
-                  Table Sessions
+                  {(stats?.businessType ?? user?.businessType) === "hotel"
+                    ? "Room Service & Table Sessions"
+                    : "Table Sessions"}
                 </h2>
                 {!loading && displaySessions.length > 0 && (
                   <span className="ml-2 text-xs bg-orange-100 text-orange-700 rounded-full px-2 py-0.5 font-semibold">
                     {displaySessions.length}{" "}
-                    {displaySessions.length === 1 ? "table" : "tables"}
+                    {(stats?.businessType ?? user?.businessType) === "hotel"
+                      ? displaySessions.length === 1
+                        ? "session"
+                        : "sessions"
+                      : displaySessions.length === 1
+                        ? "table"
+                        : "tables"}
                   </span>
                 )}
               </div>
@@ -2125,11 +2724,15 @@ export default function Dashboard() {
                                     "w-10 h-10 rounded-xl flex items-center justify-center shrink-0",
                                     session.sessionType === "takeaway"
                                       ? "bg-blue-100"
-                                      : "bg-orange-100",
+                                      : session.sessionType === "room_service"
+                                        ? "bg-sky-100"
+                                        : "bg-orange-100",
                                   )}
                                 >
                                   {session.sessionType === "takeaway" ? (
                                     <ShoppingBag className="w-5 h-5 text-blue-600" />
+                                  ) : session.sessionType === "room_service" ? (
+                                    <BedDouble className="w-5 h-5 text-sky-600" />
                                   ) : (
                                     <UtensilsCrossed className="w-5 h-5 text-orange-600" />
                                   )}
@@ -2143,6 +2746,16 @@ export default function Dashboard() {
                                     ) : (
                                       <span className="font-bold text-sm">
                                         {formatTableSessionCardLabel(session)}
+                                      </span>
+                                    )}
+                                    {session.sessionType !== "room_service" && session.hotelStaySessionId && (
+                                      <span className="text-xs bg-sky-50 text-sky-700 border border-sky-200 px-2 py-0.5 rounded-full font-medium">
+                                        Stay{session.roomNumber ? ` · Room ${session.roomNumber}` : ""}
+                                      </span>
+                                    )}
+                                    {session.isPaidSession && (
+                                      <span className="text-xs bg-green-50 text-green-700 border border-green-200 px-2 py-0.5 rounded-full font-medium">
+                                        Paid
                                       </span>
                                     )}
                                     {session.sessionType === "takeaway" &&
@@ -2287,9 +2900,11 @@ export default function Dashboard() {
 
                               {/* Right-side action panel */}
                               <div className="flex items-center gap-2 px-4 shrink-0 border-l border-border/50">
-                                {/* Generate Bill — only for active sessions without a bill */}
+                                {/* Generate Bill — only for ordinary non-stay active sessions without a bill */}
                                 {session.status === "active" &&
-                                  !session.bill && (
+                                  !session.bill &&
+                                  session.sessionType !== "room_service" &&
+                                  !session.hotelStaySessionId && (
                                     <Button
                                       size="sm"
                                       className="h-8 text-xs whitespace-nowrap"
@@ -2305,6 +2920,13 @@ export default function Dashboard() {
                                       )}
                                       Generate Bill
                                     </Button>
+                                  )}
+                                {!session.bill &&
+                                  (session.sessionType === "room_service" ||
+                                    Boolean(session.hotelStaySessionId)) && (
+                                    <span className="text-[11px] font-medium text-sky-700 whitespace-nowrap">
+                                      Hotel Stay Billing
+                                    </span>
                                   )}
 
                                 {/* View Bill — always shown once a bill exists */}
@@ -2610,7 +3232,7 @@ export default function Dashboard() {
                     ? (() => {
                         const { prefix, label } =
                           deriveSessionTableLabel(activeSession);
-                        return `${prefix} ${label}`;
+                        return [prefix, label].filter(Boolean).join(" ");
                       })()
                     : ""}
                 </DialogTitle>
@@ -2959,7 +3581,7 @@ export default function Dashboard() {
                           {(() => {
                             const { prefix, label } =
                               deriveSessionTableLabel(billSession);
-                            return `${prefix} ${label}`;
+                            return [prefix, label].filter(Boolean).join(" ");
                           })()}
                         </span>
                       )}
@@ -3201,7 +3823,7 @@ export default function Dashboard() {
                   <option value="">Select a session…</option>
                   {availableBillsForAttach.map((b) => (
                     <option key={b.billId} value={b.billId}>
-                      {b.tableLabel.prefix} {b.tableLabel.label} — {b.billNumber} — ₹{Number(b.total).toFixed(2)}
+                      {[b.tableLabel.prefix, b.tableLabel.label].filter(Boolean).join(" ")} — {b.billNumber} — ₹{Number(b.total).toFixed(2)}
                       {b.billStatus === "awaiting_verification" ? " (has screenshot)" : ""}
                     </option>
                   ))}
@@ -3300,6 +3922,166 @@ export default function Dashboard() {
                   Archive Screenshot
                 </>
               )}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Read-Only Phone Search Order Inspection Modal ──────────── */}
+      <Dialog
+        open={inspectedPhoneOrder !== null}
+        onOpenChange={(open) => {
+          if (!open) setInspectedPhoneOrder(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-[520px] max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-sky-600" />
+              Order #{inspectedPhoneOrder?.id} (Read-Only)
+            </DialogTitle>
+          </DialogHeader>
+          {inspectedPhoneOrder && (
+            <div className="space-y-3 text-xs">
+              <div className="bg-muted/40 border border-border rounded-lg p-3 space-y-1">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Customer</span>
+                  <span className="font-semibold">
+                    {inspectedPhoneOrder.customerName} (
+                    <span className="font-mono">
+                      {inspectedPhoneOrder.customerPhone
+                        ? `+${inspectedPhoneOrder.customerPhone}`
+                        : inspectedPhoneOrder.customerPhoneMasked}
+                    </span>
+                    )
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Mode</span>
+                  <span className="font-medium capitalize">
+                    {inspectedPhoneOrder.orderMode.replace(/_/g, " ")}
+                    {inspectedPhoneOrder.roomNumber ? ` · Room ${inspectedPhoneOrder.roomNumber}` : ""}
+                    {inspectedPhoneOrder.tableNumber ? ` · ${inspectedPhoneOrder.tableNumber}` : ""}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Order Status</span>
+                  <span className="font-medium capitalize">{inspectedPhoneOrder.status.replace(/_/g, " ")}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Payment</span>
+                  <span className="font-medium capitalize">
+                    {inspectedPhoneOrder.paymentStatus.replace(/_/g, " ")}
+                    {inspectedPhoneOrder.paymentMethod ? ` (${inspectedPhoneOrder.paymentMethod})` : ""}
+                  </span>
+                </div>
+                {inspectedPhoneOrder.sessionBill && (
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Session Bill</span>
+                    <span className="font-mono">
+                      {inspectedPhoneOrder.sessionBill.billNumber} · {inspectedPhoneOrder.sessionBill.status} · ₹
+                      {inspectedPhoneOrder.sessionBill.total}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Placed At</span>
+                  <span>{new Date(inspectedPhoneOrder.createdAt).toLocaleString("en-IN")}</span>
+                </div>
+              </div>
+
+              <div className="border border-border rounded-lg divide-y divide-border">
+                {inspectedPhoneOrder.items.map((it) => (
+                  <div key={it.id} className="px-3 py-2 flex justify-between items-center">
+                    <span>
+                      {it.quantity}× {it.name}
+                    </span>
+                    <span className="font-semibold">₹{it.unitPrice * it.quantity}</span>
+                  </div>
+                ))}
+                <div className="px-3 py-2 bg-muted/30 flex justify-between font-bold">
+                  <span>
+                    Total (Subtotal ₹{inspectedPhoneOrder.subtotal} + Tax ₹{inspectedPhoneOrder.tax})
+                  </span>
+                  <span>₹{inspectedPhoneOrder.total}</span>
+                </div>
+              </div>
+
+              {inspectedPhoneOrder.notes && (
+                <p className="text-muted-foreground italic">Note: {inspectedPhoneOrder.notes}</p>
+              )}
+
+              <div className="border border-border rounded-lg p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-violet-600" />
+                    Payment Screenshot
+                  </span>
+                  {phoneOrderScreenshotUrl && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => setPhoneOrderScreenshotZoomed((z) => !z)}
+                    >
+                      {phoneOrderScreenshotZoomed ? (
+                        <>
+                          <ZoomOut className="w-3 h-3 mr-1" /> Fit
+                        </>
+                      ) : (
+                        <>
+                          <ZoomIn className="w-3 h-3 mr-1" /> Zoom
+                        </>
+                      )}
+                    </Button>
+                  )}
+                </div>
+
+                {!inspectedPhoneOrder.hasScreenshot ? (
+                  <div className="flex items-center gap-2 text-muted-foreground py-2">
+                    <ImageOff className="w-4 h-4 shrink-0" />
+                    <span>No payment screenshot attached to this order.</span>
+                  </div>
+                ) : phoneOrderScreenshotLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-6 text-muted-foreground">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Loading payment screenshot…</span>
+                  </div>
+                ) : phoneOrderScreenshotError ? (
+                  <div className="rounded-md border border-destructive/30 bg-destructive/5 p-3 text-center space-y-2">
+                    <p className="text-destructive">{phoneOrderScreenshotError}</p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 text-xs"
+                      onClick={() => void fetchPhoneOrderScreenshot(inspectedPhoneOrder.id)}
+                    >
+                      <RotateCcw className="w-3 h-3 mr-1" /> Retry
+                    </Button>
+                  </div>
+                ) : phoneOrderScreenshotUrl ? (
+                  <div className={cn("overflow-auto rounded-md border border-border bg-black/5", phoneOrderScreenshotZoomed ? "max-h-[70vh]" : "max-h-64")}>
+                    <img
+                      src={phoneOrderScreenshotUrl}
+                      alt={`Payment screenshot for order #${inspectedPhoneOrder.id}`}
+                      className={cn(
+                        "mx-auto cursor-pointer transition-all",
+                        phoneOrderScreenshotZoomed ? "w-auto max-w-none" : "w-full object-contain max-h-64",
+                      )}
+                      onClick={() => setPhoneOrderScreenshotZoomed((z) => !z)}
+                      onError={() => {
+                        setPhoneOrderScreenshotUrl(null);
+                        setPhoneOrderScreenshotError("Failed to decode payment screenshot image.");
+                      }}
+                    />
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          )}
+          <DialogFooter>
+            <Button size="sm" variant="outline" onClick={() => setInspectedPhoneOrder(null)}>
+              Close
             </Button>
           </DialogFooter>
         </DialogContent>

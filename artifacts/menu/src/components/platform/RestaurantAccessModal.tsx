@@ -219,7 +219,21 @@ export function RestaurantAccessModal({
               </div>
               {recentSession.tableNumber && (
                 <div style={{ fontSize: "12px", color: "#92400e" }}>
-                  Table {recentSession.tableNumber}
+                  {(() => {
+                    const raw = recentSession.tableNumber.trim();
+                    const sepIdx = Math.max(raw.lastIndexOf("·"), raw.lastIndexOf("."));
+                    if (sepIdx !== -1) {
+                      const area = raw.slice(0, sepIdx).trim();
+                      const part = raw.slice(sepIdx + 1).trim();
+                      if (area && part) {
+                        const stripped = part.replace(/^tables?\b[\s:.-]*/i, "").trim();
+                        if (/^room\b/i.test(part)) return `${area} · ${part}`;
+                        return stripped ? `${area} · Table ${stripped}` : raw;
+                      }
+                    }
+                    if (/^(tables?\b|room\b)/i.test(raw)) return raw;
+                    return `Table ${raw}`;
+                  })()}
                 </div>
               )}
             </div>

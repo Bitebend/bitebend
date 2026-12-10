@@ -1,5 +1,5 @@
 import { useLocation } from "wouter";
-import { UtensilsCrossed, ShoppingBag, Receipt } from "lucide-react";
+import { UtensilsCrossed, ShoppingBag, Receipt, BedDouble } from "lucide-react";
 import { MenuHeader } from "./MenuHeader";
 import { CategoryTabs } from "./CategoryTabs";
 import { MenuItemList } from "./MenuItemList";
@@ -16,6 +16,8 @@ interface Props {
   searchQuery: string;
   orderType: OrderType | null;
   manualTableNumber: string;
+  selectedRoomNumber?: string;
+  selectedFloorName?: string;
   takeAwayOnly: boolean;
   itemCount: number;
   subtotal: number;
@@ -39,6 +41,7 @@ export function MenuView({
   searchQuery,
   orderType,
   manualTableNumber,
+  selectedRoomNumber,
   takeAwayOnly,
   itemCount,
   subtotal,
@@ -57,7 +60,11 @@ export function MenuView({
   const modeLabel =
     orderType === "take_away"
       ? "Take Away"
-      : `${restaurant.seatingLabel ?? "Table"} ${manualTableNumber}`;
+      : orderType === "room_service"
+        ? selectedRoomNumber
+          ? `Room Service · ${selectedRoomNumber}`
+          : "Room Service"
+        : `${restaurant.seatingLabel ?? "Table"} ${manualTableNumber}`;
 
   return (
     <div className="min-h-dvh" style={{ backgroundColor: "#faf9f6" }}>
@@ -117,6 +124,8 @@ export function MenuView({
             >
               {orderType === "take_away" ? (
                 <ShoppingBag style={{ width: "12px", height: "12px", color: "#ea580c" }} />
+              ) : orderType === "room_service" ? (
+                <BedDouble style={{ width: "12px", height: "12px", color: "#ea580c" }} />
               ) : (
                 <UtensilsCrossed style={{ width: "12px", height: "12px", color: "#ea580c" }} />
               )}

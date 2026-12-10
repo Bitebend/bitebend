@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { toast } from "sonner";
 import { apiFetch, normalizeScreenshotSrc } from "@/lib/api";
+import { formatSingleTableLabel } from "@/lib/tableLabel";
 import type {
   HistoryPage,
   HistoryRevenue,
@@ -28,6 +29,7 @@ import {
   ShieldCheck,
   RotateCcw,
   ImageOff,
+  BedDouble,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -62,6 +64,15 @@ function fmtDateTime(iso: string) {
 
 function rupees(amount: number) {
   return `₹${Number(amount).toFixed(2)}`;
+}
+
+function formatHistorySessionTitle(s: Pick<HistorySession, "sessionType" | "tableNumber" | "roomNumber" | "floorName">): string {
+  if (s.sessionType === "takeaway") return "Takeaway";
+  if (s.sessionType === "room_service") {
+    const roomPart = s.roomNumber ? `Room ${s.roomNumber}` : s.tableNumber;
+    return ["Room Service", s.floorName, roomPart].filter(Boolean).join(" · ");
+  }
+  return s.tableNumber ? formatSingleTableLabel(s.tableNumber) : "Table —";
 }
 
 const BILL_STATUS_CONFIG: Record<
@@ -245,6 +256,7 @@ function SessionDetailModal({
   };
 
   const bill = detail?.bill ?? null;
+  const hotelSettlement = detail?.hotelSettlement ?? null;
   const canResend = bill && (bill.status === "sent" || bill.status === "paid");
 
   return (
@@ -252,8 +264,12 @@ function SessionDetailModal({
       <DialogContent className="sm:max-w-[560px] max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Receipt className="w-5 h-5 text-orange-500" />
-            Session — Table {detail?.tableNumber ?? "…"}
+            {detail?.sessionType === "room_service" ? (
+              <BedDouble className="w-5 h-5 text-sky-600" />
+            ) : (
+              <Receipt className="w-5 h-5 text-orange-500" />
+            )}
+            Session — {detail ? formatHistorySessionTitle(detail) : "…"}
           </DialogTitle>
         </DialogHeader>
 
@@ -269,16 +285,31 @@ function SessionDetailModal({
             <div className="rounded-lg border bg-muted/40 px-3 py-2.5 space-y-1.5 text-xs">
               <AuditRow
                 label="Type"
-                value={detail.sessionType === "takeaway" ? "Takeaway" : "Dine-in"}
+                value={
+                  detail.sessionType === "takeaway"
+                    ? "Takeaway"
+                    : detail.sessionType === "room_service"
+                      ? "Room Service"
+                      : "Dine-in"
+                }
               />
+              {detail.sessionType === "room_service" && (
+                <AuditRow
+                  label="Room"
+                  value={[detail.floorName, detail.roomNumber ? `Room ${detail.roomNumber}` : detail.tableNumber].filter(Boolean).join(" · ")}
+                />
+              )}
               {detail.sessionType === "dine_in" && detail.tableNumber && (
                 <AuditRow label="Table" value={detail.tableNumber} />
+              )}
+              {detail.hotelStaySessionId && detail.sessionType === "dine_in" && (
+                <AuditRow label="Stay Link" value={`Stay #${detail.hotelStaySessionId}${detail.roomNumber ? ` (Room ${detail.roomNumber})` : ""}`} />
               )}
               {detail.sessionType === "takeaway" && detail.customerPhone && (
                 <AuditRow label="Phone" value={`+${detail.customerPhone}`} />
               )}
               <AuditRow label="Customer" value={detail.customerName ?? undefined} />
-              {detail.sessionType === "dine_in" && (
+              {(detail.sessionType === "dine_in" || detail.sessionType === "room_service") && (
                 <AuditRow label="Phone" value={detail.customerPhone ?? undefined} />
               )}
               <AuditRow label="Opened" value={fmtDateTime(detail.sessionOpenedAt)} />
@@ -415,9 +446,49 @@ function SessionDetailModal({
                   </div>
                 )}
               </div>
+            ) : hotelSettlement ? (
+              <div className="rounded-lg border border-sky-200 bg-sky-50/40 overflow-hidden">
+                <div className="px-3 py-2 bg-sky-50 border-b border-sky-200 flex items-center gap-2">
+                  <BedDouble className="w-3.5 h-3.5 text-sky-700" />
+                  <span className="text-xs font-semibold text-sky-900 uppercase tracking-wide">
+                    Consolidated Hotel Checkout
+                  </span>
+                  {hotelSettlement.finalBillNumber && (
+                    <span className="ml-auto font-mono text-xs font-bold text-sky-900">
+                      {hotelSettlement.finalBillNumber}
+                    </span>
+                  )}
+                </div>
+                <div className="px-3 py-2.5 space-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Status</span>
+                    <BillStatusBadge status={hotelSettlement.status} />
+                  </div>
+                  {hotelSettlement.paymentMethod && (
+                    <AuditRow label="Payment method" value={hotelSettlement.paymentMethod} />
+                  )}
+                  <AuditRow label="Room Service share" value={rupees(hotelSettlement.roomServiceTotal)} />
+                  <AuditRow label="Hotel Restaurant Dine-In share" value={rupees(hotelSettlement.dineInTotal)} />
+                  {hotelSettlement.previouslyPaidAmount > 0 && (
+                    <AuditRow label="Previously paid" value={rupees(hotelSettlement.previouslyPaidAmount)} />
+                  )}
+                  <AuditRow label="Settled at checkout" value={rupees(hotelSettlement.settledAmount)} />
+                  <div className="flex justify-between border-t pt-1.5 mt-0.5">
+                    <span className="font-semibold">Stay Total</span>
+                    <span className="font-bold text-base">{rupees(hotelSettlement.totalPayableAmount)}</span>
+                  </div>
+                  {hotelSettlement.settledAt && (
+                    <AuditRow label="Settled at" value={fmtDateTime(hotelSettlement.settledAt)} />
+                  )}
+                </div>
+              </div>
             ) : (
               <div className="rounded-lg border border-dashed border-border px-3 py-5 text-center">
-                <p className="text-xs text-muted-foreground">No bill recorded for this session</p>
+                <p className="text-xs text-muted-foreground">
+                  {detail.hotelStaySessionId
+                    ? "Billed under consolidated hotel stay checkout"
+                    : "No bill recorded for this session"}
+                </p>
               </div>
             )}
 
@@ -501,13 +572,33 @@ function SessionCard({
           <div className="flex items-center gap-2 flex-wrap mb-0.5">
             {session.sessionType === "takeaway" ? (
               <span className="font-bold text-sm">Takeaway</span>
+            ) : session.sessionType === "room_service" ? (
+              <span className="font-bold text-sm inline-flex items-center gap-1.5 text-sky-800">
+                <BedDouble className="w-3.5 h-3.5 text-sky-600" />
+                {formatHistorySessionTitle(session)}
+              </span>
             ) : (
-              <span className="font-bold text-sm">Table {session.tableNumber}</span>
+              <span className="font-bold text-sm">{formatHistorySessionTitle(session)}</span>
+            )}
+            {session.hotelStaySessionId && session.sessionType === "dine_in" && (
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200">
+                Stay{session.roomNumber ? ` · Room ${session.roomNumber}` : ""}
+              </span>
             )}
             {session.sessionType === "takeaway" && session.customerPhone && (
               <span className="text-xs text-muted-foreground font-mono">+{session.customerPhone}</span>
             )}
             {bill && <BillStatusBadge status={bill.status} />}
+            {!bill && session.hotelSettlement && (
+              <>
+                <BillStatusBadge status={session.hotelSettlement.status} />
+                {session.hotelSettlement.finalBillNumber && (
+                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
+                    {session.hotelSettlement.finalBillNumber}
+                  </span>
+                )}
+              </>
+            )}
             {bill && bill.resentCount > 0 && (
               <span className="inline-flex items-center gap-1 text-[10px] bg-slate-100 text-slate-500 border border-slate-200 rounded-full px-1.5 py-0.5">
                 <RotateCcw className="w-2.5 h-2.5" />
@@ -725,7 +816,7 @@ export function HistoryTab() {
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
           <Input
             className="pl-9 h-9 text-sm"
-            placeholder="Search bill no., customer name or phone, table…"
+            placeholder="Search bill no., hotel bill, customer name or phone, room, table…"
             value={search}
             onChange={(e) => handleSearchChange(e.target.value)}
           />

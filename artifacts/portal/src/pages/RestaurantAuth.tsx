@@ -222,11 +222,16 @@ function SignInForm() {
 
 // ─── Register Tab ─────────────────────────────────────────────────────────────
 const emptyForm = () => ({
+  businessType: "restaurant" as "restaurant" | "hotel",
   restaurantName: "", ownerName: "", email: "", phone: "",
   password: "", confirmPassword: "", cuisineType: "", state: "", district: "", city: "", address: "",
 });
 
-function RegisterForm() {
+function RegisterForm({
+  onBusinessTypeChange,
+}: {
+  onBusinessTypeChange?: (businessType: "restaurant" | "hotel") => void;
+}) {
   const { refresh } = useAuth();
   const [, navigate] = useLocation();
   const [form, setForm] = useState(emptyForm());
@@ -237,6 +242,7 @@ function RegisterForm() {
   const [loading, setLoading] = useState(false);
   const [done, setDone] = useState(false);
 
+  const isHotel = form.businessType === "hotel";
   const districts = form.state ? getDistricts(form.state) : [];
   const set = (key: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
     setForm((f) => ({ ...f, [key]: e.target.value }));
@@ -257,13 +263,14 @@ function RegisterForm() {
           name: form.ownerName,
           email: form.email,
           password: form.password,
+          businessType: form.businessType,
           restaurantName: form.restaurantName,
           restaurantPhone: form.phone,
           restaurantCity: form.city,
           restaurantState: form.state || undefined,
           restaurantDistrict: form.district || undefined,
           restaurantAddress: form.address || undefined,
-          cuisineType: form.cuisineType || "other",
+          ...(form.businessType === "restaurant" ? { cuisineType: form.cuisineType || "other" } : {}),
           termsAccepted: true,
           privacyAccepted: true,
         }),
@@ -295,9 +302,37 @@ function RegisterForm() {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-3">
+      <FieldRow label="Property Type *">
+        <div className="grid grid-cols-2 gap-2">
+          {(
+            [
+              { value: "restaurant", label: "Restaurant", desc: "Dine-in & takeaway" },
+              { value: "hotel", label: "Hotel", desc: "Rooms + dining + takeaway" },
+            ] as const
+          ).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => {
+                setForm((f) => ({ ...f, businessType: opt.value }));
+                onBusinessTypeChange?.(opt.value);
+              }}
+              className={cn(
+                "px-3 py-2 rounded-lg border text-left transition-all",
+                form.businessType === opt.value
+                  ? "border-orange-500 bg-orange-50 ring-1 ring-orange-400"
+                  : "border-gray-200 bg-white hover:border-orange-300",
+              )}
+            >
+              <p className="text-xs font-bold text-gray-900">{opt.label}</p>
+              <p className="text-[11px] text-gray-500">{opt.desc}</p>
+            </button>
+          ))}
+        </div>
+      </FieldRow>
       <div className="grid grid-cols-2 gap-3">
-        <FieldRow label="Restaurant Name *">
-          <Input placeholder="Spice Garden" value={form.restaurantName} onChange={set("restaurantName")} required className="focus-visible:ring-orange-400" />
+        <FieldRow label={isHotel ? "Hotel Name *" : "Restaurant Name *"}>
+          <Input placeholder={isHotel ? "Grand Horizon Hotel" : "Spice Garden"} value={form.restaurantName} onChange={set("restaurantName")} required className="focus-visible:ring-orange-400" />
         </FieldRow>
         <FieldRow label="Owner Name *">
           <Input placeholder="Rahul Sharma" value={form.ownerName} onChange={set("ownerName")} required className="focus-visible:ring-orange-400" />
@@ -334,12 +369,14 @@ function RegisterForm() {
           </div>
         </FieldRow>
       </div>
-      <FieldRow label="Cuisine Type">
-        <select value={form.cuisineType} onChange={set("cuisineType")} className={FIELD}>
-          <option value="">Select cuisine…</option>
-          {CUISINE_TYPES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
-        </select>
-      </FieldRow>
+      {!isHotel && (
+        <FieldRow label="Cuisine Type">
+          <select value={form.cuisineType} onChange={set("cuisineType")} className={FIELD}>
+            <option value="">Select cuisine…</option>
+            {CUISINE_TYPES.map((c) => <option key={c.value} value={c.value}>{c.label}</option>)}
+          </select>
+        </FieldRow>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <FieldRow label="State">
           <select
@@ -376,7 +413,7 @@ function RegisterForm() {
           Enter the actual city or town name. This is independent of district.
         </p>
       </FieldRow>
-      <FieldRow label="Restaurant Address (optional)">
+      <FieldRow label={isHotel ? "Hotel Address (optional)" : "Restaurant Address (optional)"}>
         <Input placeholder="123, MG Road, Near City Mall…" value={form.address}
           onChange={set("address")} className="focus-visible:ring-orange-400" />
       </FieldRow>
@@ -491,6 +528,7 @@ function LeftPanel() {
 // ─── Main Page ────────────────────────────────────────────────────────────────
 export default function RestaurantAuth() {
   const [tab, setTab] = useState<Tab>("signin");
+  const [registerBusinessType, setRegisterBusinessType] = useState<"restaurant" | "hotel">("restaurant");
   // Track every /login page visit for platform analytics (fire-and-forget)
   useVisitorTracking("/login");
 
@@ -503,7 +541,7 @@ export default function RestaurantAuth() {
         {/* Mobile logo */}
         <div className="lg:hidden text-center mb-6">
           <img src={logo} alt="Bitebend" className="w-44 h-auto object-contain mx-auto mb-1" />
-          <p className="text-xs text-gray-500">Restaurant Management Portal</p>
+          <p className="text-xs text-gray-500">Property Management Portal</p>
         </div>
 
         <div className="w-full max-w-lg">
@@ -529,17 +567,23 @@ export default function RestaurantAuth() {
                 {tab === "signin" ? (
                   <>
                     <h2 className="text-xl font-bold text-gray-900">Welcome back</h2>
-                    <p className="text-sm text-gray-500 mt-0.5">Sign in to your restaurant account</p>
+                    <p className="text-sm text-gray-500 mt-0.5">Sign in to your account</p>
                   </>
                 ) : (
                   <>
-                    <h2 className="text-xl font-bold text-gray-900">Create your restaurant</h2>
+                    <h2 className="text-xl font-bold text-gray-900">
+                      {registerBusinessType === "hotel" ? "Create your hotel" : "Create your restaurant"}
+                    </h2>
                     <p className="text-sm text-gray-500 mt-0.5">Set up your account in under a minute</p>
                   </>
                 )}
               </div>
 
-              {tab === "signin" ? <SignInForm /> : <RegisterForm />}
+              {tab === "signin" ? (
+                <SignInForm />
+              ) : (
+                <RegisterForm onBusinessTypeChange={setRegisterBusinessType} />
+              )}
 
               {/* Toggle hint */}
               <p className="text-center text-xs text-gray-400 mt-5">

@@ -10,7 +10,7 @@ allowBuilds:
   core-js: true
   esbuild: true
   msw: true
-  puppeteer: true
+  puppeteer: false
   sharp: true
   unrs-resolver: true
 autoInstallPeers: false

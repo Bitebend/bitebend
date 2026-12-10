@@ -11,6 +11,7 @@ import {
   Users,
   MessageCircle,
   UserCheck,
+  BedDouble,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/contexts/AuthContext";
@@ -23,17 +24,19 @@ interface NavItem {
   href: string;
   icon: React.ElementType;
   ownerOnly?: boolean;
+  hotelOnly?: boolean;
 }
 
 const NAV: NavItem[] = [
-  { name: "Dashboard",   href: "/restaurant/dashboard",             icon: LayoutDashboard },
-  { name: "Menu",        href: "/restaurant/menu",                  icon: UtensilsCrossed },
-  { name: "Tables & QR", href: "/restaurant/tables",               icon: Table2 },
-  { name: "Staff",       href: "/restaurant/staff",                icon: UserCheck, ownerOnly: true },
-  { name: "Customers",   href: "/restaurant/customers/analytics",   icon: Users },
-  { name: "Subscription", href: "/restaurant/subscription",        icon: CreditCard, ownerOnly: true },
-  { name: "WhatsApp",    href: "/restaurant/whatsapp",             icon: MessageCircle },
-  { name: "Profile",     href: "/restaurant/profile",              icon: Settings },
+  { name: "Dashboard",     href: "/restaurant/dashboard",           icon: LayoutDashboard },
+  { name: "Hotel & Rooms", href: "/restaurant/hotel",               icon: BedDouble, hotelOnly: true },
+  { name: "Menu",          href: "/restaurant/menu",                icon: UtensilsCrossed },
+  { name: "Tables & QR",   href: "/restaurant/tables",              icon: Table2 },
+  { name: "Staff",         href: "/restaurant/staff",               icon: UserCheck, ownerOnly: true },
+  { name: "Customers",     href: "/restaurant/customers/analytics", icon: Users },
+  { name: "Subscription",  href: "/restaurant/subscription",        icon: CreditCard, ownerOnly: true },
+  { name: "WhatsApp",      href: "/restaurant/whatsapp",            icon: MessageCircle },
+  { name: "Profile",       href: "/restaurant/profile",             icon: Settings },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -43,6 +46,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const navItems = NAV.filter((item) => {
     if (item.ownerOnly && user?.role !== "owner") return false;
+    if (item.hotelOnly && user?.businessType !== "hotel") return false;
     return true;
   });
 

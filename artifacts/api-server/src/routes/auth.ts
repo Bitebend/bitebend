@@ -87,6 +87,7 @@ const register: RequestHandler = async (req, res) => {
     razorpaySignature,
     termsAccepted,
     privacyAccepted,
+    businessType,
   } = req.body as {
     name: string;
     email: string;
@@ -108,7 +109,15 @@ const register: RequestHandler = async (req, res) => {
     razorpaySignature?: string;
     termsAccepted?: boolean;
     privacyAccepted?: boolean;
+    businessType?: "restaurant" | "hotel";
   };
+
+  const resolvedBusinessType: "restaurant" | "hotel" =
+    businessType === "hotel" ? "hotel" : "restaurant";
+  if (businessType !== undefined && businessType !== "restaurant" && businessType !== "hotel") {
+    res.status(400).json({ error: "businessType must be 'restaurant' or 'hotel'" });
+    return;
+  }
 
   if (termsAccepted !== true || privacyAccepted !== true) {
     res
@@ -117,6 +126,9 @@ const register: RequestHandler = async (req, res) => {
     return;
   }
 
+  const normalizedCuisineType =
+    typeof cuisineType === "string" ? cuisineType.trim() : "";
+
   if (
     !name ||
     !email ||
@@ -124,11 +136,12 @@ const register: RequestHandler = async (req, res) => {
     !restaurantName ||
     !restaurantPhone ||
     !restaurantCity ||
-    !cuisineType
+    (resolvedBusinessType !== "hotel" && !normalizedCuisineType)
   ) {
     res.status(400).json({ error: "All fields are required" });
     return;
   }
+  const resolvedCuisineType = normalizedCuisineType || "multi_cuisine";
   if (password.length < 6) {
     res.status(400).json({ error: "Password must be at least 6 characters" });
     return;
@@ -258,7 +271,7 @@ const register: RequestHandler = async (req, res) => {
       district: restaurantDistrict ?? null,
       latitude: latParsed.value,
       longitude: lngParsed.value,
-      cuisineType,
+      cuisineType: resolvedCuisineType,
       isActive: initialIsActive,
       partnerId: attributedPartnerId,
       qrStandsCount: 0,
@@ -270,6 +283,8 @@ const register: RequestHandler = async (req, res) => {
       termsAccepted: true,
       privacyAccepted: true,
       acceptedAt: new Date(),
+      businessType: resolvedBusinessType,
+      hotelOrderHandlingMode: "combined",
     })
     .returning();
 
@@ -367,7 +382,14 @@ const register: RequestHandler = async (req, res) => {
     });
   }
 
-  req.session.userId = user.id;
+  if (req.session) {
+    if (typeof req.session.regenerate === "function") {
+      await new Promise<void>((resolve, reject) => {
+        req.session.regenerate((err) => (err ? reject(err) : resolve()));
+      });
+    }
+    req.session.userId = user.id;
+  }
   const token = generateToken({ userId: user.id, role: user.role, email: user.email });
 
   res.status(201).json({
@@ -377,6 +399,8 @@ const register: RequestHandler = async (req, res) => {
       name: user.name,
       role: user.role,
       restaurantId: user.restaurantId,
+      businessType: restaurant.businessType,
+      hotelOrderHandlingMode: restaurant.hotelOrderHandlingMode,
     },
     token,
   });
@@ -417,6 +441,23 @@ const login: RequestHandler = async (req, res) => {
 
   const token = generateToken({ userId: user.id, role: user.role, email: user.email });
 
+  let businessType: "restaurant" | "hotel" = "restaurant";
+  let hotelOrderHandlingMode: "combined" | "separate" = "combined";
+  if (user.role === "owner" && user.restaurantId) {
+    const [rest] = await db
+      .select({
+        businessType: restaurants.businessType,
+        hotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
+      })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId))
+      .limit(1);
+    if (rest) {
+      businessType = rest.businessType;
+      hotelOrderHandlingMode = rest.hotelOrderHandlingMode;
+    }
+  }
+
   res.json({
     user: {
       id: user.id,
@@ -424,24 +465,47 @@ const login: RequestHandler = async (req, res) => {
       name: user.name,
       role: user.role,
       restaurantId: user.restaurantId,
+      ...(user.role === "owner" ? { businessType, hotelOrderHandlingMode } : {}),
     },
     token,
   });
 };
 
 const logout: RequestHandler = (req, res) => {
-  if (req.session) {
-    req.session.destroy(() => {
-      res.clearCookie("connect.sid", {
+  const xfProto = String(req.headers["x-forwarded-proto"] ?? "")
+    .toLowerCase()
+    .split(",")[0]
+    .trim();
+  const isHttps = req.secure || xfProto === "https";
+  const rawHost = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? "")
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
+  const hostHeader = rawHost.startsWith("[")
+    ? (rawHost.match(/^\[([^\]]+)\]/)?.[1] ?? rawHost)
+    : rawHost.split(":")[0];
+  const isLocalHost =
+    hostHeader === "localhost" || hostHeader === "127.0.0.1" || hostHeader === "::1";
+  const useLocalHttpCookie =
+    !isHttps && (isLocalHost || process.env.NODE_ENV !== "production");
+
+  const clearOpts = useLocalHttpCookie
+    ? { path: "/", httpOnly: true, secure: false, sameSite: "lax" as const }
+    : ({
         path: "/",
         httpOnly: true,
         secure: true,
-        sameSite: "none",
+        sameSite: "none" as const,
         partitioned: true,
       } as any);
+
+  if (req.session) {
+    req.session.destroy(() => {
+      res.clearCookie("connect.sid", clearOpts);
       res.json({ ok: true });
     });
   } else {
+    res.clearCookie("connect.sid", clearOpts);
     res.json({ ok: true });
   }
 };
@@ -475,12 +539,22 @@ const me: RequestHandler = async (req, res) => {
   }
 
   let partnerAttribution: { partnerName: string; referralCode: string } | null = null;
+  let businessType: "restaurant" | "hotel" = "restaurant";
+  let hotelOrderHandlingMode: "combined" | "separate" = "combined";
   if (user.role === "owner" && user.restaurantId) {
     const [rest] = await db
-      .select({ partnerId: restaurants.partnerId })
+      .select({
+        partnerId: restaurants.partnerId,
+        businessType: restaurants.businessType,
+        hotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
+      })
       .from(restaurants)
       .where(eq(restaurants.id, user.restaurantId))
       .limit(1);
+    if (rest) {
+      businessType = rest.businessType;
+      hotelOrderHandlingMode = rest.hotelOrderHandlingMode;
+    }
     if (rest?.partnerId) {
       const [part] = await db
         .select({ name: partners.name, referralCode: partners.referralCode })
@@ -503,6 +577,7 @@ const me: RequestHandler = async (req, res) => {
       name: user.name,
       role: user.role,
       restaurantId: user.restaurantId,
+      ...(user.role === "owner" ? { businessType, hotelOrderHandlingMode } : {}),
     },
     partner: partnerData,
     partnerAttribution,

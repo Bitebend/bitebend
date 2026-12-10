@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from "react";
+import { Link } from "wouter";
 import { AppShell } from "@/components/layout/AppShell";
 import { apiFetch } from "@/lib/api";
 import { useAuth } from "@/contexts/AuthContext";
@@ -19,6 +20,7 @@ import {
   Store,
   Save,
   Printer,
+  BedDouble,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { QRCodeCanvas } from "qrcode.react";
@@ -794,7 +796,7 @@ function SeatingSettings({
    Main page
 ───────────────────────────────────────────────────────────────────────────── */
 export default function TablesManagement() {
-  const { user } = useAuth();
+  const { user, refresh } = useAuth();
   const [restaurant, setRestaurant] = useState<RestaurantSummary | null>(null);
   const [tables, setTables] = useState<RestaurantTable[]>([]);
   const [loading, setLoading] = useState(true);
@@ -804,6 +806,8 @@ export default function TablesManagement() {
   const [showNewAreaInput, setShowNewAreaInput] = useState(false);
   const [newAreaInput, setNewAreaInput] = useState("");
   const [addLoading, setAddLoading] = useState(false);
+  const [enablingHotel, setEnablingHotel] = useState(false);
+  const [hotelToggleError, setHotelToggleError] = useState("");
 
   const fetchData = useCallback(async () => {
     try {
@@ -896,6 +900,70 @@ export default function TablesManagement() {
             flow.
           </p>
         </div>
+
+        {restaurant && (
+          <div
+            className={cn(
+              "rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+              (restaurant.businessType ?? user?.businessType) === "hotel"
+                ? "bg-sky-50 border-sky-200"
+                : "bg-card border-border",
+            )}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                <BedDouble className="w-4 h-4" />
+              </div>
+              <div>
+                <p className="text-sm font-bold">
+                  {(restaurant.businessType ?? user?.businessType) === "hotel"
+                    ? "Hotel Mode Active — Single Common QR Enabled"
+                    : "Also Serving Hotel Rooms?"}
+                </p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {(restaurant.businessType ?? user?.businessType) === "hotel"
+                    ? "Dining tables below are optional for your hotel restaurant. Manage floors, rooms, check-ins, and room service in Hotel & Rooms."
+                    : "Switch to Hotel Mode to add floors, rooms, guest check-ins, and room service alongside dining tables."}
+                </p>
+                {hotelToggleError && (
+                  <p className="text-xs text-red-600 mt-1">{hotelToggleError}</p>
+                )}
+              </div>
+            </div>
+            {(restaurant.businessType ?? user?.businessType) === "hotel" ? (
+              <Link href="/restaurant/hotel">
+                <Button size="sm" className="bg-sky-600 hover:bg-sky-700 text-white shrink-0">
+                  Open Hotel & Rooms
+                </Button>
+              </Link>
+            ) : (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={enablingHotel}
+                onClick={async () => {
+                  setEnablingHotel(true);
+                  setHotelToggleError("");
+                  try {
+                    await apiFetch("/owner/hotel/settings", {
+                      method: "PATCH",
+                      body: JSON.stringify({ businessType: "hotel" }),
+                    });
+                    await Promise.all([refresh(), fetchData()]);
+                  } catch (err) {
+                    setHotelToggleError(err instanceof Error ? err.message : "Failed to enable Hotel mode");
+                  } finally {
+                    setEnablingHotel(false);
+                  }
+                }}
+                className="shrink-0"
+              >
+                {enablingHotel && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+                Enable Hotel Mode
+              </Button>
+            )}
+          </div>
+        )}
 
         {restaurant && (
           <SeatingSettings

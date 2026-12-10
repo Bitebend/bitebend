@@ -7,7 +7,7 @@
     "dev": "node ./build.mjs --server-only && node --enable-source-maps ./dist/index.mjs",
     "build": "node ./build.mjs",
     "start": "node ./build.mjs && node --enable-source-maps ./dist/index.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc --build ../../lib/db ../../lib/api-zod && tsc -p tsconfig.json --noEmit",
     "migrate": "npm run build && node dist/migrate.mjs",
     "validate:db": "npm run build && node dist/validate-db.mjs",
     "seed:dev": "tsx src/seed-dev.ts",

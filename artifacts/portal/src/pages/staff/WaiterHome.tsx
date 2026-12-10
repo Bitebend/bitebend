@@ -20,6 +20,7 @@ import {
   ShieldAlert,
   Check,
   Lock,
+  BedDouble,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,6 +33,7 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { API_BASE } from "@/lib/api";
+import { formatSingleTableLabel } from "@/lib/tableLabel";
 import { cn } from "@/lib/utils";
 
 // ── Types & Interfaces ────────────────────────────────────────────────────────
@@ -62,7 +64,12 @@ interface WaiterOrder {
   tableNumber: string | null;
   sessionTableNumber: string | null;
   effectiveTableNumber: string | null;
-  sessionType: "dine_in" | "takeaway" | null;
+  sessionType: "dine_in" | "takeaway" | "room_service" | null;
+  orderMode?: "dine_in" | "takeaway" | "room_service" | null;
+  roomNumber?: string | null;
+  floorName?: string | null;
+  hotelRoomId?: number | null;
+  hotelStaySessionId?: number | null;
   customerName: string | null;
   status: "ordered" | "preparing" | "ready";
   notes: string | null;
@@ -249,6 +256,7 @@ export default function WaiterHome() {
 
   // Operational section filter tab: "all" | "ordered" | "preparing" | "ready"
   const [activeTab, setActiveTab] = useState<"all" | "ordered" | "preparing" | "ready">("all");
+  const [orderTypeFilter, setOrderTypeFilter] = useState<"all" | "room_service" | "dine_in" | "takeaway">("all");
 
   // Emergency Ready Dialog state
   const [emergencyOrder, setEmergencyOrder] = useState<WaiterOrder | null>(null);
@@ -741,7 +749,19 @@ export default function WaiterHome() {
   }
 
   // ── Order Filtering & Summary Counters ───────────────────────────────────────
-  const activeOrders = orders.filter((o) => ["ordered", "preparing", "ready"].includes(o.status));
+  const isRoomServiceOrder = (o: WaiterOrder) =>
+    o.orderMode === "room_service" || o.sessionType === "room_service";
+  const isTakeawayOrder = (o: WaiterOrder) =>
+    !isRoomServiceOrder(o) && (o.orderMode === "takeaway" || o.sessionType === "takeaway");
+
+  const allActiveOrders = orders.filter((o) => ["ordered", "preparing", "ready"].includes(o.status));
+  const hasHotelRoomServiceOrders = allActiveOrders.some(isRoomServiceOrder);
+  const activeOrders = allActiveOrders.filter((o) => {
+    if (orderTypeFilter === "room_service") return isRoomServiceOrder(o);
+    if (orderTypeFilter === "takeaway") return isTakeawayOrder(o);
+    if (orderTypeFilter === "dine_in") return !isRoomServiceOrder(o) && !isTakeawayOrder(o);
+    return true;
+  });
   const newOrders = activeOrders.filter((o) => o.status === "ordered");
   const prepOrders = activeOrders.filter((o) => o.status === "preparing");
   const readyOrders = activeOrders.filter((o) => o.status === "ready");
@@ -1034,6 +1054,43 @@ export default function WaiterHome() {
           </button>
         </div>
 
+        {(hasHotelRoomServiceOrders || orderTypeFilter !== "all") && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mr-1">
+              Destination:
+            </span>
+            {([
+              { id: "all", label: `All (${allActiveOrders.length})` },
+              {
+                id: "room_service",
+                label: `Room Service (${allActiveOrders.filter(isRoomServiceOrder).length})`,
+              },
+              {
+                id: "dine_in",
+                label: `Dine-In (${allActiveOrders.filter((o) => !isRoomServiceOrder(o) && !isTakeawayOrder(o)).length})`,
+              },
+              {
+                id: "takeaway",
+                label: `Takeaway (${allActiveOrders.filter(isTakeawayOrder).length})`,
+              },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setOrderTypeFilter(opt.id)}
+                className={cn(
+                  "px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors",
+                  orderTypeFilter === opt.id
+                    ? "bg-sky-600/20 text-sky-300 border-sky-500/40"
+                    : "bg-slate-900/60 text-slate-400 border-slate-800 hover:text-white",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {/* ── Operational Columns Board ────────────────────────────────────────── */}
         {activeOrders.length === 0 ? (
           /* Empty or Disconnected State */
@@ -1245,9 +1302,11 @@ export default function WaiterHome() {
                     Location
                   </span>
                   <span className="text-sm font-bold text-blue-400">
-                    {emergencyOrder.sessionType === "takeaway"
-                      ? "Takeaway"
-                      : `Table ${emergencyOrder.effectiveTableNumber || emergencyOrder.tableNumber || "—"}`}
+                    {emergencyOrder.orderMode === "room_service" || emergencyOrder.sessionType === "room_service"
+                      ? `Room Service · ${emergencyOrder.floorName ? `${emergencyOrder.floorName} · ` : ""}Room ${emergencyOrder.roomNumber || "—"}`
+                      : emergencyOrder.orderMode === "takeaway" || emergencyOrder.sessionType === "takeaway"
+                        ? "Takeaway"
+                        : formatSingleTableLabel(emergencyOrder.effectiveTableNumber || emergencyOrder.tableNumber || "—")}
                   </span>
                 </div>
               </div>
@@ -1349,10 +1408,13 @@ function OrderCard({
   onOpenEmergencyReady,
   onCompleteOrder,
 }: OrderCardProps) {
-  const isTakeaway = order.sessionType === "takeaway";
-  const tableLabel = isTakeaway
-    ? "Takeaway"
-    : `Table ${order.effectiveTableNumber || order.tableNumber || "—"}`;
+  const isRoomService = order.orderMode === "room_service" || order.sessionType === "room_service";
+  const isTakeaway = !isRoomService && (order.orderMode === "takeaway" || order.sessionType === "takeaway");
+  const tableLabel = isRoomService
+    ? `${order.floorName ? `${order.floorName} · ` : ""}Room ${order.roomNumber || "—"}`
+    : isTakeaway
+      ? "Takeaway"
+      : formatSingleTableLabel(order.effectiveTableNumber || order.tableNumber || "—");
 
   const styles = {
     ordered: {
@@ -1379,15 +1441,22 @@ function OrderCard({
       {/* Card Header */}
       <div className="p-3.5 sm:p-4 bg-slate-900/60 border-b border-slate-800/80 flex items-start justify-between gap-3">
         <div className="space-y-1">
-          {/* Table / Takeaway Prominent Label */}
-          <div className="flex items-center gap-2">
+          {/* Table / Room Service / Takeaway Prominent Label */}
+          <div className="flex items-center gap-2 flex-wrap">
             <span
               className={cn(
                 "px-2.5 py-0.5 rounded-lg text-sm sm:text-base font-black tracking-tight border font-mono tabular-nums flex items-center gap-1.5",
-                styles.tableBg,
+                isRoomService
+                  ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
+                  : styles.tableBg,
               )}
             >
-              {isTakeaway ? (
+              {isRoomService ? (
+                <>
+                  <BedDouble className="h-4 w-4 shrink-0" />
+                  Room Service · {tableLabel}
+                </>
+              ) : isTakeaway ? (
                 <>
                   <ShoppingBag className="h-4 w-4 shrink-0" />
                   Takeaway
@@ -1399,6 +1468,12 @@ function OrderCard({
                 </>
               )}
             </span>
+
+            {!isRoomService && order.hotelStaySessionId && order.roomNumber && (
+              <span className="text-[10px] bg-sky-500/10 text-sky-300 border border-sky-500/20 px-1.5 py-0.2 rounded font-medium">
+                Stay · Room {order.roomNumber}
+              </span>
+            )}
 
             {order.assignmentSource === "manual_override" && (
               <span className="text-[10px] bg-purple-500/10 text-purple-300 border border-purple-500/20 px-1.5 py-0.2 rounded font-medium">

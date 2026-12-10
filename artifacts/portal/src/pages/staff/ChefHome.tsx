@@ -16,6 +16,7 @@ import {
   Loader2,
   FileText,
   User,
+  BedDouble,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { API_BASE } from "@/lib/api";
@@ -46,7 +47,10 @@ interface ChefOrder {
   tableId: number | null;
   tableNumber: string | null;
   effectiveTableNumber: string | null;
-  sessionType: "dine_in" | "takeaway" | null;
+  sessionType: "dine_in" | "takeaway" | "room_service" | null;
+  orderMode?: "dine_in" | "takeaway" | "room_service" | null;
+  roomNumber?: string | null;
+  floorName?: string | null;
   customerName: string | null;
   status: "ordered" | "preparing" | "ready";
   notes: string | null;
@@ -85,6 +89,7 @@ export default function ChefHome() {
   const [submittingIds, setSubmittingIds] = useState<Set<number>>(new Set());
   const [lastSynced, setLastSynced] = useState<Date | null>(null);
   const [activeTab, setActiveTab] = useState<"all" | "ordered" | "preparing" | "ready">("all");
+  const [orderTypeFilter, setOrderTypeFilter] = useState<"all" | "room_service" | "dine_in" | "takeaway">("all");
 
   const isFetchingRef = useRef(false);
   const isMountedRef = useRef(true);
@@ -363,11 +368,24 @@ export default function ChefHome() {
 
   // Filter orders into FIFO groups
   // Backend returns orders ordered by createdAt asc
-  const orderedOrders = orders.filter((o) => o.status === "ordered");
-  const preparingOrders = orders.filter((o) => o.status === "preparing");
-  const readyOrders = orders.filter((o) => o.status === "ready");
+  const isRoomServiceOrder = (o: ChefOrder) =>
+    o.orderMode === "room_service" || o.sessionType === "room_service";
+  const isTakeawayOrder = (o: ChefOrder) =>
+    !isRoomServiceOrder(o) && (o.orderMode === "takeaway" || o.sessionType === "takeaway");
 
-  const totalActive = orders.length;
+  const hasHotelRoomServiceOrders = orders.some(isRoomServiceOrder);
+  const filteredOrders = orders.filter((o) => {
+    if (orderTypeFilter === "room_service") return isRoomServiceOrder(o);
+    if (orderTypeFilter === "takeaway") return isTakeawayOrder(o);
+    if (orderTypeFilter === "dine_in") return !isRoomServiceOrder(o) && !isTakeawayOrder(o);
+    return true;
+  });
+
+  const orderedOrders = filteredOrders.filter((o) => o.status === "ordered");
+  const preparingOrders = filteredOrders.filter((o) => o.status === "preparing");
+  const readyOrders = filteredOrders.filter((o) => o.status === "ready");
+
+  const totalActive = filteredOrders.length;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans">
@@ -514,6 +532,43 @@ export default function ChefHome() {
 
       {/* ── MAIN KITCHEN VIEW ─────────────────────────────────────────────────── */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+        {(hasHotelRoomServiceOrders || orderTypeFilter !== "all") && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mr-1">
+              Destination:
+            </span>
+            {([
+              { id: "all", label: `All (${orders.length})` },
+              {
+                id: "room_service",
+                label: `Room Service (${orders.filter(isRoomServiceOrder).length})`,
+              },
+              {
+                id: "dine_in",
+                label: `Dine-In (${orders.filter((o) => !isRoomServiceOrder(o) && !isTakeawayOrder(o)).length})`,
+              },
+              {
+                id: "takeaway",
+                label: `Takeaway (${orders.filter(isTakeawayOrder).length})`,
+              },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setOrderTypeFilter(opt.id)}
+                className={cn(
+                  "px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors",
+                  orderTypeFilter === opt.id
+                    ? "bg-sky-600/20 text-sky-300 border-sky-500/40"
+                    : "bg-slate-900/60 text-slate-400 border-slate-800 hover:text-white",
+                )}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        )}
+
         {networkError && (
           <div className="md:hidden bg-amber-950/60 border border-amber-800/80 rounded-xl p-3 flex items-center gap-2 text-xs text-amber-300">
             <AlertCircle className="h-4 w-4 shrink-0 text-amber-400" />
@@ -665,10 +720,13 @@ interface OrderCardProps {
 }
 
 function OrderCard({ order, stage, onMarkReady, isSubmitting }: OrderCardProps) {
-  const isTakeaway = order.sessionType === "takeaway";
-  const tableLabel = isTakeaway
-    ? "Takeaway"
-    : order.effectiveTableNumber || order.tableNumber || "Table";
+  const isRoomService = order.orderMode === "room_service" || order.sessionType === "room_service";
+  const isTakeaway = !isRoomService && (order.orderMode === "takeaway" || order.sessionType === "takeaway");
+  const tableLabel = isRoomService
+    ? `Room Service · ${order.floorName ? `${order.floorName} · ` : ""}Room ${order.roomNumber || "—"}`
+    : isTakeaway
+      ? "Takeaway"
+      : order.effectiveTableNumber || order.tableNumber || "Table";
 
   const stageTheme = {
     ordered: {
@@ -697,16 +755,23 @@ function OrderCard({ order, stage, onMarkReady, isSubmitting }: OrderCardProps) 
     >
       {/* ── CARD HEADER ──────────────────────────────────────────────────────── */}
       <div className="p-4 bg-slate-900/60 border-b border-slate-800/80 flex items-start justify-between gap-3">
-        {/* Table & Order Identification */}
+        {/* Table / Room Service & Order Identification */}
         <div className="space-y-1">
           <div className="flex items-center gap-2">
             <span
               className={cn(
-                "px-2.5 py-1 rounded-lg text-lg sm:text-xl font-black tracking-tight border font-mono tabular-nums flex items-center gap-1.5",
-                stageTheme.tableBg,
+                "px-2.5 py-1 rounded-lg text-base sm:text-lg font-black tracking-tight border font-mono tabular-nums flex items-center gap-1.5",
+                isRoomService
+                  ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
+                  : stageTheme.tableBg,
               )}
             >
-              {isTakeaway ? (
+              {isRoomService ? (
+                <>
+                  <BedDouble className="h-4 w-4 shrink-0" />
+                  {tableLabel}
+                </>
+              ) : isTakeaway ? (
                 <>
                   <ShoppingBag className="h-4 w-4" />
                   Takeaway

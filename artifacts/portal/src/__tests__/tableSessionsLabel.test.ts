@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { formatTableSessionCardLabel } from "../lib/tableLabel";
+import { formatTableSessionCardLabel, formatSingleTableLabel, splitSessionTableLabel } from "../lib/tableLabel";
 
 function assertEqual(actual: string, expected: string, label: string) {
   if (actual !== expected) {
@@ -115,7 +115,42 @@ function run() {
     "dedup dot and middle-dot",
   );
 
-  // 8. Scope contract check: Dashboard.tsx uses formatTableSessionCardLabel ONLY once (Table Sessions card)
+  // 8. Hotel Room Service formatting
+  assertEqual(
+    formatTableSessionCardLabel({
+      sessionType: "room_service",
+      floorName: "Floor 2",
+      roomNumber: "204",
+      tableNumber: "Room 204",
+      orders: [],
+    }),
+    "Room Service · Floor 2 · Room 204",
+    "room_service with floor and roomNumber",
+  );
+  assertEqual(
+    formatTableSessionCardLabel({
+      sessionType: "room_service",
+      floorName: null,
+      roomNumber: "105",
+      tableNumber: "Room 105",
+      orders: [],
+    }),
+    "Room Service · Room 105",
+    "room_service without floorName",
+  );
+  assertEqual(
+    formatTableSessionCardLabel({
+      sessionType: "room_service",
+      floorName: "Top Floor",
+      roomNumber: "  ",
+      tableNumber: "Room 301",
+      orders: [],
+    }),
+    "Room Service · Top Floor · Room 301",
+    "room_service blank roomNumber falls back to tableNumber",
+  );
+
+  // 9. Scope contract check: Dashboard.tsx uses formatTableSessionCardLabel ONLY once (Table Sessions card)
   const dashboardSrc = fs.readFileSync(
     path.resolve(import.meta.dirname, "../pages/Dashboard.tsx"),
     "utf-8",
@@ -131,7 +166,71 @@ function run() {
     `Expected deriveSessionTableLabel to remain untouched at the 3 other surfaces (attach dropdown, proof modal, view bill modal), found ${deriveMatches.length}`,
   );
 
-  console.log("✅ All 10 Table Sessions card label assertions passed!");
+  // 10. Single table label helper avoids "Table Table X"
+  assertEqual(formatSingleTableLabel("Table 1"), "Table 1", "single table already prefixed");
+  assertEqual(formatSingleTableLabel("table 12"), "Table 12", "single table lowercase prefix");
+  assertEqual(formatSingleTableLabel("T4"), "Table T4", "single table unprefixed");
+  assertEqual(formatSingleTableLabel("First Floor · Table 1"), "First Floor · Table 1", "single table area already prefixed");
+  assertEqual(formatSingleTableLabel("First Floor · T4"), "First Floor · Table T4", "single table area unprefixed");
+  assertEqual(formatSingleTableLabel("Room 101"), "Room 101", "single table preserves Room 101 without Table prefix");
+  assertEqual(formatSingleTableLabel("Floor 2 · Room 204"), "Floor 2 · Room 204", "single table preserves area + Room without Table prefix");
+  assertEqual(formatSingleTableLabel(null), "Table", "single table null fallback");
+
+  // 11. splitSessionTableLabel avoids "Table Area · Table X" in attach dropdown, proof modal, and bill modal
+  const singleAreaPrefixed = splitSessionTableLabel({
+    tableNumber: "First Floor · Table 1",
+    orders: [{ tableNumber: "First Floor · Table 1" }],
+  });
+  assertEqual(
+    [singleAreaPrefixed.prefix, singleAreaPrefixed.label].filter(Boolean).join(" "),
+    "First Floor · Table 1",
+    "splitSessionTableLabel single area already prefixed",
+  );
+
+  const singleAreaDotPrefixed = splitSessionTableLabel({
+    tableNumber: "First Floor.Table 1",
+    orders: [],
+  });
+  assertEqual(
+    [singleAreaDotPrefixed.prefix, singleAreaDotPrefixed.label].filter(Boolean).join(" "),
+    "First Floor · Table 1",
+    "splitSessionTableLabel single area dot fallback already prefixed",
+  );
+
+  const multiTableSameArea = splitSessionTableLabel({
+    tableNumber: "First Floor · T1",
+    orders: [{ tableNumber: "First Floor · Table 1" }, { tableNumber: "First Floor · T2" }],
+  });
+  assertEqual(
+    [multiTableSameArea.prefix, multiTableSameArea.label].filter(Boolean).join(" "),
+    "First Floor · Tables 1, T2",
+    "splitSessionTableLabel multi-table same area",
+  );
+
+  const multiTableMixedAreas = splitSessionTableLabel({
+    tableNumber: "First Floor · T1",
+    orders: [{ tableNumber: "First Floor · Table 1" }, { tableNumber: "Rooftop · T2" }],
+  });
+  assertEqual(
+    [multiTableMixedAreas.prefix, multiTableMixedAreas.label].filter(Boolean).join(" "),
+    "First Floor · Table 1, Rooftop · Table T2",
+    "splitSessionTableLabel multi-table mixed areas",
+  );
+
+  const roomServiceSplit = splitSessionTableLabel({
+    sessionType: "room_service",
+    floorName: "Floor 2",
+    roomNumber: "204",
+    tableNumber: "Room 204",
+    orders: [],
+  });
+  assertEqual(
+    [roomServiceSplit.prefix, roomServiceSplit.label].filter(Boolean).join(" "),
+    "Room Service · Floor 2 · Room 204",
+    "splitSessionTableLabel room_service",
+  );
+
+  console.log("✅ All Table Sessions card label assertions (including hotel room_service) passed!");
 }
 
 run();

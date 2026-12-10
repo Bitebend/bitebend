@@ -6,7 +6,12 @@ import { AppShell } from "@/components/layout/AppShell";
 import { useAuth } from "@/contexts/AuthContext";
 import { Wifi, WifiOff, Loader2, Smartphone, CheckCircle2, XCircle, RefreshCw, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { API_BASE, API_ORIGIN } from "@/lib/api";
+import { API_BASE, API_ORIGIN, getAuthToken } from "@/lib/api";
+
+function buildAuthHeaders(): Record<string, string> {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 type WhatsAppStatus =
   | "not_initialised"
@@ -84,7 +89,10 @@ export default function WhatsAppConnect() {
 
     pollIntervalRef.current = setInterval(async () => {
       try {
-        const r = await fetch(`${API_BASE}/owner/whatsapp/qr-status`, { credentials: "include" });
+        const r = await fetch(`${API_BASE}/owner/whatsapp/qr-status`, {
+          credentials: "include",
+          headers: buildAuthHeaders(),
+        });
         if (!r.ok) return;
         const data = await r.json() as {
           success: boolean;
@@ -127,7 +135,10 @@ export default function WhatsAppConnect() {
 
   const fetchStatus = useCallback(async () => {
     try {
-      const r = await fetch(`${API_BASE}/owner/whatsapp/status`, { credentials: "include" });
+      const r = await fetch(`${API_BASE}/owner/whatsapp/status`, {
+        credentials: "include",
+        headers: buildAuthHeaders(),
+      });
       if (r.ok) {
         const data = await r.json() as {
           status: WhatsAppStatus;
@@ -289,6 +300,7 @@ export default function WhatsAppConnect() {
       const r = await fetch(`${API_BASE}/owner/whatsapp/connect`, {
         method: "POST",
         credentials: "include",
+        headers: buildAuthHeaders(),
       });
       const data = await r.json() as {
         success?: boolean;
@@ -333,6 +345,7 @@ export default function WhatsAppConnect() {
       await fetch(`${API_BASE}/owner/whatsapp/disconnect`, {
         method: "POST",
         credentials: "include",
+        headers: buildAuthHeaders(),
       });
     } catch {
       // ignore

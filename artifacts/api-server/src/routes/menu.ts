@@ -1,7 +1,21 @@
 import { Router } from "express";
 import { db } from "@workspace/db";
-import { restaurants, menuCategories, menuItems, restaurantTables, orders, orderItems, notifications, tableSessions, sessionBills, restaurantStaff } from "@workspace/db";
-import { eq, and, inArray, desc, ne, isNotNull } from "drizzle-orm";
+import {
+  restaurants,
+  menuCategories,
+  menuItems,
+  restaurantTables,
+  orders,
+  orderItems,
+  notifications,
+  tableSessions,
+  sessionBills,
+  restaurantStaff,
+  hotelFloors,
+  hotelRooms,
+  hotelStaySessions,
+} from "@workspace/db";
+import { eq, and, inArray, desc, ne, isNotNull, isNull, asc } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 
 const OPEN_DINE_IN_SESSION_STATUSES = [
@@ -48,6 +62,19 @@ import {
   classifyCustomerOrder,
   getOrderCompletionTimestamp,
 } from "../lib/customerOrderClassification";
+import {
+  confirmCustomerPhoneOtpChallenge,
+  createCustomerPhoneOtpChallenge,
+  extractVerifiedCustomerPhone,
+  extractVerifiedCustomerPhoneClaims,
+  getStaySettlementSummaries,
+  isHotelPhoneOtpEnabled,
+  resolveOrCreateHotelOrderSession,
+  setVerifiedCustomerPhoneCookie,
+  signCustomerPhoneProofToken,
+  type OrderMode,
+} from "../lib/hotelService";
+import { maskPhone } from "../lib/profilePinCrypto";
 
 const router = Router();
 
@@ -57,6 +84,16 @@ const router = Router();
  * db.transaction() and map to a 409 TABLE_SESSION_CONFLICT response.
  */
 class TableSessionConflictError extends Error {}
+
+class HotelOrderValidationError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 /** True if `err` is a Postgres unique-constraint violation (SQLSTATE 23505). */
 function isUniqueViolation(err: unknown): boolean {
@@ -290,6 +327,79 @@ const getPublicMenu: RequestHandler = async (req, res) => {
     items: items.filter((item) => item.categoryId === cat.id),
   }));
 
+  // Sanitized Hotel structural metadata (ZERO guest PII / ZERO room QR tokens)
+  let hotelPayload: {
+    otpRequired: boolean;
+    floors: Array<{ id: number; name: string; floorNumber: number }>;
+    rooms: Array<{
+      id: number;
+      floorId: number;
+      roomNumber: string;
+      roomType: string | null;
+      isOccupied: boolean;
+      roomPhoneLock: boolean;
+    }>;
+  } | null = null;
+
+  if (restaurant.businessType === "hotel") {
+    const [floorRows, roomRows, activeStayRows] = await Promise.all([
+      db
+        .select({
+          id: hotelFloors.id,
+          name: hotelFloors.name,
+          floorNumber: hotelFloors.floorNumber,
+        })
+        .from(hotelFloors)
+        .where(and(eq(hotelFloors.restaurantId, restaurantId), eq(hotelFloors.isActive, true)))
+        .orderBy(asc(hotelFloors.floorNumber), asc(hotelFloors.name)),
+      db
+        .select({
+          id: hotelRooms.id,
+          floorId: hotelRooms.floorId,
+          roomNumber: hotelRooms.roomNumber,
+          roomType: hotelRooms.roomType,
+        })
+        .from(hotelRooms)
+        .where(and(eq(hotelRooms.restaurantId, restaurantId), eq(hotelRooms.isActive, true)))
+        .orderBy(asc(hotelRooms.roomNumber)),
+      db
+        .select({
+          roomId: hotelStaySessions.roomId,
+          roomPhoneLock: hotelStaySessions.roomPhoneLock,
+        })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.restaurantId, restaurantId),
+            eq(hotelStaySessions.status, "active"),
+          ),
+        ),
+    ]);
+
+    const stayByRoom = new Map(activeStayRows.map((s) => [s.roomId, s]));
+    const activeFloorIds = new Set(floorRows.map((f) => f.id));
+
+    hotelPayload = {
+      otpRequired: isHotelPhoneOtpEnabled(),
+      floors: floorRows,
+      rooms: roomRows
+        .filter((r) => activeFloorIds.has(r.floorId))
+        .map((r) => {
+          const stay = stayByRoom.get(r.id);
+          return {
+            id: r.id,
+            floorId: r.floorId,
+            roomNumber: r.roomNumber,
+            roomType: r.roomType ?? null,
+            isOccupied: Boolean(stay),
+            roomPhoneLock: stay ? stay.roomPhoneLock : false,
+          };
+        }),
+    };
+  }
+
+  const verifiedProof = extractVerifiedCustomerPhone(req, restaurantId);
+
   if (hasPaymentQr) {
     req.log.info({ restaurantId }, "[QR PAYMENT] menu loaded with QR payment enabled");
   }
@@ -305,6 +415,8 @@ const getPublicMenu: RequestHandler = async (req, res) => {
     },
     categories: categoriesWithItems,
     tables,
+    hotel: hotelPayload,
+    verifiedPhoneMasked: verifiedProof ? maskPhone(verifiedProof.phone) : null,
   });
 };
 
@@ -352,6 +464,13 @@ async function queryCustomerOrderRows(normalizedPhone: string, maxRows?: number)
       restaurantExtractedUpiId: restaurants.qrExtractedUpiId,
       restaurantExtractedMerchantName: restaurants.qrMerchantName,
       restaurantSeatingLabel: restaurants.seatingLabel,
+      restaurantBusinessType: restaurants.businessType,
+      restaurantHotelOrderHandlingMode: restaurants.hotelOrderHandlingMode,
+      orderMode: orders.orderMode,
+      hotelStaySessionId: orders.hotelStaySessionId,
+      hotelRoomId: orders.hotelRoomId,
+      roomNumber: orders.roomNumber,
+      floorName: orders.floorName,
     })
     .from(orders)
     .innerJoin(restaurants, eq(orders.restaurantId, restaurants.id))
@@ -546,6 +665,49 @@ async function enrichCustomerOrders(
   });
 }
 
+// Protect active phone-locked hotel stay / room service orders against unauthenticated ?phone= enumeration
+async function filterLockedHotelOrderRows(
+  req: import("express").Request,
+  normalizedPhone: string,
+  rows: RawCustomerOrderRow[],
+): Promise<RawCustomerOrderRow[]> {
+  const hotelRows = rows.filter(
+    (r) =>
+      r.restaurantBusinessType === "hotel" &&
+      (r.orderMode === "room_service" || r.sessionType === "room_service" || r.hotelStaySessionId !== null),
+  );
+  if (hotelRows.length === 0) return rows;
+
+  const stayIds = [
+    ...new Set(hotelRows.map((r) => r.hotelStaySessionId).filter((id): id is number => id !== null)),
+  ];
+  const lockedStaySet = new Set<number>();
+  if (stayIds.length > 0) {
+    const activeLockedStays = await db
+      .select({ id: hotelStaySessions.id })
+      .from(hotelStaySessions)
+      .where(
+        and(
+          inArray(hotelStaySessions.id, stayIds),
+          eq(hotelStaySessions.status, "active"),
+          eq(hotelStaySessions.roomPhoneLock, true),
+        ),
+      );
+    for (const s of activeLockedStays) lockedStaySet.add(s.id);
+  }
+
+  return rows.filter((r) => {
+    const isRoomOrder =
+      r.restaurantBusinessType === "hotel" &&
+      (r.orderMode === "room_service" || r.sessionType === "room_service" || (r.hotelStaySessionId !== null && lockedStaySet.has(r.hotelStaySessionId)));
+    if (!isRoomOrder) return true;
+    const claims = extractVerifiedCustomerPhoneClaims(req, r.restaurantId);
+    if (!claims || claims.phone !== normalizedPhone) return false;
+    if (claims.mode === "otp") return true;
+    return claims.orderIds.includes(r.id);
+  });
+}
+
 // GET /api/menu/customer/orders — customer order history by phone number (backward-compatible array response)
 const getCustomerOrders: RequestHandler = async (req, res) => {
   const phone = String(req.query.phone ?? "");
@@ -559,7 +721,8 @@ const getCustomerOrders: RequestHandler = async (req, res) => {
     return;
   }
 
-  const rows = await queryCustomerOrderRows(normalizedPhone, 50);
+  const rawRows = await queryCustomerOrderRows(normalizedPhone, 50);
+  const rows = await filterLockedHotelOrderRows(req, normalizedPhone, rawRows);
   if (rows.length === 0) {
     res.json([]);
     return;
@@ -587,7 +750,8 @@ const getCustomerOrdersSegmented: RequestHandler = async (req, res) => {
   const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
   const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 50) : 20;
 
-  const allRows = await queryCustomerOrderRows(normalizedPhone);
+  const rawAllRows = await queryCustomerOrderRows(normalizedPhone);
+  const allRows = await filterLockedHotelOrderRows(req, normalizedPhone, rawAllRows);
   if (allRows.length === 0) {
     res.json({
       currentOrders: [],
@@ -719,7 +883,19 @@ const placeOrder: RequestHandler = async (req, res) => {
   }
   const restaurantId = restaurant.id;
 
-  const { tableId, tableNumber, customerName, customerPhone, notes, items, paymentMethod } = req.body as {
+  const {
+    tableId,
+    tableNumber,
+    customerName,
+    customerPhone,
+    notes,
+    items,
+    paymentMethod,
+    orderMode: rawOrderMode,
+    orderType: rawOrderType,
+    hotelRoomId: rawHotelRoomId,
+    linkToHotelStay,
+  } = req.body as {
     tableId?: number;
     tableNumber?: string;
     customerName: string;
@@ -727,6 +903,10 @@ const placeOrder: RequestHandler = async (req, res) => {
     notes?: string;
     paymentMethod?: string;
     items: { menuItemId: number; quantity: number; notes?: string }[];
+    orderMode?: string;
+    orderType?: string;
+    hotelRoomId?: number;
+    linkToHotelStay?: boolean;
   };
 
   if (!customerName || !customerPhone || !items || items.length === 0) {
@@ -742,12 +922,165 @@ const placeOrder: RequestHandler = async (req, res) => {
   }
   req.log.info({ orderId: "new", customerPhone: normalizedPhone }, "[Order] Storing normalized phone");
 
-  // ── Offering mode enforcement ───────────────────────────────────────────────
-  // seatingLabel === null means the restaurant is "Take Away Only".
-  // Reject any order that tries to link to a table (which would indicate dine-in).
-  if (restaurant.seatingLabel === null && (tableId || (tableNumber && tableNumber.trim()))) {
-    res.status(400).json({ error: "This restaurant only accepts Take Away orders." });
+  const requestedModeRaw = rawOrderMode ?? rawOrderType;
+  const parsedRoomId =
+    rawHotelRoomId !== undefined && rawHotelRoomId !== null && !isNaN(Number(rawHotelRoomId))
+      ? Number(rawHotelRoomId)
+      : null;
+
+  let parsedTableId: number | null = null;
+  if (tableId !== undefined && tableId !== null && String(tableId).trim() !== "") {
+    const numTableId = Number(tableId);
+    if (!Number.isInteger(numTableId) || numTableId <= 0) {
+      res.status(400).json({
+        error: "Invalid tableId.",
+        code: "INVALID_TABLE_ID",
+      });
+      return;
+    }
+    parsedTableId = numTableId;
+  }
+
+  if (tableNumber !== undefined && tableNumber !== null && typeof tableNumber !== "string") {
+    res.status(400).json({
+      error: "tableNumber must be a string.",
+      code: "INVALID_TABLE_NUMBER",
+    });
     return;
+  }
+  const trimmedTableNumber = typeof tableNumber === "string" ? tableNumber.trim() : "";
+
+  let resolvedOrderMode: OrderMode;
+  if (requestedModeRaw === "room_service" || (parsedRoomId !== null && !trimmedTableNumber && parsedTableId === null)) {
+    resolvedOrderMode = "room_service";
+  } else if (requestedModeRaw === "dine_in" || parsedTableId !== null || Boolean(trimmedTableNumber)) {
+    resolvedOrderMode = "dine_in";
+  } else {
+    resolvedOrderMode = "takeaway";
+  }
+
+  if (resolvedOrderMode === "room_service" && restaurant.businessType !== "hotel") {
+    res.status(400).json({
+      error: "Room service ordering is only available for Hotel properties.",
+      code: "ROOM_SERVICE_NOT_SUPPORTED",
+    });
+    return;
+  }
+
+  if (resolvedOrderMode === "takeaway" && linkToHotelStay === true) {
+    res.status(400).json({
+      error: "Takeaway orders cannot be linked to a hotel stay. Use Dine-In or Room Service instead.",
+      code: "STAY_LINK_NOT_ALLOWED_FOR_TAKEAWAY",
+    });
+    return;
+  }
+
+  if (resolvedOrderMode === "dine_in" && !trimmedTableNumber) {
+    res.status(400).json({
+      error: "tableNumber is required for dine-in orders.",
+      code: "MISSING_TABLE_NUMBER",
+    });
+    return;
+  }
+
+  // ── Hotel OTP Proof (when enabled) & pre-tx input guard ─────────────────────
+  const otpEnabled = isHotelPhoneOtpEnabled();
+  const needsStayAssociation =
+    resolvedOrderMode === "room_service" ||
+    (resolvedOrderMode === "dine_in" && restaurant.businessType === "hotel" && linkToHotelStay === true);
+
+  let effectiveGuestPhone = normalizedPhone;
+  if (needsStayAssociation && otpEnabled) {
+    const proof = extractVerifiedCustomerPhone(req, restaurantId);
+    if (!proof) {
+      res.status(401).json({
+        error: "Phone verification via OTP is required before ordering for a hotel room.",
+        code: "PHONE_VERIFICATION_REQUIRED",
+      });
+      return;
+    }
+    if (proof.phone !== normalizedPhone) {
+      res.status(403).json({
+        error: "Submitted phone number does not match your verified phone number.",
+        code: "VERIFIED_PHONE_MISMATCH",
+      });
+      return;
+    }
+    effectiveGuestPhone = proof.phone;
+  }
+
+  if (resolvedOrderMode === "room_service" && !parsedRoomId) {
+    res.status(400).json({ error: "Please select a floor and room for Room Service." });
+    return;
+  }
+
+  // ── Offering mode enforcement ───────────────────────────────────────────────
+  // seatingLabel === null means no dining tables (Take Away Only for restaurants, or Room Service + Takeaway for hotels).
+  if (resolvedOrderMode === "dine_in" && restaurant.seatingLabel === null) {
+    res.status(400).json({ error: "This property does not accept table dine-in orders." });
+    return;
+  }
+
+  // ── Dine-in physical table verification (tenant-scoped) ─────────────────────
+  const matchesPhysicalTable = (
+    tbl: { tableNumber: string; area: string | null },
+    submittedRaw: string,
+  ): boolean => {
+    const parsedSubmitted = parseNormalizedAreaTableKey(submittedRaw);
+    if (!parsedSubmitted) return false;
+    const rawTableNorm = tbl.tableNumber.trim().toLowerCase();
+    const areaNorm = tbl.area?.trim().toLowerCase() ?? "";
+    if (parsedSubmitted.hasArea) {
+      return Boolean(areaNorm) && parsedSubmitted.key === `${areaNorm}::${rawTableNorm}`;
+    }
+    return parsedSubmitted.key === rawTableNorm;
+  };
+
+  if (resolvedOrderMode === "dine_in") {
+    if (parsedTableId !== null) {
+      const [tbl] = await db
+        .select({
+          id: restaurantTables.id,
+          tableNumber: restaurantTables.tableNumber,
+          area: restaurantTables.area,
+        })
+        .from(restaurantTables)
+        .where(and(eq(restaurantTables.id, parsedTableId), eq(restaurantTables.restaurantId, restaurantId)))
+        .limit(1);
+
+      if (!tbl) {
+        res.status(400).json({
+          error: "Invalid or unauthorized table reference for this property.",
+          code: "INVALID_TABLE_REFERENCE",
+        });
+        return;
+      }
+
+      if (!matchesPhysicalTable(tbl, trimmedTableNumber)) {
+        res.status(400).json({
+          error: "Submitted tableNumber does not match the specified table.",
+          code: "INVALID_TABLE_NUMBER",
+        });
+        return;
+      }
+    } else {
+      const configuredTables = await db
+        .select({
+          id: restaurantTables.id,
+          tableNumber: restaurantTables.tableNumber,
+          area: restaurantTables.area,
+        })
+        .from(restaurantTables)
+        .where(eq(restaurantTables.restaurantId, restaurantId));
+
+      if (configuredTables.length > 0 && !configuredTables.some((t) => matchesPhysicalTable(t, trimmedTableNumber))) {
+        res.status(400).json({
+          error: "Invalid table number for this property.",
+          code: "INVALID_TABLE_NUMBER",
+        });
+        return;
+      }
+    }
   }
 
   // ── Payment method validation ───────────────────────────────────────────────
@@ -843,78 +1176,232 @@ const placeOrder: RequestHandler = async (req, res) => {
   // RULE 6 / RULE 7 — All existing order, kitchen, and payment behaviour
   //   is fully preserved. Only the session layer changes.
 
-  // ── RULE 4: Bill lock ─────────────────────────────────────────────────────
-  // Block as soon as the restaurant generates the bill (status = 'generated').
-  // Do NOT wait for the bill to be sent — ordering is locked from the moment
-  // Generate Bill succeeds, regardless of delivery status.
-  const [existingUnpaidBill] = await db
-    .select({ id: sessionBills.id, status: sessionBills.status, billNumber: sessionBills.billNumber })
-    .from(sessionBills)
-    .where(
-      and(
-        eq(sessionBills.restaurantId, restaurantId),
-        eq(sessionBills.customerPhone, normalizedPhone),
-        sql`${sessionBills.status} IN ('generated', 'sent', 'awaiting_verification')`,
-      ),
-    )
-    .limit(1);
+  // ── RULE 4: Bill lock (walk-in orders only; stay-linked orders governed by active stay) ─
+  // Ordinary non-stay orders (walk-in dine_in & takeaway) remain blocked the moment
+  // an ordinary session bill is in generated/sent/awaiting_verification status.
+  // Stay-linked orders (room_service or stay-linked dine_in) must NOT be blocked by
+  // prior table visits or session_bills — they are gated strictly by active hotel_stay_sessions.
+  const isStayLinkedOrder =
+    resolvedOrderMode === "room_service" ||
+    (resolvedOrderMode === "dine_in" && restaurant.businessType === "hotel" && linkToHotelStay === true);
+  const shouldEnforceBillLock = !isStayLinkedOrder;
 
-  if (existingUnpaidBill) {
-    req.log.warn(
-      {
-        restaurantId,
-        customerPhone: normalizedPhone,
-        billId: existingUnpaidBill.id,
-        billNumber: existingUnpaidBill.billNumber,
-        billStatus: existingUnpaidBill.status,
-        rule: "RULE_4_BILL_LOCK",
-      },
-      "[Session] Blocking new order — bill already generated for this phone",
-    );
-    res.status(402).json({
-      error: "Bill has already been generated for this table/session. Please request the restaurant to start a new session.",
-      code: "BILL_ALREADY_GENERATED",
-    });
-    return;
+  if (shouldEnforceBillLock) {
+    const [existingUnpaidBill] = await db
+      .select({ id: sessionBills.id, status: sessionBills.status, billNumber: sessionBills.billNumber })
+      .from(sessionBills)
+      .innerJoin(tableSessions, eq(sessionBills.sessionId, tableSessions.id))
+      .where(
+        and(
+          eq(sessionBills.restaurantId, restaurantId),
+          eq(sessionBills.customerPhone, normalizedPhone),
+          eq(tableSessions.sessionType, resolvedOrderMode),
+          isNull(sessionBills.hotelStaySessionId),
+          sql`${sessionBills.status} IN ('generated', 'sent', 'awaiting_verification')`,
+        ),
+      )
+      .limit(1);
+
+    if (existingUnpaidBill) {
+      req.log.warn(
+        {
+          restaurantId,
+          customerPhone: normalizedPhone,
+          orderMode: resolvedOrderMode,
+          billId: existingUnpaidBill.id,
+          billNumber: existingUnpaidBill.billNumber,
+          billStatus: existingUnpaidBill.status,
+          rule: "RULE_4_BILL_LOCK",
+        },
+        "[Session] Blocking new order — bill already generated for this phone and session mode",
+      );
+      res.status(402).json({
+        error: "Bill has already been generated for this table/session. Please request the restaurant to start a new session.",
+        code: "BILL_ALREADY_GENERATED",
+      });
+      return;
+    }
   }
 
   let sessionId: number | null = null;
   let order: typeof orders.$inferSelect;
   let createdItems: (typeof orderItems.$inferSelect)[];
-  const trimmedTableNumber = tableNumber?.trim() ?? null;
+  let verifiedStay: {
+    id: number;
+    roomId: number;
+    floorId: number;
+    roomNumberSnapshot: string;
+    floorNameSnapshot: string;
+    customerPhone: string;
+    roomPhoneLock: boolean;
+  } | null = null;
+  const orderTableNumber = resolvedOrderMode === "dine_in" ? trimmedTableNumber : null;
 
   try {
     const txResult = await db.transaction(async (tx) => {
       let resolvedSessionId: number;
       let rawAssignedWaiterId: number | null = null;
+      let txStay: {
+        id: number;
+        roomId: number;
+        floorId: number;
+        roomNumberSnapshot: string;
+        floorNameSnapshot: string;
+        customerPhone: string;
+        roomPhoneLock: boolean;
+      } | null = null;
 
-      if (trimmedTableNumber) {
+      if (resolvedOrderMode === "room_service") {
+        const [room] = await tx
+          .select({ id: hotelRooms.id, isActive: hotelRooms.isActive })
+          .from(hotelRooms)
+          .where(and(eq(hotelRooms.id, parsedRoomId!), eq(hotelRooms.restaurantId, restaurantId)))
+          .limit(1);
+
+        if (!room || !room.isActive) {
+          throw new HotelOrderValidationError(
+            404,
+            "ROOM_NOT_FOUND",
+            "Selected room was not found or is inactive.",
+          );
+        }
+
+        const [activeStay] = await tx
+          .select()
+          .from(hotelStaySessions)
+          .where(
+            and(
+              eq(hotelStaySessions.restaurantId, restaurantId),
+              eq(hotelStaySessions.roomId, parsedRoomId!),
+              eq(hotelStaySessions.status, "active"),
+            ),
+          )
+          .limit(1)
+          .for("update");
+
+        if (!activeStay) {
+          throw new HotelOrderValidationError(
+            409,
+            "ROOM_NOT_CHECKED_IN",
+            "This room does not have an active guest check-in. Please contact the hotel desk.",
+          );
+        }
+
+        if (activeStay.roomPhoneLock && activeStay.customerPhone !== effectiveGuestPhone) {
+          throw new HotelOrderValidationError(
+            403,
+            "ROOM_LOCKED_PHONE_MISMATCH",
+            "This room is locked to the checked-in guest phone number.",
+          );
+        }
+
+        txStay = {
+          id: activeStay.id,
+          roomId: activeStay.roomId,
+          floorId: activeStay.floorId,
+          roomNumberSnapshot: activeStay.roomNumberSnapshot,
+          floorNameSnapshot: activeStay.floorNameSnapshot,
+          customerPhone: activeStay.customerPhone,
+          roomPhoneLock: activeStay.roomPhoneLock,
+        };
+      } else if (restaurant.businessType === "hotel" && linkToHotelStay === true) {
+        const stayRows = await tx
+          .select()
+          .from(hotelStaySessions)
+          .where(
+            and(
+              eq(hotelStaySessions.restaurantId, restaurantId),
+              eq(hotelStaySessions.customerPhone, effectiveGuestPhone),
+              eq(hotelStaySessions.status, "active"),
+              parsedRoomId ? eq(hotelStaySessions.roomId, parsedRoomId) : undefined,
+            ),
+          )
+          .orderBy(desc(hotelStaySessions.checkedInAt))
+          .limit(1)
+          .for("update");
+
+        if (!stayRows[0]) {
+          if (parsedRoomId) {
+            const [lockedRoomStay] = await tx
+              .select({
+                customerPhone: hotelStaySessions.customerPhone,
+                roomPhoneLock: hotelStaySessions.roomPhoneLock,
+              })
+              .from(hotelStaySessions)
+              .where(
+                and(
+                  eq(hotelStaySessions.restaurantId, restaurantId),
+                  eq(hotelStaySessions.roomId, parsedRoomId),
+                  eq(hotelStaySessions.status, "active"),
+                ),
+              )
+              .limit(1)
+              .for("update");
+            if (lockedRoomStay && lockedRoomStay.roomPhoneLock && lockedRoomStay.customerPhone !== effectiveGuestPhone) {
+              throw new HotelOrderValidationError(
+                403,
+                "ROOM_LOCKED_PHONE_MISMATCH",
+                "This room is locked to the checked-in guest phone number.",
+              );
+            }
+          }
+          throw new HotelOrderValidationError(
+            404,
+            "NO_ACTIVE_STAY",
+            "No active hotel stay found for your mobile number.",
+          );
+        }
+
+        const s = stayRows[0];
+        if (s.roomPhoneLock && s.customerPhone !== effectiveGuestPhone) {
+          throw new HotelOrderValidationError(
+            403,
+            "ROOM_LOCKED_PHONE_MISMATCH",
+            "This room is locked to the checked-in guest phone number.",
+          );
+        }
+
+        txStay = {
+          id: s.id,
+          roomId: s.roomId,
+          floorId: s.floorId,
+          roomNumberSnapshot: s.roomNumberSnapshot,
+          floorNameSnapshot: s.floorNameSnapshot,
+          customerPhone: s.customerPhone,
+          roomPhoneLock: s.roomPhoneLock,
+        };
+      }
+
+      if (resolvedOrderMode === "room_service" && txStay) {
+        resolvedSessionId = await resolveOrCreateHotelOrderSession({
+          tx,
+          restaurantId,
+          orderMode: "room_service",
+          normalizedPhone,
+          tableId: null,
+          tableNumber: null,
+          staySession: txStay,
+        });
+        const [roomSess] = await tx
+          .select({ assignedWaiterId: tableSessions.assignedWaiterId })
+          .from(tableSessions)
+          .where(eq(tableSessions.id, resolvedSessionId))
+          .limit(1);
+        rawAssignedWaiterId = roomSess?.assignedWaiterId ?? null;
+      } else if (resolvedOrderMode === "dine_in" && orderTableNumber) {
         // ── Dine-in ────────────────────────────────────────────────────────────
-        // The whole read-then-write sequence below runs inside a single DB
-        // transaction, and the table is protected by a partial unique index
-        // (restaurant_id, table_number) WHERE session_type='dine_in' AND
-        // status='active' (migration 0025). This closes the race window where
-        // two customers scanning the same table at the same instant could both
-        // pass the "no active session yet" check before either INSERT lands —
-        // whichever request loses the race gets a unique-violation (23505),
-        // which we translate into the same TABLE_SESSION_CONFLICT response as
-        // the existing application-level check (RULE 3) below.
-
-        // RULE 3 must run BEFORE RULE 1. Table ownership is checked first with FOR UPDATE
-        // so that switching to a table already owned by a DIFFERENT phone is
-        // always rejected — even if the requesting phone already has its own
-        // active session on a different table.
         const [tableOwnedSession] = await tx
           .select({
             id: tableSessions.id,
             customerPhone: tableSessions.customerPhone,
             assignedWaiterId: tableSessions.assignedWaiterId,
+            hotelStaySessionId: tableSessions.hotelStaySessionId,
           })
           .from(tableSessions)
           .where(
             and(
               eq(tableSessions.restaurantId, restaurantId),
-              eq(tableSessions.tableNumber, trimmedTableNumber),
+              eq(tableSessions.tableNumber, orderTableNumber),
               eq(tableSessions.sessionType, "dine_in"),
               eq(tableSessions.status, "active"),
             ),
@@ -924,11 +1411,10 @@ const placeOrder: RequestHandler = async (req, res) => {
 
         if (tableOwnedSession) {
           if (tableOwnedSession.customerPhone !== null && tableOwnedSession.customerPhone !== normalizedPhone) {
-            // RULE 3: Table is occupied by a different phone — reject
             req.log.warn(
               {
                 restaurantId,
-                tableNumber: trimmedTableNumber,
+                tableNumber: orderTableNumber,
                 existingPhone: tableOwnedSession.customerPhone,
                 incomingPhone: normalizedPhone,
                 existingSessionId: tableOwnedSession.id,
@@ -939,30 +1425,39 @@ const placeOrder: RequestHandler = async (req, res) => {
             throw new TableSessionConflictError();
           }
 
-          // Session exists but phone is NULL (legacy unclaimed session — heal it).
           if (tableOwnedSession.customerPhone === null) {
             await tx
               .update(tableSessions)
               .set({ customerPhone: normalizedPhone, updatedAt: new Date() })
               .where(eq(tableSessions.id, tableOwnedSession.id));
             req.log.info(
-              { sessionId: tableOwnedSession.id, restaurantId, tableNumber: trimmedTableNumber, customerPhone: normalizedPhone },
+              { sessionId: tableOwnedSession.id, restaurantId, tableNumber: orderTableNumber, customerPhone: normalizedPhone },
               "[Session] Dine-in: claimed legacy unclaimed session (backfill heal)",
             );
           }
-          // Table already owned by this same phone — direct reuse.
+
+          const expectedStayId = txStay?.id ?? null;
+          if (tableOwnedSession.hotelStaySessionId !== expectedStayId) {
+            throw new HotelOrderValidationError(
+              409,
+              "STAY_SESSION_CONFLICT",
+              expectedStayId !== null
+                ? tableOwnedSession.hotelStaySessionId === null
+                  ? "This table already has an active walk-in dine-in session. Complete or close it before linking orders to a hotel stay."
+                  : "This table already has an active session linked to a different hotel stay."
+                : "This table already has an active session linked to a hotel stay. Choose 'Link to Hotel Stay' or close that session first.",
+            );
+          }
+
           resolvedSessionId = tableOwnedSession.id;
           rawAssignedWaiterId = tableOwnedSession.assignedWaiterId;
         } else {
-          // Requested table is free (no active session on it). Now check RULE 1 with FOR UPDATE:
-          // does this phone already own an ACTIVE dine-in session elsewhere in
-          // this restaurant? If so reuse it rather than fragmenting the phone's
-          // orders across two open sessions.
           const [phoneOwnedSession] = await tx
             .select({
               id: tableSessions.id,
               tableNumber: tableSessions.tableNumber,
               assignedWaiterId: tableSessions.assignedWaiterId,
+              hotelStaySessionId: tableSessions.hotelStaySessionId,
             })
             .from(tableSessions)
             .where(
@@ -978,12 +1473,23 @@ const placeOrder: RequestHandler = async (req, res) => {
             .for("update");
 
           if (phoneOwnedSession) {
-            // RULE 1: Reuse existing active session owned by this phone
+            const expectedStayId = txStay?.id ?? null;
+            if (phoneOwnedSession.hotelStaySessionId !== expectedStayId) {
+              throw new HotelOrderValidationError(
+                409,
+                "STAY_SESSION_CONFLICT",
+                expectedStayId !== null
+                  ? phoneOwnedSession.hotelStaySessionId === null
+                    ? "You already have an active walk-in dine-in session with this phone number. Complete or bill that session before linking a dine-in order to your hotel stay."
+                    : "You already have an active dine-in session linked to another hotel stay."
+                  : "You already have an active stay-linked dine-in session with this phone number. Keep orders linked to your stay until billed.",
+              );
+            }
             req.log.info(
               {
                 sessionId: phoneOwnedSession.id,
                 restaurantId,
-                requestedTable: trimmedTableNumber,
+                requestedTable: orderTableNumber,
                 sessionTable: phoneOwnedSession.tableNumber,
                 customerPhone: normalizedPhone,
                 rule: "RULE_1_PHONE_SESSION_REUSE",
@@ -993,16 +1499,23 @@ const placeOrder: RequestHandler = async (req, res) => {
             resolvedSessionId = phoneOwnedSession.id;
             rawAssignedWaiterId = phoneOwnedSession.assignedWaiterId;
           } else {
-            // No session for this table and no session for this phone — create new.
-            // RULE 2: Always persist customerPhone on the new session.
             const [newSession] = await tx
               .insert(tableSessions)
               .values({
                 restaurantId,
-                tableNumber: trimmedTableNumber,
+                tableNumber: orderTableNumber,
                 sessionType: "dine_in",
                 customerPhone: normalizedPhone,
                 status: "active",
+                ...(txStay
+                  ? {
+                      hotelStaySessionId: txStay.id,
+                      hotelRoomId: txStay.roomId,
+                      hotelFloorId: txStay.floorId,
+                      roomNumber: txStay.roomNumberSnapshot,
+                      floorName: txStay.floorNameSnapshot,
+                    }
+                  : {}),
                 updatedAt: new Date(),
               })
               .returning({ id: tableSessions.id });
@@ -1010,7 +1523,7 @@ const placeOrder: RequestHandler = async (req, res) => {
               {
                 sessionId: newSession.id,
                 restaurantId,
-                tableNumber: trimmedTableNumber,
+                tableNumber: orderTableNumber,
                 customerPhone: normalizedPhone,
                 rule: "RULE_2_PHONE_STORED",
               },
@@ -1022,8 +1535,6 @@ const placeOrder: RequestHandler = async (req, res) => {
         }
       } else {
         // ── Takeaway ───────────────────────────────────────────────────────────
-        // Reuse any ACTIVE session for this phone with FOR UPDATE.
-        // RULE 5: Only 'active' sessions are reused — billed sessions are never reused.
         const [existingTakeawaySession] = await tx
           .select({ id: tableSessions.id, assignedWaiterId: tableSessions.assignedWaiterId })
           .from(tableSessions)
@@ -1067,9 +1578,6 @@ const placeOrder: RequestHandler = async (req, res) => {
         }
       }
 
-      // Active Staff Check under transaction:
-      // If the session has an assigned waiter, verify that waiter is still active and has role 'waiter'.
-      // If active, order inherits assignedWaiterId. If inactive or unassigned, assignedWaiterId is null.
       let effectiveWaiterId: number | null = null;
       if (rawAssignedWaiterId) {
         const [activeWaiter] = await tx
@@ -1093,13 +1601,14 @@ const placeOrder: RequestHandler = async (req, res) => {
         .insert(orders)
         .values({
           restaurantId,
-          tableId: tableId ?? null,
-          tableNumber: tableNumber ?? null,
+          tableId: resolvedOrderMode === "dine_in" ? parsedTableId : null,
+          tableNumber: resolvedOrderMode === "dine_in" ? orderTableNumber : null,
           sessionId: resolvedSessionId,
           assignedWaiterId: effectiveWaiterId,
           assignmentSource: "inherited",
           customerName,
           customerPhone: normalizedPhone,
+          customerPhoneDigits: normalizedPhone.replace(/\D/g, ""),
           notes: notes ?? null,
           subtotal,
           tax,
@@ -1107,6 +1616,12 @@ const placeOrder: RequestHandler = async (req, res) => {
           status: "ordered",
           paymentStatus: initialPaymentStatus,
           paymentMethod: paymentMethod ?? null,
+          orderMode: resolvedOrderMode,
+          hotelStaySessionId: txStay?.id ?? null,
+          hotelRoomId: txStay?.roomId ?? null,
+          hotelFloorId: txStay?.floorId ?? null,
+          roomNumber: txStay?.roomNumberSnapshot ?? null,
+          floorName: txStay?.floorNameSnapshot ?? null,
           updatedAt: new Date(),
         })
         .returning();
@@ -1126,17 +1641,31 @@ const placeOrder: RequestHandler = async (req, res) => {
 
       const newCreatedItems = await tx.insert(orderItems).values(orderItemValues).returning();
 
+      // Mark table as occupied ONLY if physical dine-in tableId provided (atomic inside tx)
+      if (resolvedOrderMode === "dine_in" && parsedTableId !== null) {
+        await tx
+          .update(restaurantTables)
+          .set({ isOccupied: true })
+          .where(and(eq(restaurantTables.id, parsedTableId), eq(restaurantTables.restaurantId, restaurantId)));
+      }
+
       return {
         sessionId: resolvedSessionId,
         order: newOrder,
         createdItems: newCreatedItems,
+        verifiedStay: txStay,
       };
     });
 
     sessionId = txResult.sessionId;
     order = txResult.order;
     createdItems = txResult.createdItems;
+    verifiedStay = txResult.verifiedStay;
   } catch (err) {
+    if (err instanceof HotelOrderValidationError) {
+      res.status(err.statusCode).json({ error: err.message, code: err.code });
+      return;
+    }
     if (err instanceof TableSessionConflictError || isUniqueViolation(err)) {
       if (isUniqueViolation(err)) {
         req.log.warn(
@@ -1151,11 +1680,6 @@ const placeOrder: RequestHandler = async (req, res) => {
       return;
     }
     throw err;
-  }
-
-  // Mark table as occupied if tableId provided
-  if (tableId) {
-    await db.update(restaurantTables).set({ isOccupied: true }).where(eq(restaurantTables.id, tableId));
   }
 
   // ── Increment quota usage ─────────────────────────────────────────────────
@@ -1180,10 +1704,30 @@ const placeOrder: RequestHandler = async (req, res) => {
   }
   // ─────────────────────────────────────────────────────────────────────────
 
+  if (!otpEnabled && verifiedStay) {
+    const existingClaims = extractVerifiedCustomerPhoneClaims(req, restaurantId);
+    const priorOrderIds =
+      existingClaims &&
+      existingClaims.mode === "device" &&
+      existingClaims.phone === normalizedPhone
+        ? existingClaims.orderIds
+        : [];
+    const { token: deviceToken } = signCustomerPhoneProofToken({
+      restaurantId,
+      phone: normalizedPhone,
+      mode: "device",
+      orderIds: [...priorOrderIds, order.id],
+    });
+    setVerifiedCustomerPhoneCookie(req, res, deviceToken);
+  }
+
   emitOrderEvent(restaurantId, {
     id: order.id,
     customerName: order.customerName,
-    tableNumber: order.tableNumber,
+    tableNumber:
+      resolvedOrderMode === "room_service" && verifiedStay
+        ? `Room ${verifiedStay.roomNumberSnapshot}`
+        : order.tableNumber,
     total: order.total,
     itemCount: createdItems.length,
   });
@@ -1541,10 +2085,22 @@ const getSessionStatus: RequestHandler = async (req, res) => {
   const rawPhone = String(req.query["phone"] ?? "").trim();
   const rawTableNumber = String(req.query["tableNumber"] ?? "").trim();
   const rawTableId = String(req.query["tableId"] ?? "").trim();
+  const rawMode = String(req.query["mode"] ?? req.query["orderMode"] ?? "").trim();
+  const rawLinkToStay = String(req.query["linkToHotelStay"] ?? "").trim().toLowerCase();
+  const requestedMode =
+    rawMode === "room_service" || rawMode === "takeaway" || rawMode === "dine_in"
+      ? rawMode
+      : null;
+  const isLinkToStay = rawLinkToStay === "true" || rawLinkToStay === "1";
   const parsedTableId = /^\d+$/.test(rawTableId) ? parseInt(rawTableId, 10) : null;
 
-  // ── RULE 4 (read-only): Bill lock — phone has an unpaid bill ──────────────
-  if (rawPhone) {
+  // ── RULE 4 (read-only): Bill lock — walk-in phone has an unpaid bill ────────
+  const isStayLinkedMode =
+    requestedMode === "room_service" ||
+    (requestedMode === "dine_in" && restaurant.businessType === "hotel" && isLinkToStay);
+  const shouldCheckBillLock = !isStayLinkedMode;
+
+  if (rawPhone && shouldCheckBillLock) {
     const normalizedPhone = normalizePhone(rawPhone);
     if (normalizedPhone) {
       const [bill] = await db
@@ -1555,10 +2111,13 @@ const getSessionStatus: RequestHandler = async (req, res) => {
           total: sessionBills.total,
         })
         .from(sessionBills)
+        .innerJoin(tableSessions, eq(sessionBills.sessionId, tableSessions.id))
         .where(
           and(
             eq(sessionBills.restaurantId, restaurantId),
             eq(sessionBills.customerPhone, normalizedPhone),
+            requestedMode ? eq(tableSessions.sessionType, requestedMode) : undefined,
+            isNull(sessionBills.hotelStaySessionId),
             sql`${sessionBills.status} IN ('generated', 'sent', 'awaiting_verification')`,
           ),
         )
@@ -1660,10 +2219,361 @@ const getSessionStatus: RequestHandler = async (req, res) => {
   res.json({ locked: false });
 };
 
+// ── Customer Hotel Phone OTP Verification & Room Access Gate ──────────────────
+const requestHotelPhoneOtp: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+  if (restaurant.businessType !== "hotel") {
+    res.status(400).json({ error: "Phone OTP verification for rooms is only used for hotel properties." });
+    return;
+  }
+
+  const rawPhone = String((req.body as any)?.phone ?? "");
+  const rawRoomId = (req.body as any)?.roomId;
+  const parsedRoomId =
+    rawRoomId !== undefined && rawRoomId !== null && !isNaN(Number(rawRoomId))
+      ? Number(rawRoomId)
+      : null;
+
+  const result = await createCustomerPhoneOtpChallenge({
+    restaurantId: restaurant.id,
+    restaurantName: restaurant.name,
+    rawPhone,
+    roomId: parsedRoomId,
+    purpose: String((req.body as any)?.purpose ?? "hotel_verification"),
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({
+      error: result.error,
+      code: result.code,
+      ...(result.retryAfterSeconds ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+    });
+    return;
+  }
+
+  res.status(201).json({
+    ok: true,
+    challengeId: result.challengeId,
+    maskedPhone: result.maskedPhone,
+    deliveryStatus: result.deliveryStatus,
+    expiresAt: result.expiresAt,
+  });
+};
+
+const confirmHotelPhoneOtp: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+  if (restaurant.businessType !== "hotel") {
+    res.status(400).json({ error: "Phone OTP verification for rooms is only used for hotel properties." });
+    return;
+  }
+
+  const challengeId = String((req.body as any)?.challengeId ?? "").trim();
+  const otp = String((req.body as any)?.otp ?? "").trim();
+  const rawRoomId = (req.body as any)?.roomId;
+  const parsedRoomId =
+    rawRoomId !== undefined && rawRoomId !== null && !isNaN(Number(rawRoomId))
+      ? Number(rawRoomId)
+      : null;
+
+  if (!challengeId || !otp) {
+    res.status(400).json({ error: "challengeId and otp are required" });
+    return;
+  }
+
+  const verified = await confirmCustomerPhoneOtpChallenge({
+    restaurantId: restaurant.id,
+    challengeId,
+    otp,
+  });
+
+  if (!verified.ok) {
+    res.status(verified.status).json({ error: verified.error, code: verified.code });
+    return;
+  }
+
+  const { token, expiresAt } = signCustomerPhoneProofToken({
+    restaurantId: restaurant.id,
+    phone: verified.normalizedPhone,
+  });
+  setVerifiedCustomerPhoneCookie(req, res, token);
+
+  const [activeStay] = await db
+    .select({
+      id: hotelStaySessions.id,
+      roomId: hotelStaySessions.roomId,
+      floorId: hotelStaySessions.floorId,
+      roomNumber: hotelStaySessions.roomNumberSnapshot,
+      floorName: hotelStaySessions.floorNameSnapshot,
+      roomPhoneLock: hotelStaySessions.roomPhoneLock,
+      checkedInAt: hotelStaySessions.checkedInAt,
+    })
+    .from(hotelStaySessions)
+    .where(
+      and(
+        eq(hotelStaySessions.restaurantId, restaurant.id),
+        eq(hotelStaySessions.customerPhone, verified.normalizedPhone),
+        eq(hotelStaySessions.status, "active"),
+      ),
+    )
+    .orderBy(desc(hotelStaySessions.checkedInAt))
+    .limit(1);
+
+  let roomAccess: { allowed: boolean; code?: string; message?: string } | null = null;
+  if (parsedRoomId !== null) {
+    const [targetStay] = await db
+      .select({
+        id: hotelStaySessions.id,
+        customerPhone: hotelStaySessions.customerPhone,
+        roomPhoneLock: hotelStaySessions.roomPhoneLock,
+      })
+      .from(hotelStaySessions)
+      .where(
+        and(
+          eq(hotelStaySessions.restaurantId, restaurant.id),
+          eq(hotelStaySessions.roomId, parsedRoomId),
+          eq(hotelStaySessions.status, "active"),
+        ),
+      )
+      .limit(1);
+
+    if (!targetStay) {
+      roomAccess = {
+        allowed: false,
+        code: "ROOM_NOT_CHECKED_IN",
+        message: "This room does not have an active guest check-in yet.",
+      };
+    } else if (targetStay.roomPhoneLock && targetStay.customerPhone !== verified.normalizedPhone) {
+      roomAccess = {
+        allowed: false,
+        code: "ROOM_LOCKED_PHONE_MISMATCH",
+        message: "This room is locked to the checked-in guest phone number.",
+      };
+    } else {
+      roomAccess = { allowed: true };
+    }
+  }
+
+  res.json({
+    ok: true,
+    verifiedPhone: verified.normalizedPhone,
+    maskedPhone: maskPhone(verified.normalizedPhone),
+    verificationToken: token,
+    expiresAt: new Date(expiresAt).toISOString(),
+    activeStay: activeStay
+      ? {
+          id: activeStay.id,
+          roomId: activeStay.roomId,
+          floorId: activeStay.floorId,
+          roomNumber: activeStay.roomNumber,
+          floorName: activeStay.floorName,
+          roomPhoneLock: activeStay.roomPhoneLock,
+          checkedInAt: activeStay.checkedInAt.toISOString(),
+        }
+      : null,
+    roomAccess,
+  });
+};
+
+const getVerifiedActiveStay: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+
+  const otpEnabled = isHotelPhoneOtpEnabled();
+  const proof = extractVerifiedCustomerPhone(req, restaurant.id);
+  if (!proof) {
+    if (!otpEnabled) {
+      res.json({
+        otpRequired: false,
+        verifiedPhone: null,
+        maskedPhone: null,
+        hotelOrderHandlingMode: restaurant.hotelOrderHandlingMode,
+        activeStay: null,
+      });
+      return;
+    }
+    res.status(401).json({
+      error: "Phone verification via OTP is required.",
+      code: "PHONE_VERIFICATION_REQUIRED",
+    });
+    return;
+  }
+
+  const [activeStay] = await db
+    .select({
+      id: hotelStaySessions.id,
+      roomId: hotelStaySessions.roomId,
+      floorId: hotelStaySessions.floorId,
+      roomNumber: hotelStaySessions.roomNumberSnapshot,
+      floorName: hotelStaySessions.floorNameSnapshot,
+      roomPhoneLock: hotelStaySessions.roomPhoneLock,
+      checkedInAt: hotelStaySessions.checkedInAt,
+    })
+    .from(hotelStaySessions)
+    .where(
+      and(
+        eq(hotelStaySessions.restaurantId, restaurant.id),
+        eq(hotelStaySessions.customerPhone, proof.phone),
+        eq(hotelStaySessions.status, "active"),
+      ),
+    )
+    .orderBy(desc(hotelStaySessions.checkedInAt))
+    .limit(1);
+
+  let summary = null;
+  if (activeStay) {
+    const map = await getStaySettlementSummaries(restaurant.id, [activeStay.id]);
+    summary = map.get(activeStay.id) ?? null;
+  }
+
+  res.json({
+    otpRequired: otpEnabled,
+    verifiedPhone: proof.phone,
+    maskedPhone: maskPhone(proof.phone),
+    hotelOrderHandlingMode: restaurant.hotelOrderHandlingMode,
+    activeStay: activeStay
+      ? {
+          ...activeStay,
+          checkedInAt: activeStay.checkedInAt.toISOString(),
+          summary,
+        }
+      : null,
+  });
+};
+
+const checkHotelRoomAccess: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+  if (restaurant.businessType !== "hotel") {
+    res.status(400).json({ error: "Property is not configured as a hotel." });
+    return;
+  }
+
+  const roomId = parseInt(String(req.params.roomId));
+  if (isNaN(roomId)) {
+    res.status(400).json({ error: "Invalid room ID" });
+    return;
+  }
+
+  const otpEnabled = isHotelPhoneOtpEnabled();
+  const otpProof = extractVerifiedCustomerPhone(req, restaurant.id);
+  let phoneToCheck: string | null = otpProof?.phone ?? null;
+
+  if (otpEnabled && !phoneToCheck) {
+    res.status(401).json({
+      error: "Phone verification via OTP is required before accessing room service for a room.",
+      code: "PHONE_VERIFICATION_REQUIRED",
+    });
+    return;
+  }
+
+  if (!otpEnabled) {
+    const rawBodyPhone =
+      (req.body as { phone?: unknown; customerPhone?: unknown } | undefined)?.phone ??
+      (req.body as { phone?: unknown; customerPhone?: unknown } | undefined)?.customerPhone ??
+      "";
+    const normalizedBodyPhone =
+      typeof rawBodyPhone === "string" && rawBodyPhone.trim()
+        ? normalizePhone(rawBodyPhone)
+        : null;
+    if (normalizedBodyPhone) {
+      phoneToCheck = normalizedBodyPhone;
+    }
+    if (!phoneToCheck) {
+      res.status(400).json({
+        error: "Please enter a valid 10-digit mobile number.",
+        code: "PHONE_REQUIRED",
+      });
+      return;
+    }
+  }
+
+  const [room] = await db
+    .select({
+      id: hotelRooms.id,
+      floorId: hotelRooms.floorId,
+      roomNumber: hotelRooms.roomNumber,
+      isActive: hotelRooms.isActive,
+    })
+    .from(hotelRooms)
+    .where(and(eq(hotelRooms.id, roomId), eq(hotelRooms.restaurantId, restaurant.id)))
+    .limit(1);
+
+  if (!room || !room.isActive) {
+    res.status(404).json({ error: "Room not found or inactive.", code: "ROOM_NOT_FOUND" });
+    return;
+  }
+
+  const [activeStay] = await db
+    .select({
+      id: hotelStaySessions.id,
+      roomId: hotelStaySessions.roomId,
+      floorId: hotelStaySessions.floorId,
+      roomNumber: hotelStaySessions.roomNumberSnapshot,
+      floorName: hotelStaySessions.floorNameSnapshot,
+      customerPhone: hotelStaySessions.customerPhone,
+      roomPhoneLock: hotelStaySessions.roomPhoneLock,
+    })
+    .from(hotelStaySessions)
+    .where(
+      and(
+        eq(hotelStaySessions.restaurantId, restaurant.id),
+        eq(hotelStaySessions.roomId, room.id),
+        eq(hotelStaySessions.status, "active"),
+      ),
+    )
+    .limit(1);
+
+  if (!activeStay) {
+    res.status(409).json({
+      error: "This room does not have an active guest check-in yet. Please ask hotel staff to check in the room.",
+      code: "ROOM_NOT_CHECKED_IN",
+    });
+    return;
+  }
+
+  if (activeStay.roomPhoneLock && activeStay.customerPhone !== phoneToCheck) {
+    res.status(403).json({
+      error: "This room is locked to the checked-in guest phone number.",
+      code: "ROOM_LOCKED_PHONE_MISMATCH",
+    });
+    return;
+  }
+
+  res.json({
+    allowed: true,
+    stay: {
+      id: activeStay.id,
+      roomId: activeStay.roomId,
+      floorId: activeStay.floorId,
+      roomNumber: activeStay.roomNumber,
+      floorName: activeStay.floorName,
+      roomPhoneLock: activeStay.roomPhoneLock,
+    },
+  });
+};
+
 router.get("/menu/customer/orders/segmented", getCustomerOrdersSegmented);
 router.get("/menu/customer/orders", getCustomerOrders);
 router.get("/menu/:restaurantId", getPublicMenu);
 router.get("/menu/:restaurantId/session-status", getSessionStatus);
+router.post("/menu/:restaurantId/hotel/verify-phone/request-otp", requestHotelPhoneOtp);
+router.post("/menu/:restaurantId/hotel/verify-phone/confirm", confirmHotelPhoneOtp);
+router.get("/menu/:restaurantId/hotel/active-stay", getVerifiedActiveStay);
+router.post("/menu/:restaurantId/hotel/rooms/:roomId/check-access", checkHotelRoomAccess);
 router.get("/menu/:restaurantId/payment-qr", getPaymentQr);
 router.post("/menu/:restaurantId/razorpay-order", createRazorpayOrder);
 router.post("/menu/:restaurantId/orders", placeOrder);

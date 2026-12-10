@@ -48,6 +48,7 @@ const RegisterPage      = lazyWithRetry(() => import("@/pages/RegisterPage"));
 const TermsPage         = lazyWithRetry(() => import("@/pages/TermsPage"));
 const PrivacyPolicyPage = lazyWithRetry(() => import("@/pages/PrivacyPolicyPage"));
 const Dashboard         = lazyWithRetry(() => import("@/pages/Dashboard"));
+const HotelManagement   = lazyWithRetry(() => import("@/pages/HotelManagement"));
 const MenuManagement    = lazyWithRetry(() => import("@/pages/MenuManagement"));
 const TablesManagement  = lazyWithRetry(() => import("@/pages/TablesManagement"));
 const Profile           = lazyWithRetry(() => import("@/pages/Profile"));
@@ -168,6 +169,19 @@ function RestaurantRoute({ component: Component }: { component: React.ComponentT
   if (!user) return <Redirect to="/restaurant/auth" />;
   if (user.role === "super_admin") return <Redirect to="/admin/dashboard" />;
   if (user.role === "partner") return <Redirect to="/partner/dashboard" />;
+  return <Component />;
+}
+
+/**
+ * Protected route — hotel owners only (businessType === "hotel").
+ */
+function HotelRoute({ component: Component }: { component: React.ComponentType }) {
+  const { user, loading } = useAuth();
+  if (loading) return null;
+  if (!user) return <Redirect to="/restaurant/auth" />;
+  if (user.role === "super_admin") return <Redirect to="/admin/dashboard" />;
+  if (user.role === "partner") return <Redirect to="/partner/dashboard" />;
+  if (user.businessType !== "hotel") return <Redirect to="/restaurant/dashboard" />;
   return <Component />;
 }
 
@@ -299,6 +313,7 @@ const PartnerToDashboard      = () => <Redirect to="/partner/dashboard" />;
 const RestaurantAuthPage      = () => <RestaurantPublicRoute component={RestaurantAuth} />;
 const RegisterPage_           = () => <RestaurantPublicRoute component={RegisterPage} />;
 const DashboardPage           = () => <RestaurantRoute component={Dashboard} />;
+const HotelManagementPage     = () => <HotelRoute component={HotelManagement} />;
 const MenuManagementPage      = () => <RestaurantRoute component={MenuManagement} />;
 const TablesManagementPage    = () => <RestaurantRoute component={TablesManagement} />;
 const StaffManagementPage     = () => <RestaurantRoute component={StaffManagement} />;
@@ -388,6 +403,7 @@ const ToRestaurantAuth     = () => <Redirect to="/restaurant/auth" />;
 const ToRegister           = () => <Redirect to="/restaurant/register" />;
 const ToAdminLogin         = () => <Redirect to="/admin/login" />;
 const ToDashboard          = () => <Redirect to="/restaurant/dashboard" />;
+const ToHotel              = () => <Redirect to="/restaurant/hotel" />;
 const ToMenu               = () => <Redirect to="/restaurant/menu" />;
 const ToTables             = () => <Redirect to="/restaurant/tables" />;
 const ToProfile            = () => <Redirect to="/restaurant/profile" />;
@@ -431,6 +447,7 @@ function Router() {
 
       {/* ── Restaurant protected (owner only) ────────────────────────── */}
       <Route path="/restaurant/dashboard"    component={DashboardPage} />
+      <Route path="/restaurant/hotel"        component={HotelManagementPage} />
       <Route path="/restaurant/menu"         component={MenuManagementPage} />
       <Route path="/restaurant/tables"       component={TablesManagementPage} />
       <Route path="/restaurant/staff"        component={StaffManagementPage} />
@@ -481,6 +498,7 @@ function Router() {
       <Route path="/register"     component={ToRegister} />
       <Route path="/admin-login"  component={ToAdminLogin} />
       <Route path="/dashboard"    component={ToDashboard} />
+      <Route path="/hotel"        component={ToHotel} />
       <Route path="/menu"         component={ToMenu} />
       <Route path="/tables"       component={ToTables} />
       <Route path="/profile"      component={ToProfile} />

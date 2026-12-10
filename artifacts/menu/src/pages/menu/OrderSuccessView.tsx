@@ -2,9 +2,10 @@ import { useState, useRef } from "react";
 import {
   CheckCircle2, ShoppingBag, UtensilsCrossed,
   Upload, Loader2, BadgeCheck, AlertTriangle,
-  ArrowLeft, ArrowRight, Banknote, QrCode, RefreshCw, Receipt, MessageSquare,
+  ArrowLeft, ArrowRight, Banknote, QrCode, RefreshCw, Receipt, MessageSquare, BedDouble,
 } from "lucide-react";
 import type { RestaurantData, OrderType } from "./types";
+import { formatHotelRoomLabel } from "./utils";
 
 export interface ProofResult {
   ocrConfigured: boolean;
@@ -30,6 +31,8 @@ interface Props {
   onGoToMenu: () => void;
   onGoToOrders: () => void;
   chatHandoffReady?: boolean;
+  roomNumber?: string | null;
+  floorName?: string | null;
 }
 
 const C = {
@@ -59,6 +62,8 @@ export function OrderSuccessView({
   onGoToMenu,
   onGoToOrders,
   chatHandoffReady,
+  roomNumber,
+  floorName,
 }: Props) {
   const chatAppUrl =
     (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_CHAT_URL ||
@@ -66,6 +71,7 @@ export function OrderSuccessView({
       ? "http://localhost:5175"
       : "https://chat.bitebend.in");
   const isTakeAway = orderType === "take_away";
+  const isRoomService = orderType === "room_service";
   const fileInputRef = useRef<HTMLInputElement>(null);
   const replaceFileInputRef = useRef<HTMLInputElement>(null);
   const [showReplaceConfirm, setShowReplaceConfirm] = useState(false);
@@ -87,7 +93,11 @@ export function OrderSuccessView({
 
   const paymentNote = paymentMode === "online"
     ? "Please scan the restaurant's QR code to complete your payment."
-    : `Staff will collect payment at your ${isTakeAway ? "counter" : "table"}.`;
+    : isRoomService
+      ? restaurant.hotelOrderHandlingMode === "combined"
+        ? `Order linked to Room ${roomNumber || "stay"} for combined settlement.`
+        : `Staff will deliver to Room ${roomNumber || "your room"} and collect payment.`
+      : `Staff will collect payment at your ${isTakeAway ? "counter" : "table"}.`;
 
   const PaymentIcon = paymentMode === "online" ? QrCode : Banknote;
 
@@ -214,13 +224,17 @@ export function OrderSuccessView({
             <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "13px", color: C.muted }}>
               {isTakeAway ? (
                 <ShoppingBag style={{ width: "14px", height: "14px", flexShrink: 0 }} />
+              ) : isRoomService ? (
+                <BedDouble style={{ width: "14px", height: "14px", flexShrink: 0 }} />
               ) : (
                 <UtensilsCrossed style={{ width: "14px", height: "14px", flexShrink: 0 }} />
               )}
               <span>
                 {isTakeAway
                   ? `Take Away · ${restaurant.name}`
-                  : `${restaurant.seatingLabel} ${manualTableNumber} · ${restaurant.name}`}
+                  : isRoomService
+                    ? `${formatHotelRoomLabel(roomNumber, floorName)} · ${restaurant.name}`
+                    : `${restaurant.seatingLabel ?? "Table"} ${manualTableNumber} · ${restaurant.name}`}
               </span>
             </div>
           </div>

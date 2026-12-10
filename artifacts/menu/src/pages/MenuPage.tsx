@@ -2,7 +2,18 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams, useLocation } from "wouter";
 import { normalizeRestaurantParam } from "@workspace/url-utils";
 import { fetchWithTimeout, safeJson, extractApiError, TIMEOUTS } from "@/lib/net";
-import { lsGet, lsSet, getSavedOrderContext, saveOrderContext, clearOrderContext, OTHER_TABLES_AREA } from "./menu/utils";
+import {
+  lsGet,
+  lsSet,
+  getSavedOrderContext,
+  saveOrderContext,
+  clearOrderContext,
+  OTHER_TABLES_AREA,
+  toTenDigitIndianPhone,
+  getHotelPhoneToken,
+  saveHotelPhoneToken,
+  clearHotelPhoneToken,
+} from "./menu/utils";
 import type {
   RestaurantData,
   CategoryData,
@@ -14,6 +25,8 @@ import type {
   RazorpayCheckoutState,
   PlacedOrderItem,
   SessionLockState,
+  HotelPublicMetadata,
+  HotelVerifiedStay,
 } from "./menu/types";
 import { LoadingView } from "./menu/LoadingView";
 import { ErrorView } from "./menu/ErrorView";
@@ -100,7 +113,9 @@ export default function MenuPage() {
   const isReturningToMenu = searchParams.get("view") === "menu";
   const urlModeRaw = searchParams.get("mode");
   const urlMode: OrderType | null =
-    urlModeRaw === "dine_in" || urlModeRaw === "take_away" ? urlModeRaw : null;
+    urlModeRaw === "dine_in" || urlModeRaw === "take_away" || urlModeRaw === "room_service"
+      ? urlModeRaw
+      : null;
 
   const urlTableParsed = useMemo(() => parsePositiveTableId(params.tableId), [params.tableId]);
   const parsedUrlTableId = urlTableParsed.value;
@@ -126,12 +141,20 @@ export default function MenuPage() {
   const [checkingAvailability, setCheckingAvailability] = useState(false);
 
   const [tables, setTables] = useState<TableData[]>([]);
+  const [hotelMeta, setHotelMeta] = useState<HotelPublicMetadata | null>(null);
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [view, setView] = useState<ViewState>(() => {
     if (hasMalformedUrlTableId) return "landing";
     if (isReturningToMenu) {
       if (urlMode === "take_away") return "menu";
+      if (
+        urlMode === "room_service" &&
+        initialSavedContext?.orderType === "room_service" &&
+        initialSavedContext.selectedRoomId
+      ) {
+        return "menu";
+      }
       if (parsedUrlTableId !== null) return "menu";
       if (initialSavedContext?.orderType === "dine_in" && initialSavedContext.selectedTableId !== null) {
         return "menu";
@@ -171,6 +194,32 @@ export default function MenuPage() {
     if (canUseInitialSaved && initialSavedContext) return initialSavedContext.selectedTableId;
     return parsedUrlTableId;
   });
+  const [selectedFloorId, setSelectedFloorId] = useState<number | null>(() => {
+    if (hasMalformedUrlTableId) return null;
+    if (isReturningToMenu && urlMode && urlMode !== "room_service") return null;
+    if (canUseInitialSaved && initialSavedContext?.orderType === "room_service") {
+      return initialSavedContext.selectedFloorId ?? null;
+    }
+    return null;
+  });
+  const [selectedRoomId, setSelectedRoomId] = useState<number | null>(() => {
+    if (hasMalformedUrlTableId) return null;
+    if (isReturningToMenu && urlMode && urlMode !== "room_service") return null;
+    if (canUseInitialSaved && initialSavedContext?.orderType === "room_service") {
+      return initialSavedContext.selectedRoomId ?? null;
+    }
+    return null;
+  });
+  const [hotelPhoneToken, setHotelPhoneToken] = useState("");
+  const [verifiedPhoneTenDigit, setVerifiedPhoneTenDigit] = useState<string | null>(null);
+  const [verifiedActiveStay, setVerifiedActiveStay] = useState<HotelVerifiedStay | null>(null);
+  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
+  const [otpMaskedPhone, setOtpMaskedPhone] = useState<string | null>(null);
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpConfirming, setOtpConfirming] = useState(false);
+  const [otpError, setOtpError] = useState("");
+  const [roomAccessError, setRoomAccessError] = useState("");
+  const [linkToHotelStay, setLinkToHotelStay] = useState(false);
   const [tableInputError, setTableInputError] = useState("");
 
   const [customerName, setCustomerName] = useState(() => lsGet("ts_name"));
@@ -196,7 +245,7 @@ export default function MenuPage() {
     const q = new URLSearchParams();
     q.set("rid", rawParam);
     const activeTid =
-      orderType === "take_away"
+      orderType === "take_away" || orderType === "room_service"
         ? null
         : selectedTableId ?? parsedUrlTableId;
     if (activeTid) q.set("tid", String(activeTid));
@@ -238,13 +287,26 @@ export default function MenuPage() {
       phone: string,
       tableNum: string | null,
       tableIdNum?: number | null,
+      modeOverride?: OrderType | null,
     ): Promise<SessionLockState | null> => {
       if (!rawParam || (!phone && !tableNum && !tableIdNum)) return null;
+      const resolvedMode =
+        modeOverride !== undefined ? modeOverride : orderType;
       try {
         const qs: string[] = [];
         if (phone) qs.push(`phone=${encodeURIComponent(phone)}`);
         if (tableNum) qs.push(`tableNumber=${encodeURIComponent(tableNum)}`);
         if (tableIdNum) qs.push(`tableId=${encodeURIComponent(String(tableIdNum))}`);
+        if (resolvedMode) {
+          qs.push(
+            `mode=${encodeURIComponent(
+              resolvedMode === "take_away" ? "takeaway" : resolvedMode,
+            )}`,
+          );
+          if (resolvedMode === "dine_in" && linkToHotelStay) {
+            qs.push("linkToHotelStay=true");
+          }
+        }
         const r = await fetchWithTimeout(
           `${BASE}/api/menu/${encodeURIComponent(rawParam)}/session-status?${qs.join("&")}`,
           {},
@@ -273,7 +335,7 @@ export default function MenuPage() {
         return null;
       }
     },
-    [rawParam],
+    [rawParam, orderType, linkToHotelStay],
   );
 
   const refreshTables = useCallback(async () => {
@@ -281,11 +343,18 @@ export default function MenuPage() {
     try {
       const r = await fetchWithTimeout(
         `${BASE}/api/menu/${encodeURIComponent(rawParam)}`,
-        {},
+        { credentials: "include" },
         TIMEOUTS.SHORT,
       );
       if (!r.ok) return;
-      const data = await safeJson<{ restaurant?: RestaurantData; tables?: TableData[] }>(r);
+      const data = await safeJson<{
+        restaurant?: RestaurantData;
+        tables?: TableData[];
+        hotel?: HotelPublicMetadata | null;
+      }>(r);
+      if (data.hotel !== undefined) {
+        setHotelMeta(data.hotel ?? null);
+      }
       if (Array.isArray(data.tables)) {
         const freshTables = data.tables;
         setTables(freshTables);
@@ -332,10 +401,18 @@ export default function MenuPage() {
       setRestaurant(null);
       setCategories([]);
       setTables([]);
+      setHotelMeta(null);
       setCart([]);
       setOrderId(null);
       setActiveCategory(null);
       setSearchQuery("");
+      setHotelPhoneToken("");
+      setVerifiedPhoneTenDigit(null);
+      setVerifiedActiveStay(null);
+      setOtpChallengeId(null);
+      setOtpMaskedPhone(null);
+      setOtpError("");
+      setLinkToHotelStay(false);
     }
 
     if (routeOrSearchChanged) {
@@ -344,6 +421,9 @@ export default function MenuPage() {
       setSelectedArea(null);
       setManualTableNumber("");
       setSelectedTableId(null);
+      setSelectedFloorId(null);
+      setSelectedRoomId(null);
+      setRoomAccessError("");
       setView("landing");
       setQrError("");
       setTableInputError("");
@@ -364,7 +444,7 @@ export default function MenuPage() {
       try {
         const r = await fetchWithTimeout(
           `${BASE}/api/menu/${encodeURIComponent(rawParam)}`,
-          {},
+          { credentials: "include" },
           TIMEOUTS.DEFAULT,
         );
         if (!r.ok) {
@@ -374,12 +454,20 @@ export default function MenuPage() {
           }
           return;
         }
-        const data = await safeJson<{ restaurant: RestaurantData; categories: CategoryData[]; tables: TableData[] }>(r);
+        const data = await safeJson<{
+          restaurant: RestaurantData;
+          categories: CategoryData[];
+          tables: TableData[];
+          hotel?: HotelPublicMetadata | null;
+        }>(r);
         if (cancelled) return;
         const loadedTables = data.tables ?? [];
+        const loadedHotel = data.hotel ?? null;
+        const isHotelProperty = data.restaurant.businessType === "hotel";
         setRestaurant(data.restaurant);
         setCategories(data.categories);
         setTables(loadedTables);
+        setHotelMeta(loadedHotel);
         // Save recent restaurant context for seamless resume from Bitebend Home
         try {
           lsSet(
@@ -395,13 +483,51 @@ export default function MenuPage() {
           /* ignore */
         }
 
+        if (isHotelProperty) {
+          const savedToken = getHotelPhoneToken(data.restaurant.id);
+          if (savedToken) setHotelPhoneToken(savedToken);
+          if (loadedHotel?.otpRequired === true || savedToken) {
+            void (async () => {
+              try {
+                const stayHeaders: Record<string, string> = {};
+                if (savedToken) stayHeaders["x-customer-phone-token"] = savedToken;
+                const stayRes = await fetchWithTimeout(
+                  `${BASE}/api/menu/${data.restaurant.id}/hotel/active-stay`,
+                  { credentials: "include", headers: stayHeaders },
+                  TIMEOUTS.SHORT,
+                );
+                if (cancelled || !stayRes.ok) return;
+                const stayData = await safeJson<{
+                  verifiedPhone?: string | null;
+                  activeStay?: HotelVerifiedStay | null;
+                }>(stayRes);
+                if (cancelled) return;
+                if (stayData.verifiedPhone) {
+                  const ten = toTenDigitIndianPhone(stayData.verifiedPhone);
+                  setVerifiedPhoneTenDigit(ten);
+                  setCustomerPhone((prev) => prev || ten);
+                  if (!lsGet("ts_phone")) lsSet("ts_phone", ten);
+                }
+                if (stayData.activeStay) {
+                  setVerifiedActiveStay(stayData.activeStay);
+                  if (data.restaurant.hotelOrderHandlingMode === "combined") {
+                    setLinkToHotelStay(true);
+                  }
+                }
+              } catch {
+                /* guest has not verified phone yet */
+              }
+            })();
+          }
+        }
+
         const realAreas = Array.from(
           new Set(loadedTables.map((t) => t.area?.trim()).filter((a): a is string => !!a)),
         );
         const computedHasAreas = realAreas.length > 0;
         const latestSaved = getSavedOrderContext(rawParam);
 
-        if (data.restaurant.seatingLabel === null) {
+        if (data.restaurant.seatingLabel === null && !isHotelProperty) {
           setOrderType("take_away");
           setSelectedArea(null);
           setSelectedTableId(null);
@@ -511,6 +637,27 @@ export default function MenuPage() {
             setSelectedTableId(null);
             setManualTableNumber("");
             setView("menu");
+          } else if (
+            isReturningToMenu &&
+            urlMode === "room_service" &&
+            isHotelProperty &&
+            latestSaved?.orderType === "room_service" &&
+            latestSaved.selectedRoomId
+          ) {
+            const matchedRoom = loadedHotel?.rooms.find(
+              (rm) => rm.id === latestSaved.selectedRoomId && rm.isOccupied,
+            );
+            if (matchedRoom) {
+              setOrderType("room_service");
+              setSelectedFloorId(matchedRoom.floorId);
+              setSelectedRoomId(matchedRoom.id);
+              setView("menu");
+            } else {
+              setOrderType("room_service");
+              setSelectedFloorId(null);
+              setSelectedRoomId(null);
+              setView("landing");
+            }
           } else if (matchesSavedRestaurantCtx && latestSaved) {
             if (latestSaved.orderType === "take_away") {
               setOrderType("take_away");
@@ -518,6 +665,23 @@ export default function MenuPage() {
               setSelectedTableId(null);
               setManualTableNumber("");
               setView(latestSaved.lastView === "landing" ? "landing" : "menu");
+            } else if (latestSaved.orderType === "room_service" && isHotelProperty) {
+              const matchedRoom = latestSaved.selectedRoomId
+                ? loadedHotel?.rooms.find((rm) => rm.id === latestSaved.selectedRoomId)
+                : null;
+              setOrderType("room_service");
+              if (matchedRoom && matchedRoom.isOccupied) {
+                setSelectedFloorId(matchedRoom.floorId);
+                setSelectedRoomId(matchedRoom.id);
+                setView(latestSaved.lastView === "landing" ? "landing" : "menu");
+              } else {
+                setSelectedFloorId(latestSaved.selectedFloorId ?? null);
+                setSelectedRoomId(null);
+                setView("landing");
+              }
+            } else if (!data.restaurant.seatingLabel && isHotelProperty) {
+              setOrderType(null);
+              setView("landing");
             } else {
               const savedTbl =
                 latestSaved.selectedTableId !== null
@@ -594,7 +758,7 @@ export default function MenuPage() {
 
   useEffect(() => {
     if (!restaurant) return;
-    if (restaurant.seatingLabel === null) {
+    if (restaurant.seatingLabel === null && restaurant.businessType !== "hotel") {
       if (orderType !== "take_away") setOrderType("take_away");
       if (view === "landing") setView("menu");
     }
@@ -602,13 +766,33 @@ export default function MenuPage() {
 
   // Persist active order context to session storage during landing selection & menu browsing
   useEffect(() => {
-    if (!routeSyncedRef.current || !rawParam || !restaurant || restaurant.seatingLabel === null || hasMalformedUrlTableId) return;
+    if (
+      !routeSyncedRef.current ||
+      !rawParam ||
+      !restaurant ||
+      (restaurant.seatingLabel === null && restaurant.businessType !== "hotel") ||
+      hasMalformedUrlTableId
+    ) {
+      return;
+    }
     if ((view === "landing" || view === "menu") && orderType) {
+      const roomObj =
+        orderType === "room_service" && selectedRoomId !== null
+          ? hotelMeta?.rooms.find((r) => r.id === selectedRoomId) ?? null
+          : null;
+      const floorObj =
+        orderType === "room_service" && selectedFloorId !== null
+          ? hotelMeta?.floors.find((f) => f.id === selectedFloorId) ?? null
+          : null;
       saveOrderContext(rawParam, {
         orderType,
         selectedArea: orderType === "dine_in" ? selectedArea : null,
         manualTableNumber: orderType === "dine_in" ? manualTableNumber : "",
         selectedTableId: orderType === "dine_in" ? selectedTableId : null,
+        selectedFloorId: orderType === "room_service" ? selectedFloorId : null,
+        selectedRoomId: orderType === "room_service" ? selectedRoomId : null,
+        selectedRoomNumber: roomObj?.roomNumber ?? "",
+        selectedFloorName: floorObj?.name ?? "",
         sourceUrlTableId: parsedUrlTableId,
         lastView: view === "menu" ? "menu" : "landing",
       });
@@ -619,6 +803,9 @@ export default function MenuPage() {
     selectedArea,
     manualTableNumber,
     selectedTableId,
+    selectedFloorId,
+    selectedRoomId,
+    hotelMeta,
     rawParam,
     restaurant,
     hasMalformedUrlTableId,
@@ -634,12 +821,15 @@ export default function MenuPage() {
     const urlTableCandidate =
       !initialTableLockDismissedRef.current &&
       orderType !== "take_away" &&
+      orderType !== "room_service" &&
       !hasMalformedUrlTableId &&
       parsedUrlTableId !== null
         ? parsedUrlTableId
         : null;
     const effectiveTableId =
-      orderType === "take_away" ? null : (selectedTableId ?? urlTableCandidate);
+      orderType === "take_away" || orderType === "room_service"
+        ? null
+        : (selectedTableId ?? urlTableCandidate);
     const tableEntry = effectiveTableId
       ? tables.find((t) => t.id === effectiveTableId) ?? null
       : null;
@@ -666,7 +856,9 @@ export default function MenuPage() {
     if (!isOrderingView || sessionLock !== null || !restaurant) return;
     const phone = customerPhone.trim();
     const effectiveTableId =
-      orderType === "take_away" ? null : (selectedTableId ?? parsedUrlTableId);
+      orderType === "take_away" || orderType === "room_service"
+        ? null
+        : (selectedTableId ?? parsedUrlTableId);
     const tableEntry = effectiveTableId
       ? tables.find((t) => t.id === effectiveTableId) ?? null
       : null;
@@ -675,11 +867,12 @@ export default function MenuPage() {
       : selectedArea === OTHER_TABLES_AREA
         ? null
         : selectedArea?.trim() || null;
-    const tableNum = orderType === "take_away"
-      ? null
-      : tableEntry
-        ? formatQualifiedTableNumber(tableEntry.area, tableEntry.tableNumber)
-        : formatQualifiedTableNumber(resolvedAreaForPoll, manualTableNumber);
+    const tableNum =
+      orderType === "take_away" || orderType === "room_service"
+        ? null
+        : tableEntry
+          ? formatQualifiedTableNumber(tableEntry.area, tableEntry.tableNumber)
+          : formatQualifiedTableNumber(resolvedAreaForPoll, manualTableNumber);
     if (!phone && !tableNum && !effectiveTableId) return;
     const id = setInterval(() => {
       void checkSessionStatus(phone, tableNum, tableEntry?.id ?? effectiveTableId).then((lock) => {
@@ -768,7 +961,23 @@ export default function MenuPage() {
     return realAreas;
   }, [realAreas, hasUngroupedTables]);
   const hasAreas = realAreas.length > 0;
-  const takeAwayOnly = !restaurant || restaurant.seatingLabel === null;
+  const noDineInTables = !restaurant || restaurant.seatingLabel === null;
+  const takeAwayOnly = !restaurant || (restaurant.businessType !== "hotel" && restaurant.seatingLabel === null);
+
+  const selectedRoomObj = useMemo(
+    () =>
+      selectedRoomId !== null
+        ? hotelMeta?.rooms.find((r) => r.id === selectedRoomId) ?? null
+        : null,
+    [hotelMeta, selectedRoomId],
+  );
+  const selectedFloorObj = useMemo(
+    () =>
+      selectedFloorId !== null
+        ? hotelMeta?.floors.find((f) => f.id === selectedFloorId) ?? null
+        : null,
+    [hotelMeta, selectedFloorId],
+  );
 
   const tablesInArea = useMemo(() => {
     if (!hasAreas) return tables;
@@ -803,13 +1012,37 @@ export default function MenuPage() {
     return formatQualifiedTableNumber(resolvedOrderArea, num);
   }, [orderType, resolvedSelectedTable, resolvedOrderArea, manualTableNumber]);
 
+  const isHotelOtpRequired = hotelMeta?.otpRequired === true;
+
   const canContinueFromLanding = useMemo(() => {
     if (!orderType) return false;
     if (orderType === "take_away") return true;
+    if (orderType === "room_service") {
+      const hasValidGuestPhone = isHotelOtpRequired
+        ? Boolean(verifiedPhoneTenDigit)
+        : /^[6-9]\d{9}$/.test(customerPhone.trim());
+      return Boolean(
+        selectedFloorId !== null &&
+          selectedRoomObj &&
+          selectedRoomObj.isOccupied &&
+          hasValidGuestPhone,
+      );
+    }
     if (hasAreas && !selectedArea) return false;
     if (!resolvedSelectedTable || resolvedSelectedTable.isOccupied) return false;
     return tablesInArea.some((t) => t.id === resolvedSelectedTable.id && !t.isOccupied);
-  }, [orderType, hasAreas, selectedArea, resolvedSelectedTable, tablesInArea]);
+  }, [
+    orderType,
+    isHotelOtpRequired,
+    selectedFloorId,
+    selectedRoomObj,
+    verifiedPhoneTenDigit,
+    customerPhone,
+    hasAreas,
+    selectedArea,
+    resolvedSelectedTable,
+    tablesInArea,
+  ]);
 
   // ── ALL HOOKS MUST APPEAR BEFORE ANY CONDITIONAL RETURN ────────────────────
   const allItems = categories.flatMap((c) => c.items);
@@ -833,8 +1066,199 @@ export default function MenuPage() {
       .filter((cat) => cat.items.length > 0);
   }, [categories, searchQuery, activeCategory]);
 
+  const handleRequestHotelOtp = async (phone: string) => {
+    if (!restaurant || otpSending) return;
+    setOtpSending(true);
+    setOtpError("");
+    setRoomAccessError("");
+    try {
+      const res = await fetchWithTimeout(
+        `${BASE}/api/menu/${restaurant.id}/hotel/verify-phone/request-otp`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            phone,
+            roomId: selectedRoomId,
+            purpose: "room_service",
+          }),
+        },
+        TIMEOUTS.DEFAULT,
+      );
+      const data = await safeJson<{
+        ok?: boolean;
+        challengeId?: string;
+        maskedPhone?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.challengeId) {
+        setOtpError(data.error ?? "Failed to send verification code");
+        return;
+      }
+      setOtpChallengeId(data.challengeId);
+      setOtpMaskedPhone(data.maskedPhone ?? null);
+    } catch {
+      setOtpError("Could not send OTP. Please try again.");
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const handleConfirmHotelOtp = async (otp: string) => {
+    if (!restaurant || !otpChallengeId || otpConfirming) return;
+    setOtpConfirming(true);
+    setOtpError("");
+    setRoomAccessError("");
+    try {
+      const res = await fetchWithTimeout(
+        `${BASE}/api/menu/${restaurant.id}/hotel/verify-phone/confirm`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            challengeId: otpChallengeId,
+            otp,
+            roomId: selectedRoomId,
+          }),
+        },
+        TIMEOUTS.DEFAULT,
+      );
+      const data = await safeJson<{
+        ok?: boolean;
+        verifiedPhone?: string;
+        verificationToken?: string;
+        activeStay?: HotelVerifiedStay | null;
+        roomAccess?: { allowed: boolean; code?: string; message?: string } | null;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.verifiedPhone || !data.verificationToken) {
+        setOtpError(data.error ?? "Invalid verification code");
+        return;
+      }
+      saveHotelPhoneToken(restaurant.id, data.verificationToken);
+      setHotelPhoneToken(data.verificationToken);
+      const tenDigit = toTenDigitIndianPhone(data.verifiedPhone);
+      setVerifiedPhoneTenDigit(tenDigit);
+      setCustomerPhone(tenDigit);
+      lsSet("ts_phone", tenDigit);
+      setVerifiedActiveStay(data.activeStay ?? null);
+      if (restaurant.hotelOrderHandlingMode === "combined" && data.activeStay) {
+        setLinkToHotelStay(true);
+      }
+      setOtpChallengeId(null);
+      setOtpMaskedPhone(null);
+      setOtpError("");
+      if (data.roomAccess && !data.roomAccess.allowed) {
+        setRoomAccessError(
+          data.roomAccess.message ?? "This room cannot be accessed with this phone number.",
+        );
+      } else if (data.activeStay && selectedRoomId === null) {
+        const stayRoom = hotelMeta?.rooms.find((r) => r.id === data.activeStay!.roomId);
+        if (stayRoom) {
+          setSelectedFloorId(stayRoom.floorId);
+          setSelectedRoomId(stayRoom.id);
+        }
+      }
+    } catch {
+      setOtpError("Verification failed. Please try again.");
+    } finally {
+      setOtpConfirming(false);
+    }
+  };
+
   const handleContinueFromLanding = async () => {
     if (!orderType || checkingAvailability) return;
+    if (orderType === "room_service") {
+      if (!restaurant) return;
+      if (selectedFloorId === null || !selectedRoomObj) {
+        setRoomAccessError("Please select your floor and room first.");
+        return;
+      }
+      if (!selectedRoomObj.isOccupied) {
+        setRoomAccessError("This room is not checked in yet. Please contact hotel reception.");
+        return;
+      }
+      const trimmedPhone = customerPhone.trim();
+      const activePhoneForCheck = isHotelOtpRequired ? verifiedPhoneTenDigit : trimmedPhone;
+      if (isHotelOtpRequired && !verifiedPhoneTenDigit) {
+        setRoomAccessError("Please verify your mobile number via OTP first.");
+        return;
+      }
+      if (!isHotelOtpRequired && !/^[6-9]\d{9}$/.test(trimmedPhone)) {
+        setRoomAccessError("Please enter a valid 10-digit Indian mobile number.");
+        return;
+      }
+      setCheckingAvailability(true);
+      setRoomAccessError("");
+      try {
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        const token = isHotelOtpRequired
+          ? hotelPhoneToken || getHotelPhoneToken(restaurant.id)
+          : "";
+        if (token) headers["x-customer-phone-token"] = token;
+
+        const accessRes = await fetchWithTimeout(
+          `${BASE}/api/menu/${restaurant.id}/hotel/rooms/${selectedRoomObj.id}/check-access`,
+          {
+            method: "POST",
+            credentials: "include",
+            headers,
+            body: JSON.stringify(
+              isHotelOtpRequired ? {} : { phone: trimmedPhone },
+            ),
+          },
+          TIMEOUTS.SHORT,
+        );
+        const accessData = await safeJson<{
+          allowed?: boolean;
+          error?: string;
+          code?: string;
+        }>(accessRes);
+        if (!accessRes.ok || !accessData.allowed) {
+          if (accessRes.status === 401 || accessData.code === "PHONE_VERIFICATION_REQUIRED") {
+            clearHotelPhoneToken(restaurant.id);
+            setHotelPhoneToken("");
+            setVerifiedPhoneTenDigit(null);
+          }
+          setRoomAccessError(
+            accessData.error ?? "Unable to access this room with the provided mobile number.",
+          );
+          return;
+        }
+
+        if (activePhoneForCheck) {
+          lsSet("ts_phone", activePhoneForCheck);
+          const lock = await checkSessionStatus(activePhoneForCheck, null, null);
+          if (lock) {
+            setSessionLock(lock);
+            return;
+          }
+        }
+      } catch {
+        setRoomAccessError("Could not check room access. Please try again.");
+        return;
+      } finally {
+        setCheckingAvailability(false);
+      }
+
+      saveOrderContext(rawParam, {
+        orderType: "room_service",
+        selectedArea: null,
+        manualTableNumber: "",
+        selectedTableId: null,
+        selectedFloorId,
+        selectedRoomId: selectedRoomObj.id,
+        selectedRoomNumber: selectedRoomObj.roomNumber,
+        selectedFloorName: selectedFloorObj?.name ?? "",
+        sourceUrlTableId: parsedUrlTableId,
+        lastView: "menu",
+      });
+      setView("menu");
+      return;
+    }
+
     if (orderType === "dine_in") {
       if (hasAreas && !selectedArea) {
         setTableInputError("Please select your area first");
@@ -907,21 +1331,45 @@ export default function MenuPage() {
   };
 
   const doPlaceOrder = async (extraNotes?: string) => {
-    const tableNum = orderType === "dine_in" ? resolvedQualifiedTableNumber : null;
-    const payloadTableId =
-      orderType === "dine_in" ? (resolvedSelectedTable?.id ?? selectedTableId) : null;
+    const isRoomService = orderType === "room_service";
+    const isDineIn = orderType === "dine_in";
+    const tableNum = isDineIn ? resolvedQualifiedTableNumber : null;
+    const payloadTableId = isDineIn ? (resolvedSelectedTable?.id ?? selectedTableId) : null;
+    const shouldLinkStay =
+      isDineIn && linkToHotelStay && (Boolean(verifiedActiveStay) || !isHotelOtpRequired);
+    const effectivePhone =
+      isHotelOtpRequired && (isRoomService || shouldLinkStay) && verifiedPhoneTenDigit
+        ? verifiedPhoneTenDigit
+        : customerPhone.trim();
+
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (isHotelOtpRequired) {
+      const token = hotelPhoneToken || (restaurant ? getHotelPhoneToken(restaurant.id) : "");
+      if (token) {
+        headers["x-customer-phone-token"] = token;
+      }
+    }
+
     // 15-second timeout — prevents placing=true getting permanently stuck if server hangs
     try {
       const res = await fetchWithTimeout(
         `${BASE}/api/menu/${restaurant!.id}/orders`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          headers,
           body: JSON.stringify({
             tableId: payloadTableId,
             tableNumber: tableNum,
+            orderMode: isRoomService ? "room_service" : isDineIn ? "dine_in" : "takeaway",
+            hotelRoomId: isRoomService
+              ? selectedRoomId
+              : shouldLinkStay && verifiedActiveStay
+                ? verifiedActiveStay.roomId
+                : undefined,
+            linkToHotelStay: shouldLinkStay ? true : undefined,
             customerName: customerName.trim(),
-            customerPhone: customerPhone.trim(),
+            customerPhone: effectivePhone,
             notes:
               [
                 orderType === "take_away" ? "Take Away" : null,
@@ -937,8 +1385,22 @@ export default function MenuPage() {
       );
       // Read json-safely: non-JSON error pages (502 etc.) should not crash here
       if (!res.ok) {
-        const msg = await extractApiError(res, "Failed to place order");
-        throw new Error(msg);
+        const errBody = await safeJson<{ error?: string; code?: string }>(res).catch(() => ({
+          error: undefined,
+          code: undefined,
+        }));
+        if (errBody.code === "PHONE_VERIFICATION_REQUIRED" && restaurant) {
+          clearHotelPhoneToken(restaurant.id);
+          setHotelPhoneToken("");
+          setVerifiedPhoneTenDigit(null);
+        }
+        if (errBody.code === "STAY_SESSION_CONFLICT") {
+          throw new Error(
+            errBody.error ??
+              "This active session belongs to another hotel stay. Please select a different table or uncheck hotel stay linking.",
+          );
+        }
+        throw new Error(errBody.error ?? "Failed to place order");
       }
       return await safeJson<{ id: number; items: Array<{ name: string; quantity: number; unitPrice: number; isVeg: boolean }> }>(res);
     } catch (err) {
@@ -951,8 +1413,14 @@ export default function MenuPage() {
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customerName.trim() || !customerPhone.trim()) return;
-    if (!/^[6-9]\d{9}$/.test(customerPhone.replace(/\s/g, ""))) {
+    const effectivePhone =
+      isHotelOtpRequired &&
+      (orderType === "room_service" || (orderType === "dine_in" && linkToHotelStay)) &&
+      verifiedPhoneTenDigit
+        ? verifiedPhoneTenDigit
+        : customerPhone;
+    if (!customerName.trim() || !effectivePhone.trim()) return;
+    if (!/^[6-9]\d{9}$/.test(effectivePhone.replace(/\s/g, ""))) {
       setPlaceError("Enter a valid 10-digit Indian mobile number");
       return;
     }
@@ -976,7 +1444,7 @@ export default function MenuPage() {
       setChatHandoffReady(false);
 
       // Non-blocking post-order messaging handoff mint (cookie-only; never blocks order success)
-      const submittedPhone = customerPhone.trim();
+      const submittedPhone = effectivePhone.trim();
       const targetRestaurantId = restaurant?.id;
       if (targetRestaurantId && data.id && submittedPhone) {
         void (async () => {
@@ -1260,7 +1728,7 @@ export default function MenuPage() {
             setSessionLock(null);
             setSelectedTableId(null);
             setManualTableNumber("");
-            setOrderType("dine_in");
+            setOrderType(orderType === "room_service" ? "room_service" : "dine_in");
             setView("landing");
           }
         }}
@@ -1303,6 +1771,7 @@ export default function MenuPage() {
         orderType={orderType}
         setOrderType={setOrderType}
         takeAwayOnly={takeAwayOnly}
+        noDineInTables={noDineInTables}
         hasAreas={hasAreas}
         areas={areas}
         selectedArea={selectedArea}
@@ -1314,6 +1783,32 @@ export default function MenuPage() {
         tableInputError={tableInputError}
         setTableInputError={setTableInputError}
         tablesInArea={tablesInArea}
+        hotel={hotelMeta}
+        selectedFloorId={selectedFloorId}
+        setSelectedFloorId={setSelectedFloorId}
+        selectedRoomId={selectedRoomId}
+        setSelectedRoomId={setSelectedRoomId}
+        roomGuestPhone={customerPhone}
+        onRoomGuestPhoneChange={(phone) => {
+          setCustomerPhone(phone);
+          lsSet("ts_phone", phone);
+        }}
+        verifiedPhoneTenDigit={isHotelOtpRequired ? verifiedPhoneTenDigit : null}
+        verifiedActiveStay={verifiedActiveStay}
+        otpChallengeId={otpChallengeId}
+        otpMaskedPhone={otpMaskedPhone}
+        otpSending={otpSending}
+        otpConfirming={otpConfirming}
+        otpError={otpError}
+        roomAccessError={roomAccessError}
+        onRequestHotelOtp={handleRequestHotelOtp}
+        onConfirmHotelOtp={handleConfirmHotelOtp}
+        onResetHotelOtp={() => {
+          setOtpChallengeId(null);
+          setOtpMaskedPhone(null);
+          setOtpError("");
+        }}
+        onClearRoomAccessError={() => setRoomAccessError("")}
         onContinue={() => void handleContinueFromLanding()}
         canContinue={canContinueFromLanding}
         checkingAvailability={checkingAvailability}
@@ -1330,6 +1825,8 @@ export default function MenuPage() {
         orderType={orderType}
         restaurant={restaurant}
         manualTableNumber={manualTableNumber}
+        roomNumber={selectedRoomObj?.roomNumber ?? null}
+        floorName={selectedFloorObj?.name ?? null}
         uploadingProof={uploadStage !== "idle"}
         proofResult={proofResult}
         onUploadProof={handleUploadProof}
@@ -1407,6 +1904,8 @@ export default function MenuPage() {
         restaurant={restaurant}
         orderType={orderType}
         manualTableNumber={manualTableNumber}
+        roomNumber={selectedRoomObj?.roomNumber ?? null}
+        floorName={selectedFloorObj?.name ?? null}
         customerName={customerName.trim()}
         orderItems={placedOrderItems}
         uploadStage={uploadStage}
@@ -1432,6 +1931,23 @@ export default function MenuPage() {
         cart={cart}
         orderType={orderType}
         manualTableNumber={manualTableNumber}
+        roomNumber={selectedRoomObj?.roomNumber ?? null}
+        floorName={selectedFloorObj?.name ?? null}
+        otpRequired={isHotelOtpRequired}
+        roomPhoneLock={selectedRoomObj?.roomPhoneLock ?? false}
+        verifiedPhoneTenDigit={isHotelOtpRequired ? verifiedPhoneTenDigit : null}
+        verifiedActiveStay={verifiedActiveStay}
+        linkToHotelStay={linkToHotelStay}
+        onLinkToHotelStayChange={setLinkToHotelStay}
+        onSwitchVerifiedPhone={() => {
+          clearHotelPhoneToken(restaurant.id);
+          setHotelPhoneToken("");
+          setVerifiedPhoneTenDigit(null);
+          setVerifiedActiveStay(null);
+          setOtpChallengeId(null);
+          setOtpMaskedPhone(null);
+          setView("landing");
+        }}
         customerName={customerName}
         onCustomerNameChange={(name) => {
           setCustomerName(name);
@@ -1483,10 +1999,16 @@ export default function MenuPage() {
       searchQuery={searchQuery}
       orderType={orderType}
       manualTableNumber={manualTableNumber}
+      selectedRoomNumber={selectedRoomObj?.roomNumber}
+      selectedFloorName={selectedFloorObj?.name}
       takeAwayOnly={takeAwayOnly}
       itemCount={itemCount}
       subtotal={subtotal}
-      tableId={orderType === "take_away" ? undefined : (selectedTableId ? String(selectedTableId) : params.tableId)}
+      tableId={
+        orderType === "take_away" || orderType === "room_service"
+          ? undefined
+          : (selectedTableId ? String(selectedTableId) : params.tableId)
+      }
       getQty={getQty}
       onAdd={addToCart}
       onRemove={removeFromCart}
@@ -1507,8 +2029,13 @@ export default function MenuPage() {
       onOpenCart={async () => {
         const phone = customerPhone.trim();
         const effectiveTableId =
-          orderType === "take_away" ? null : (resolvedSelectedTable?.id ?? selectedTableId ?? parsedUrlTableId);
-        const tableNum = orderType === "take_away" ? null : resolvedQualifiedTableNumber;
+          orderType === "take_away" || orderType === "room_service"
+            ? null
+            : (resolvedSelectedTable?.id ?? selectedTableId ?? parsedUrlTableId);
+        const tableNum =
+          orderType === "take_away" || orderType === "room_service"
+            ? null
+            : resolvedQualifiedTableNumber;
         if (phone || tableNum || effectiveTableId) {
           const lock = await checkSessionStatus(phone, tableNum, effectiveTableId);
           if (lock) {

@@ -25,7 +25,7 @@ import { fetchWithTimeout, safeJson, extractApiError, TIMEOUTS } from "@/lib/net
 import { PaymentBillView } from "./menu/PaymentBillView";
 import type { UploadStage } from "./menu/PaymentBillView";
 import type { RestaurantData, PlacedOrderItem, OrderType } from "./menu/types";
-import { lsGet, clearOrderContext } from "./menu/utils";
+import { lsGet, clearOrderContext, formatHotelRoomLabel } from "./menu/utils";
 import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
 import { useOptionalCustomerNavigation } from "@/context/CustomerNavigationContext";
 
@@ -91,6 +91,13 @@ export interface CustomerOrder {
   restaurantExtractedUpiId: string | null;
   restaurantExtractedMerchantName: string | null;
   restaurantSeatingLabel: string | null;
+  restaurantBusinessType?: string | null;
+  restaurantHotelOrderHandlingMode?: string | null;
+  orderMode?: string | null;
+  hotelStaySessionId?: number | null;
+  hotelRoomId?: number | null;
+  roomNumber?: string | null;
+  floorName?: string | null;
   sessionBill: SessionBill | null;
 }
 
@@ -212,12 +219,18 @@ function normalizeOrdersPayload(
 }
 
 export function resolveOrderMenuUrl(
-  order: Pick<CustomerOrder, "restaurantSlug" | "tableId" | "tableNumber" | "sessionStatus">,
+  order: Pick<
+    CustomerOrder,
+    "restaurantSlug" | "tableId" | "tableNumber" | "sessionStatus" | "orderMode" | "sessionType"
+  >,
 ): string {
   const slug = order.restaurantSlug?.trim();
   if (!slug) return "/";
   const encodedSlug = encodeURIComponent(slug);
   if (order.sessionStatus === "active") {
+    if (order.orderMode === "room_service" || order.sessionType === "room_service") {
+      return `/menu/${encodedSlug}?view=menu&mode=room_service`;
+    }
     if (order.tableId && order.tableNumber) {
       return `/menu/${encodedSlug}/table/${encodeURIComponent(String(order.tableId))}?view=menu&mode=dine_in`;
     }
@@ -418,7 +431,13 @@ function OrderCard({ order, expanded, onToggle, onRefresh, onViewMenu }: OrderCa
 
   const billTotal = order.sessionBill ? order.sessionBill.total : order.total;
   const billReadOnly = order.sessionBill?.status === "paid";
-  const inferredOrderType: OrderType = order.tableNumber ? "dine_in" : "take_away";
+  const isRoomServiceOrder =
+    order.orderMode === "room_service" || order.sessionType === "room_service";
+  const inferredOrderType: OrderType = isRoomServiceOrder
+    ? "room_service"
+    : order.tableNumber
+      ? "dine_in"
+      : "take_away";
 
   if (showBill) {
     return (
@@ -429,6 +448,8 @@ function OrderCard({ order, expanded, onToggle, onRefresh, onViewMenu }: OrderCa
           restaurant={restaurantForBill}
           orderType={inferredOrderType}
           manualTableNumber={order.tableNumber ?? ""}
+          roomNumber={order.roomNumber}
+          floorName={order.floorName}
           customerName={order.customerName}
           orderItems={billItems}
           uploadStage={uploadStage}
@@ -507,13 +528,32 @@ function OrderCard({ order, expanded, onToggle, onRefresh, onViewMenu }: OrderCa
               {order.paymentMethod === "cash" ? "Cash" : order.paymentMethod === "razorpay" ? "QR · Online Payment" : "UPI"}
             </span>
           )}
-          {order.tableNumber && (
+          {isRoomServiceOrder ? (
             <span style={{
               fontSize: "11px", padding: "2px 8px", borderRadius: "20px",
-              color: C.muted, backgroundColor: C.mutedBg,
+              color: "#9a3412", backgroundColor: "#fff7ed", fontWeight: 600,
             }}>
-              {order.tableNumber}
+              {formatHotelRoomLabel(order.roomNumber, order.floorName)}
             </span>
+          ) : (
+            <>
+              {order.tableNumber && (
+                <span style={{
+                  fontSize: "11px", padding: "2px 8px", borderRadius: "20px",
+                  color: C.muted, backgroundColor: C.mutedBg,
+                }}>
+                  {order.tableNumber}
+                </span>
+              )}
+              {order.hotelStaySessionId && order.roomNumber && (
+                <span style={{
+                  fontSize: "11px", padding: "2px 8px", borderRadius: "20px",
+                  color: "#9a3412", backgroundColor: "#fff7ed", fontWeight: 600,
+                }}>
+                  Stay · Room {order.roomNumber}
+                </span>
+              )}
+            </>
           )}
           {isPaymentRejected && (
             <span style={{
@@ -853,7 +893,7 @@ export default function OrderHistoryPage({ routeSection }: OrderHistoryPageProps
     try {
       const res = await fetchWithTimeout(
         `${BASE}/api/menu/customer/orders/segmented?phone=${encodeURIComponent(trimmed)}&page=${page}&limit=${HISTORY_PAGE_SIZE}`,
-        {},
+        { credentials: "include" },
         TIMEOUTS.DEFAULT,
       );
       if (!res.ok) {

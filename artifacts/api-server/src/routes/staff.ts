@@ -1,10 +1,11 @@
 import { Router, type IRouter, type RequestHandler } from "express";
 import { db } from "@workspace/db";
-import { restaurantStaff, restaurants, orders, orderItems, tableSessions, orderActivityLogs } from "@workspace/db/schema";
+import { restaurantStaff, restaurants, orders, orderItems, tableSessions, orderActivityLogs, hotelStaySessions } from "@workspace/db/schema";
 import { eq, and, gt, desc, inArray, asc } from "drizzle-orm";
 import { createRateLimiter } from "../lib/rateLimiter";
 import { hashPinDigest, generateStaffToken } from "../lib/staffToken";
 import { requireStaff, requireStaffRole } from "../middlewares/staffAuth";
+import { reconcileOperationalStayDineInVisit } from "../lib/hotelService";
 
 const router: IRouter = Router();
 
@@ -157,6 +158,13 @@ const listWaiterOrders: RequestHandler = async (req, res) => {
       updatedAt: orders.updatedAt,
       sessionType: tableSessions.sessionType,
       sessionTableNumber: tableSessions.tableNumber,
+      orderMode: orders.orderMode,
+      roomNumber: orders.roomNumber,
+      floorName: orders.floorName,
+      hotelRoomId: orders.hotelRoomId,
+      hotelStaySessionId: orders.hotelStaySessionId,
+      sessionRoomNumber: tableSessions.roomNumber,
+      sessionFloorName: tableSessions.floorName,
     })
     .from(orders)
     .leftJoin(tableSessions, eq(tableSessions.id, orders.sessionId))
@@ -195,11 +203,25 @@ const listWaiterOrders: RequestHandler = async (req, res) => {
     itemsByOrder.get(item.orderId)!.push(item);
   }
 
-  const result = assignedOrders.map((o) => ({
-    ...o,
-    effectiveTableNumber: o.tableNumber || o.sessionTableNumber || null,
-    items: itemsByOrder.get(o.id) ?? [],
-  }));
+  const result = assignedOrders.map((o) => {
+    const resolvedOrderMode =
+      o.orderMode ??
+      o.sessionType ??
+      (o.tableId !== null ? "dine_in" : "takeaway");
+    const roomNumber = o.roomNumber || o.sessionRoomNumber || null;
+    const floorName = o.floorName || o.sessionFloorName || null;
+    return {
+      ...o,
+      orderMode: resolvedOrderMode,
+      roomNumber,
+      floorName,
+      effectiveTableNumber:
+        resolvedOrderMode === "room_service"
+          ? null
+          : (o.tableNumber || o.sessionTableNumber || null),
+      items: itemsByOrder.get(o.id) ?? [],
+    };
+  });
 
   res.json(result);
 };
@@ -591,6 +613,42 @@ const waiterComplete: RequestHandler = async (req, res) => {
       return { status: 404, error: "Restaurant not found" };
     }
 
+    // Pre-read session/stay hint to preserve global lock order:
+    // restaurants -> hotel_stay_sessions -> table_sessions -> orders
+    const [orderHint] = await tx
+      .select({
+        sessionId: orders.sessionId,
+        hotelStaySessionId: orders.hotelStaySessionId,
+      })
+      .from(orders)
+      .where(and(eq(orders.id, orderId), eq(orders.restaurantId, staff.restaurantId)))
+      .limit(1);
+
+    if (orderHint?.hotelStaySessionId !== null && orderHint?.hotelStaySessionId !== undefined) {
+      await tx
+        .select({ id: hotelStaySessions.id })
+        .from(hotelStaySessions)
+        .where(
+          and(
+            eq(hotelStaySessions.id, orderHint.hotelStaySessionId),
+            eq(hotelStaySessions.restaurantId, staff.restaurantId),
+          ),
+        )
+        .for("update");
+    }
+    if (orderHint?.sessionId !== null && orderHint?.sessionId !== undefined) {
+      await tx
+        .select({ id: tableSessions.id })
+        .from(tableSessions)
+        .where(
+          and(
+            eq(tableSessions.id, orderHint.sessionId),
+            eq(tableSessions.restaurantId, staff.restaurantId),
+          ),
+        )
+        .for("update");
+    }
+
     // 2. Lock target order row FOR UPDATE
     const [order] = await tx
       .select()
@@ -635,6 +693,20 @@ const waiterComplete: RequestHandler = async (req, res) => {
       userActorId: null,
       metadata: null,
     });
+
+    // Option A: For stay-linked dine-in visits, close ONLY the operational table_sessions
+    // record and release the physical dining table once all orders in that visit reach terminal
+    // state, keeping hotel_stay_sessions active and without creating session_bills.
+    // Walk-in orders (hotelStaySessionId === null) keep zero side effects on tables/billing.
+    if (updatedOrder.sessionId !== null && updatedOrder.hotelStaySessionId !== null) {
+      await reconcileOperationalStayDineInVisit({
+        tx,
+        restaurantId: staff.restaurantId,
+        sessionId: updatedOrder.sessionId,
+        actorType: "waiter",
+        staffActorId: staff.id,
+      });
+    }
 
     const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, orderId));
     return { status: 200, data: { ...updatedOrder, items } };
@@ -686,6 +758,11 @@ const listChefOrders: RequestHandler = async (req, res) => {
       updatedAt: orders.updatedAt,
       sessionType: tableSessions.sessionType,
       sessionTableNumber: tableSessions.tableNumber,
+      orderMode: orders.orderMode,
+      roomNumber: orders.roomNumber,
+      floorName: orders.floorName,
+      sessionRoomNumber: tableSessions.roomNumber,
+      sessionFloorName: tableSessions.floorName,
     })
     .from(orders)
     .leftJoin(tableSessions, eq(tableSessions.id, orders.sessionId))
@@ -722,20 +799,32 @@ const listChefOrders: RequestHandler = async (req, res) => {
     itemsByOrder.get(item.orderId)!.push(item);
   }
 
-  const result = activeOrders.map((o) => ({
-    id: o.id,
-    sessionId: o.sessionId,
-    tableId: o.tableId,
-    tableNumber: o.tableNumber,
-    effectiveTableNumber: o.tableNumber || o.sessionTableNumber || null,
-    sessionType: o.sessionType,
-    customerName: o.customerName,
-    status: o.status,
-    notes: o.notes,
-    createdAt: o.createdAt,
-    updatedAt: o.updatedAt,
-    items: itemsByOrder.get(o.id) ?? [],
-  }));
+  const result = activeOrders.map((o) => {
+    const resolvedOrderMode =
+      o.orderMode ??
+      o.sessionType ??
+      (o.tableId !== null ? "dine_in" : "takeaway");
+    return {
+      id: o.id,
+      sessionId: o.sessionId,
+      tableId: o.tableId,
+      tableNumber: o.tableNumber,
+      effectiveTableNumber:
+        resolvedOrderMode === "room_service"
+          ? null
+          : (o.tableNumber || o.sessionTableNumber || null),
+      sessionType: o.sessionType,
+      orderMode: resolvedOrderMode,
+      roomNumber: o.roomNumber || o.sessionRoomNumber || null,
+      floorName: o.floorName || o.sessionFloorName || null,
+      customerName: o.customerName,
+      status: o.status,
+      notes: o.notes,
+      createdAt: o.createdAt,
+      updatedAt: o.updatedAt,
+      items: itemsByOrder.get(o.id) ?? [],
+    };
+  });
 
   res.json(result);
 };
