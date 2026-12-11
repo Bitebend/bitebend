@@ -16,6 +16,7 @@ export interface DiscoveredRestaurant {
   id: number;
   name: string;
   slug: string;
+  businessType?: string | null;
   description: string | null;
   cuisineType: string | null;
   logoUrl: string | null;

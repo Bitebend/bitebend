@@ -77,11 +77,28 @@ export function Router() {
           <Route path="/restaurant/" component={HomePage} />
           <Route path="/restaurant" component={HomePage} />
 
+          <Route path="/hotel/" component={MenuPage} />
+          <Route path="/hotel" component={MenuPage} />
+
           <Route path="/menu/" component={MenuPage} />
           <Route path="/menu" component={MenuPage} />
 
           {/* Restaurant Discovery Home at menu.bitebend.in/ */}
           <Route path="/" component={DiscoveryHomePage} />
+
+          {/* Canonical Option B Hotel QR routes */}
+          <Route path="/hotel/:restaurantId/table/:tableId/" component={MenuPage} />
+          <Route path="/hotel/:restaurantId/table/:tableId" component={MenuPage} />
+
+          <Route path="/hotel/:restaurantId/" component={MenuPage} />
+          <Route path="/hotel/:restaurantId" component={MenuPage} />
+
+          {/* Local dev / unified-domain compatibility routes for /menu/hotel/* */}
+          <Route path="/menu/hotel/:restaurantId/table/:tableId/" component={MenuPage} />
+          <Route path="/menu/hotel/:restaurantId/table/:tableId" component={MenuPage} />
+
+          <Route path="/menu/hotel/:restaurantId/" component={MenuPage} />
+          <Route path="/menu/hotel/:restaurantId" component={MenuPage} />
 
           {/* QR Menu routes — bypass Discovery Home directly into restaurant flow */}
           <Route path="/menu/:restaurantId/table/:tableId/" component={MenuPage} />

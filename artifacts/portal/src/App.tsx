@@ -411,6 +411,33 @@ const ToSubscription       = () => <Redirect to="/restaurant/subscription" />;
 const ToAdminDashboard     = () => <Redirect to="/admin/dashboard" />;
 const ToPartnerDashboard   = () => <Redirect to="/partner/dashboard" />;
 
+function buildLegacyMenuRedirectUrl(
+  loc: Pick<Location, "hostname" | "pathname" | "search" | "hash">,
+): string | null {
+  const { hostname, pathname, search, hash } = loc;
+  if (!pathname.startsWith("/menu/") || pathname === "/menu/") {
+    return null;
+  }
+  if (pathname.startsWith("/menu/assets/")) {
+    return null;
+  }
+  if (hostname.toLowerCase() === "menu.bitebend.in") {
+    return null;
+  }
+  return `https://menu.bitebend.in${pathname}${search}${hash}`;
+}
+
+function LegacyMenuForwarder() {
+  useEffect(() => {
+    const target = buildLegacyMenuRedirectUrl(window.location);
+    if (target) {
+      window.location.replace(target);
+    }
+  }, []);
+
+  return <Spinner />;
+}
+
 function Router() {
   return (
     <Switch>
@@ -500,6 +527,8 @@ function Router() {
       <Route path="/dashboard"    component={ToDashboard} />
       <Route path="/hotel"        component={ToHotel} />
       <Route path="/menu"         component={ToMenu} />
+      <Route path="/menu/"        component={ToMenu} />
+      <Route path="/menu/:rest*"  component={LegacyMenuForwarder} />
       <Route path="/tables"       component={ToTables} />
       <Route path="/profile"      component={ToProfile} />
       <Route path="/subscription" component={ToSubscription} />

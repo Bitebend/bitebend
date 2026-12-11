@@ -172,7 +172,8 @@ export function RestaurantDiscoveryMap({
         isGpsMode && restaurant.distanceKm !== null
           ? formatDistance(restaurant.distanceKm)
           : null;
-      const menuUrl = `/menu/${encodeURIComponent(restaurant.slug)}`;
+      const encodedSlug = encodeURIComponent(restaurant.slug);
+      const menuUrl = restaurant.businessType === "hotel" ? `/hotel/${encodedSlug}` : `/menu/${encodedSlug}`;
 
       const popupContent = `
         <div style="font-family: inherit; min-width: 190px; max-width: 240px; padding: 2px;">

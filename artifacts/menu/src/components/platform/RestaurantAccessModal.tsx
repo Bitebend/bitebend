@@ -37,15 +37,21 @@ export function RestaurantAccessModal({
       return;
     }
 
-    // Support entering either a slug or full link
+    // Support entering either a slug, /hotel/:slug path, or full link
     let slug = raw;
+    let isHotelInput = false;
     try {
-      if (raw.startsWith("http://") || raw.startsWith("https://")) {
-        const url = new URL(raw);
+      if (raw.startsWith("http://") || raw.startsWith("https://") || raw.startsWith("/")) {
+        const url = raw.startsWith("/") ? new URL(raw, "https://menu.bitebend.in") : new URL(raw);
         const pathParts = url.pathname.split("/").filter(Boolean);
         if (pathParts.length > 0) {
-          // Check if path is /menu/slug or just /slug
-          if (pathParts[0] === "menu" && pathParts[1]) {
+          if (pathParts[0] === "hotel" && pathParts[1]) {
+            isHotelInput = true;
+            slug = pathParts[1];
+          } else if (pathParts[0] === "menu" && pathParts[1] === "hotel" && pathParts[2]) {
+            isHotelInput = true;
+            slug = pathParts[2];
+          } else if (pathParts[0] === "menu" && pathParts[1]) {
             slug = pathParts[1];
           } else {
             slug = pathParts[0];
@@ -63,16 +69,20 @@ export function RestaurantAccessModal({
     }
 
     onClose();
-    navigate(`/menu/${encodeURIComponent(slug)}`);
+    navigate(isHotelInput ? `/hotel/${encodeURIComponent(slug)}` : `/menu/${encodeURIComponent(slug)}`);
   };
 
   const handleResumeRecent = () => {
     if (!recentSession) return;
     onClose();
+    const prefix =
+      recentSession.businessType === "hotel"
+        ? `/hotel/${encodeURIComponent(recentSession.slug)}`
+        : `/menu/${encodeURIComponent(recentSession.slug)}`;
     if (recentSession.tableId) {
-      navigate(`/menu/${encodeURIComponent(recentSession.slug)}/table/${encodeURIComponent(String(recentSession.tableId))}`);
+      navigate(`${prefix}/table/${encodeURIComponent(String(recentSession.tableId))}`);
     } else {
-      navigate(`/menu/${encodeURIComponent(recentSession.slug)}`);
+      navigate(prefix);
     }
   };
 

@@ -136,31 +136,36 @@ async function tryBridgeSendMedia(
 
 const router = Router();
 
-function getQrUrl(restaurantSlug: string, tableId: number): string {
-  // SITE_URL takes top priority — set this in production to your custom domain
-  // (e.g. https://bitebend.in). Falls back to REPLIT_DOMAINS (the .replit.app
-  // hostname), then the dev preview domain. Never falls back to localhost.
-  const base =
-    process.env.SITE_URL?.trim() ||
-    (() => {
-      const d = process.env.REPLIT_DOMAINS?.split(",")[0]?.trim();
-      return d ? `https://${d}` : null;
-    })() ||
-    (process.env.REPLIT_DEV_DOMAIN
-      ? `https://${process.env.REPLIT_DEV_DOMAIN}`
-      : "http://localhost:80");
-  return `${base}/menu/${restaurantSlug}/table/${tableId}`;
+export function getQrUrl(restaurantSlug: string, tableId: number, businessType?: string | null): string {
+  const cleanSlug = encodeURIComponent(restaurantSlug.toLowerCase());
+  const routePath =
+    businessType === "hotel"
+      ? `/hotel/${cleanSlug}/table/${tableId}`
+      : `/${cleanSlug}/table/${tableId}`;
+  const menuBase = process.env.MENU_URL?.trim().replace(/\/$/, "");
+  if (menuBase) {
+    return `${menuBase}${routePath}`;
+  }
+  if (process.env.REPLIT_DEV_DOMAIN?.trim()) {
+    return `https://${process.env.REPLIT_DEV_DOMAIN.trim()}/menu${routePath}`;
+  }
+  return `https://menu.bitebend.in${routePath}`;
 }
 
-/** Look up the restaurant slug; falls back to numeric ID string so old behaviour is safe.
+/** Look up the restaurant slug and businessType; falls back to numeric ID string so old behaviour is safe.
  *  Always returns lowercase to ensure QR codes embed a canonical slug. */
-async function getRestaurantSlug(restaurantId: number): Promise<string> {
+async function getRestaurantQrContext(
+  restaurantId: number,
+): Promise<{ slug: string; businessType: string }> {
   const [r] = await db
-    .select({ slug: restaurants.slug })
+    .select({ slug: restaurants.slug, businessType: restaurants.businessType })
     .from(restaurants)
     .where(eq(restaurants.id, restaurantId))
     .limit(1);
-  return (r?.slug ?? String(restaurantId)).toLowerCase();
+  return {
+    slug: (r?.slug ?? String(restaurantId)).toLowerCase(),
+    businessType: r?.businessType ?? "restaurant",
+  };
 }
 
 // ─── Restaurant ───────────────────────────────────────────────────────────────
@@ -810,7 +815,7 @@ const createTable: RequestHandler = async (req, res) => {
       .returning();
 
     const slug = (rest.slug ?? String(rest.id)).toLowerCase();
-    const qrUrl = getQrUrl(slug, tbl.id);
+    const qrUrl = getQrUrl(slug, tbl.id, rest.businessType);
     const qrDataUrl = await QRCode.toDataURL(qrUrl, { width: 600, margin: 4, errorCorrectionLevel: "H" });
     const [updated] = await tx
       .update(restaurantTables)
@@ -1048,8 +1053,8 @@ const regenerateQr: RequestHandler = async (req, res) => {
     .limit(1);
   if (!tbl) { res.status(404).json({ error: "Table not found" }); return; }
 
-  const slug = await getRestaurantSlug(user.restaurantId!);
-  const qrUrl = getQrUrl(slug, tableId);
+  const { slug, businessType } = await getRestaurantQrContext(user.restaurantId!);
+  const qrUrl = getQrUrl(slug, tableId, businessType);
   const qrDataUrl = await QRCode.toDataURL(qrUrl, { width: 600, margin: 4, errorCorrectionLevel: "H" });
 
   const [updated] = await db.update(restaurantTables).set({ qrCodeUrl: qrDataUrl }).where(eq(restaurantTables.id, tableId)).returning();

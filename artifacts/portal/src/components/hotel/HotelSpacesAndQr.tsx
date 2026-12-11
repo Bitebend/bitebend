@@ -117,10 +117,11 @@ export function HotelSpacesAndQr({
     void loadOverview();
   }, [loadOverview]);
 
-  const slug = (restaurant.slug ?? String(restaurant.id)).toLowerCase();
-  const commonQrUrl = overview?.commonQrUrl ?? `https://menu.bitebend.in/${slug}`;
+  const slug = encodeURIComponent((restaurant.slug ?? String(restaurant.id)).toLowerCase());
+  const commonQrUrl = overview?.commonQrUrl ?? `https://menu.bitebend.in/hotel/${slug}`;
 
-  const getTableMenuUrl = (tableId: number) => `https://menu.bitebend.in/${slug}/table/${tableId}`;
+  const getTableMenuUrl = (tableId: number) =>
+    `${commonQrUrl.replace(/\/+$/, "")}/table/${tableId}`;
 
   // Common QR actions
   const handleCopyCommon = async () => {

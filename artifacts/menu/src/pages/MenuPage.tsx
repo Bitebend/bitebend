@@ -88,11 +88,17 @@ interface ProofResult {
 export default function MenuPage() {
   const params = useParams<{ restaurantId: string; tableId?: string }>();
   const [location, setLocation] = useLocation();
+  const setLocationRef = useRef(setLocation);
+  setLocationRef.current = setLocation;
 
   const rawParam = useMemo(
     () => normalizeRestaurantParam(params.restaurantId ?? ""),
     [params.restaurantId],
   );
+  const isHotelRoute = useMemo(() => {
+    const p = location.split("?")[0];
+    return p.startsWith("/hotel/") || p.startsWith("/menu/hotel/");
+  }, [location]);
 
   const [historyTick, setHistoryTick] = useState(0);
   useEffect(() => {
@@ -251,18 +257,20 @@ export default function MenuPage() {
         : selectedTableId ?? parsedUrlTableId;
     if (activeTid) q.set("tid", String(activeTid));
     if (orderType) q.set("mode", orderType);
+    if (restaurant?.businessType === "hotel") q.set("btype", "hotel");
     setLocation(`/my-orders?${q.toString()}`);
-  }, [rawParam, orderType, selectedTableId, parsedUrlTableId, setLocation]);
+  }, [rawParam, orderType, selectedTableId, parsedUrlTableId, restaurant?.businessType, setLocation]);
 
   // ── Session lock state ───────────────────────────────────────────────────
   const [sessionLock, setSessionLock] = useState<SessionLockState | null>(null);
   const loadLockCheckedRef = useRef(false);
   const initialTableLockDismissedRef = useRef(false);
   const routeSyncedRef = useRef(false);
-  const prevRouteRef = useRef<{ rawParam: string; tableId: string; search: string }>({
+  const prevRouteRef = useRef<{ rawParam: string; tableId: string; search: string; isHotelRoute: boolean }>({
     rawParam,
     tableId: params.tableId ?? "",
     search: currentSearch,
+    isHotelRoute,
   });
 
   // ── Back-forward cache (bfcache) — Safari iOS / Chrome ──────────────────
@@ -392,11 +400,12 @@ export default function MenuPage() {
     const prev = prevRouteRef.current;
     const tableIdStr = params.tableId ?? "";
     const restaurantChanged = prev.rawParam !== rawParam;
+    const routePrefixChanged = prev.isHotelRoute !== isHotelRoute;
     const routeOrSearchChanged =
-      restaurantChanged || prev.tableId !== tableIdStr || prev.search !== currentSearch;
-    prevRouteRef.current = { rawParam, tableId: tableIdStr, search: currentSearch };
+      restaurantChanged || routePrefixChanged || prev.tableId !== tableIdStr || prev.search !== currentSearch;
+    prevRouteRef.current = { rawParam, tableId: tableIdStr, search: currentSearch, isHotelRoute };
 
-    if (restaurantChanged) {
+    if (restaurantChanged || routePrefixChanged) {
       setLoading(true);
       setError(null);
       setRestaurant(null);
@@ -465,6 +474,16 @@ export default function MenuPage() {
         const loadedTables = data.tables ?? [];
         const loadedHotel = data.hotel ?? null;
         const isHotelProperty = data.restaurant.businessType === "hotel";
+        if (isHotelRoute && !isHotelProperty) {
+          const encodedSlug = encodeURIComponent(rawParam);
+          const canonicalPath =
+            parsedUrlTableId !== null
+              ? `/${encodedSlug}/table/${encodeURIComponent(String(parsedUrlTableId))}${currentSearch}`
+              : `/${encodedSlug}${currentSearch}`;
+          setError("This link is reserved for hotel properties.");
+          setLocationRef.current(canonicalPath, { replace: true });
+          return;
+        }
         setRestaurant(data.restaurant);
         setCategories(data.categories);
         setTables(loadedTables);
@@ -477,6 +496,7 @@ export default function MenuPage() {
               slug: rawParam,
               name: data.restaurant.name,
               tableId: parsedUrlTableId ? String(parsedUrlTableId) : null,
+              businessType: data.restaurant.businessType ?? "restaurant",
               visitedAt: Date.now(),
             }),
           );
@@ -779,7 +799,7 @@ export default function MenuPage() {
     return () => {
       cancelled = true;
     };
-  }, [rawParam, params.tableId, parsedUrlTableId, hasMalformedUrlTableId, currentSearch, isReturningToMenu, urlMode]);
+  }, [rawParam, params.tableId, parsedUrlTableId, hasMalformedUrlTableId, currentSearch, isReturningToMenu, urlMode, isHotelRoute]);
 
   useEffect(() => {
     if (!restaurant) return;

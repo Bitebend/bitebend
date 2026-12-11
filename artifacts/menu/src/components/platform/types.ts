@@ -7,6 +7,7 @@ export interface RecentRestaurantSession {
   name: string;
   tableId?: string | number | null;
   tableNumber?: string | null;
+  businessType?: string | null;
   visitedAt?: number;
 }
 

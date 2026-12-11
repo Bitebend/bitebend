@@ -12,7 +12,7 @@ export function RestaurantDiscoveryCard({
   restaurant,
   isGpsMode = false,
 }: RestaurantDiscoveryCardProps) {
-  const menuUrl = getRestaurantMenuUrl(restaurant.slug);
+  const menuUrl = getRestaurantMenuUrl(restaurant.slug, restaurant.businessType);
 
   const formatDistance = (km: number | null): string | null => {
     if (km === null || km === undefined) return null;

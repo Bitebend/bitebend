@@ -42,12 +42,52 @@ const resetPasswordLimiter = createRateLimiter({
     "Too many password reset attempts. Please wait 15 minutes before trying again.",
 });
 
+export const RESERVED_ROUTE_SLUGS = new Set([
+  "hotel",
+  "menu",
+  "scanner",
+  "restaurant",
+  "my-orders",
+  "current-orders",
+  "recent-orders",
+  "order-history",
+  "api",
+  "home",
+  "portal",
+  "admin",
+  "partner",
+  "staff",
+  "whatsapp-bridge",
+  "terms",
+  "privacy-policy",
+  "login",
+  "register",
+  "logout",
+  "dashboard",
+  "tables",
+  "profile",
+  "subscription",
+  "resources",
+]);
+
 function slugify(str: string): string {
   return str
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 60);
+}
+
+export function buildSafeSlugCandidate(name: string, businessType?: "restaurant" | "hotel"): string {
+  const base = slugify(name);
+  const suffix = businessType === "hotel" ? "stay" : "kitchen";
+  if (!base) {
+    return `${businessType === "hotel" ? "hotel" : "restaurant"}-${suffix}-${Date.now()}`;
+  }
+  if (RESERVED_ROUTE_SLUGS.has(base)) {
+    return `${base}-${suffix}`;
+  }
+  return base;
 }
 
 // ── Coordinate validation helper ──────────────────────────────────────────
@@ -249,7 +289,10 @@ const register: RequestHandler = async (req, res) => {
   const initialSubStatus = isPaidOnline ? "active" : "expired";
   const initialCustomerLimit = isPaidOnline ? (plan?.customerLimit ?? 0) : 0;
 
-  let slug = slugify(restaurantName);
+  let slug = buildSafeSlugCandidate(restaurantName, resolvedBusinessType);
+  if (RESERVED_ROUTE_SLUGS.has(slug)) {
+    slug = `${slug}-${Date.now()}`;
+  }
   const existing2 = await db
     .select()
     .from(restaurants)

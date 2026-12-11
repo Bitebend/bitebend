@@ -215,7 +215,15 @@ app.get(/^\/home(\/.*)?$/, (_req, res) => {
 });
 
 // Menu SPA catch-all
-app.get(/^\/menu(\/.*)?$/, (_req, res) => {
+app.get(/^\/menu(\/.*)?$/, (req, res) => {
+  const host = (req.headers.host || "").toLowerCase().split(":")[0];
+  if (
+    (host === "www.bitebend.in" || host === "bitebend.in") &&
+    req.path !== "/menu" &&
+    req.path !== "/menu/"
+  ) {
+    return res.redirect(302, `https://menu.bitebend.in${req.originalUrl}`);
+  }
   const menuDist = getMenuDistPath();
   const indexHtml = path.join(menuDist, "index.html");
   if (fs.existsSync(indexHtml)) {

@@ -27,6 +27,7 @@ interface RecentSession {
   slug: string;
   name: string;
   tableId?: string | number | null;
+  businessType?: string | null;
   timestamp?: number;
 }
 
@@ -51,15 +52,24 @@ export default function HomePage() {
     e.preventDefault();
     const clean = restaurantCode.trim();
     if (!clean) return;
+    const hotelMatch = clean.match(/(?:^|\/)(?:menu\/)?hotel\/([^/?#]+)/i);
+    if (hotelMatch?.[1]) {
+      navigate(`/hotel/${encodeURIComponent(decodeURIComponent(hotelMatch[1]))}`);
+      return;
+    }
     navigate(`/menu/${encodeURIComponent(clean)}`);
   };
 
   const handleResumeRecent = () => {
     if (!recentSession) return;
+    const prefix =
+      recentSession.businessType === "hotel"
+        ? `/hotel/${encodeURIComponent(recentSession.slug)}`
+        : `/menu/${encodeURIComponent(recentSession.slug)}`;
     if (recentSession.tableId) {
-      navigate(`/menu/${encodeURIComponent(recentSession.slug)}/table/${encodeURIComponent(recentSession.tableId)}`);
+      navigate(`${prefix}/table/${encodeURIComponent(recentSession.tableId)}`);
     } else {
-      navigate(`/menu/${encodeURIComponent(recentSession.slug)}`);
+      navigate(prefix);
     }
   };
 

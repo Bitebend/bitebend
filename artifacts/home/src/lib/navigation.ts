@@ -8,21 +8,24 @@
  * - In production: resolves to https://menu.bitebend.in/:slug
  * - In preview / staging / localhost: resolves to /menu/:slug served by the unified server
  */
-export function getRestaurantMenuUrl(slug: string): string {
+export function getRestaurantMenuUrl(slug: string, businessType?: string | null): string {
+  const cleanSlug = encodeURIComponent(slug);
+  const routePath = businessType === "hotel" ? `/hotel/${cleanSlug}` : `/${cleanSlug}`;
+
   if (typeof window === "undefined") {
-    return `/menu/${slug}`;
+    return `/menu${routePath}`;
   }
 
   const host = window.location.hostname.toLowerCase();
 
   if (host === "bitebend.in" || host === "www.bitebend.in") {
-    return `https://menu.bitebend.in/${slug}`;
+    return `https://menu.bitebend.in${routePath}`;
   }
 
   if (host === "menu.bitebend.in") {
-    return `/${slug}`;
+    return routePath;
   }
 
   // Localhost, Cloud Run preview, dev server
-  return `/menu/${slug}`;
+  return `/menu${routePath}`;
 }

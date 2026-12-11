@@ -241,7 +241,7 @@ export function RestaurantDiscoveryMap({
           ? formatDistance(restaurant.distanceKm)
           : null;
 
-      const menuUrl = getRestaurantMenuUrl(restaurant.slug);
+      const menuUrl = getRestaurantMenuUrl(restaurant.slug, restaurant.businessType);
       const safeMenuUrl = escapeHtml(menuUrl);
 
       const popupContent = `

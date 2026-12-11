@@ -287,14 +287,26 @@ describe("Hotel Support End-to-End: Common QR, Floors/Rooms, Phone OTP Lock, Din
     expect(delFloorBlocked.status).toBe(409);
     expect(delFloorBlocked.body.code).toBe("FLOOR_HAS_ROOMS");
 
-    // Overview returns strictly ONE commonQrUrl and ZERO room-specific QR URLs/tokens
-    const overview = await reqJson(baseUrl, "GET", "/api/owner/hotel/overview", undefined, ownerAuth);
-    expect(overview.status).toBe(200);
-    expect(overview.body.commonQrUrl.endsWith(`/${hotelSlug}`)).toBe(true);
-    expect(overview.body.commonQrUrl).not.toContain("room");
-    for (const room of overview.body.rooms) {
-      expect(room.qrCodeUrl).toBeUndefined();
-      expect(room.qrToken).toBeUndefined();
+    // Overview returns strictly ONE canonical https://menu.bitebend.in/hotel/:slug commonQrUrl
+    // (even when SITE_URL is set to https://www.bitebend.in) and ZERO room-specific QR URLs/tokens
+    const prevSiteUrl = process.env["SITE_URL"];
+    process.env["SITE_URL"] = "https://www.bitebend.in";
+    try {
+      const overview = await reqJson(baseUrl, "GET", "/api/owner/hotel/overview", undefined, ownerAuth);
+      expect(overview.status).toBe(200);
+      expect(overview.body.commonQrUrl).toBe(`https://menu.bitebend.in/hotel/${hotelSlug}`);
+      expect(overview.body.commonQrUrl).not.toContain("www.bitebend.in");
+      expect(overview.body.commonQrUrl).not.toContain("room");
+      for (const room of overview.body.rooms) {
+        expect(room.qrCodeUrl).toBeUndefined();
+        expect(room.qrToken).toBeUndefined();
+      }
+    } finally {
+      if (prevSiteUrl === undefined) {
+        delete process.env["SITE_URL"];
+      } else {
+        process.env["SITE_URL"] = prevSiteUrl;
+      }
     }
 
     // Settings mode toggle combined <-> separate
@@ -1068,5 +1080,88 @@ describe("Hotel Support End-to-End: Common QR, Floors/Rooms, Phone OTP Lock, Din
     expect(a.roomServiceRevenue + a.tableDineInRevenue).toBe(a.combinedHotelRevenue);
     expect(a.combinedHotelRevenue + a.takeawayRevenue).toBe(a.totalPropertyRevenue);
     expect(stay.body.id).toBeGreaterThan(0);
+  });
+
+  it("5. Discovery API exposes businessType, hotel/restaurant table QR URLs resolve cleanly, and Express forwards legacy www.bitebend.in/menu/:slug to menu.bitebend.in without hijacking /menu", async () => {
+    const discoverRes = await reqJson(baseUrl, "GET", "/api/restaurants/discover");
+    expect(discoverRes.status).toBe(200);
+    expect(Array.isArray(discoverRes.body.restaurants)).toBe(true);
+    const matchedHotel = discoverRes.body.restaurants.find((r: any) => r.slug === hotelSlug);
+    if (matchedHotel) {
+      expect(matchedHotel.businessType).toBe("hotel");
+    }
+
+    // Verify table QR URL builder for both hotel and restaurant (ignoring SITE_URL)
+    const { getQrUrl } = await import("../routes/owner");
+    const prevSiteUrl = process.env["SITE_URL"];
+    const prevMenuUrl = process.env["MENU_URL"];
+    const prevReplitDomain = process.env["REPLIT_DEV_DOMAIN"];
+    process.env["SITE_URL"] = "https://www.bitebend.in";
+    delete process.env["MENU_URL"];
+    delete process.env["REPLIT_DEV_DOMAIN"];
+    try {
+      expect(getQrUrl(hotelSlug, diningTableId, "hotel")).toBe(
+        `https://menu.bitebend.in/hotel/${hotelSlug}/table/${diningTableId}`,
+      );
+      expect(getQrUrl("spice-garden", 2, "restaurant")).toBe(
+        "https://menu.bitebend.in/spice-garden/table/2",
+      );
+    } finally {
+      if (prevSiteUrl === undefined) delete process.env["SITE_URL"];
+      else process.env["SITE_URL"] = prevSiteUrl;
+      if (prevMenuUrl === undefined) delete process.env["MENU_URL"];
+      else process.env["MENU_URL"] = prevMenuUrl;
+      if (prevReplitDomain === undefined) delete process.env["REPLIT_DEV_DOMAIN"];
+      else process.env["REPLIT_DEV_DOMAIN"] = prevReplitDomain;
+    }
+
+    const qrRegenRes = await reqJson(
+      baseUrl,
+      "POST",
+      `/api/owner/tables/${diningTableId}/qr`,
+      undefined,
+      { Authorization: `Bearer ${hotelOwnerToken}` },
+    );
+    expect(qrRegenRes.status).toBe(200);
+    expect(String(qrRegenRes.body.qrCodeUrl || "")).toMatch(/^data:image\/png;base64,/);
+
+    // Helper using node:http so custom Host headers are not stripped by undici/fetch
+    const requestWithHost = (urlPath: string, hostHeader: string) =>
+      new Promise<{ status: number; location?: string }>((resolve, reject) => {
+        const parsed = new URL(baseUrl);
+        const r = http.request(
+          {
+            hostname: parsed.hostname,
+            port: Number(parsed.port),
+            path: urlPath,
+            method: "GET",
+            headers: { Host: hostHeader },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                location: typeof res.headers.location === "string" ? res.headers.location : undefined,
+              });
+            });
+          },
+        );
+        r.on("error", reject);
+        r.end();
+      });
+
+    // Simulate legacy printed hotel QR on www.bitebend.in/menu/:slug hitting Express
+    const legacyRes = await requestWithHost(`/menu/${hotelSlug}`, "www.bitebend.in");
+    expect(legacyRes.status).toBe(302);
+    expect(legacyRes.location).toBe(`https://menu.bitebend.in/menu/${hotelSlug}`);
+
+    const legacyTableRes = await requestWithHost(`/menu/${hotelSlug}/table/4`, "www.bitebend.in");
+    expect(legacyTableRes.status).toBe(302);
+    expect(legacyTableRes.location).toBe(`https://menu.bitebend.in/menu/${hotelSlug}/table/4`);
+
+    // Exact /menu on www.bitebend.in is NOT redirected to menu.bitebend.in
+    const exactMenuRes = await requestWithHost("/menu", "www.bitebend.in");
+    expect(exactMenuRes.status).not.toBe(302);
   });
 });

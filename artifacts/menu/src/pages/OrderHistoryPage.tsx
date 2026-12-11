@@ -221,25 +221,36 @@ function normalizeOrdersPayload(
 export function resolveOrderMenuUrl(
   order: Pick<
     CustomerOrder,
-    "restaurantSlug" | "tableId" | "tableNumber" | "sessionStatus" | "orderMode" | "sessionType"
+    | "restaurantSlug"
+    | "restaurantBusinessType"
+    | "tableId"
+    | "tableNumber"
+    | "sessionStatus"
+    | "orderMode"
+    | "sessionType"
   >,
 ): string {
   const slug = order.restaurantSlug?.trim();
   if (!slug) return "/";
   const encodedSlug = encodeURIComponent(slug);
+  const isHotelOrder =
+    order.restaurantBusinessType === "hotel" ||
+    order.orderMode === "room_service" ||
+    order.sessionType === "room_service";
+  const basePrefix = isHotelOrder ? `/hotel/${encodedSlug}` : `/menu/${encodedSlug}`;
   if (order.sessionStatus === "active") {
     if (order.orderMode === "room_service" || order.sessionType === "room_service") {
-      return `/menu/${encodedSlug}?view=menu&mode=room_service`;
+      return `${basePrefix}?view=menu&mode=room_service`;
     }
     if (order.tableId && order.tableNumber) {
-      return `/menu/${encodedSlug}/table/${encodeURIComponent(String(order.tableId))}?view=menu&mode=dine_in`;
+      return `${basePrefix}/table/${encodeURIComponent(String(order.tableId))}?view=menu&mode=dine_in`;
     }
     if (!order.tableNumber) {
-      return `/menu/${encodedSlug}?view=menu&mode=take_away`;
+      return `${basePrefix}?view=menu&mode=take_away`;
     }
-    return `/menu/${encodedSlug}?view=menu&mode=dine_in`;
+    return `${basePrefix}?view=menu&mode=dine_in`;
   }
-  return `/menu/${encodedSlug}`;
+  return basePrefix;
 }
 
 interface ProofResult {
@@ -841,14 +852,15 @@ export default function OrderHistoryPage({ routeSection }: OrderHistoryPageProps
     const rid = sp.get("rid");
     const tid = sp.get("tid");
     const mode = sp.get("mode");
+    const btype = sp.get("btype");
     if (!rid) return null;
+    const isHotel = btype === "hotel" || mode === "room_service";
+    const basePrefix = isHotel ? `/hotel/${encodeURIComponent(rid)}` : `/menu/${encodeURIComponent(rid)}`;
     const q = new URLSearchParams();
     q.set("view", "menu");
     if (mode) q.set("mode", mode);
     const qs = `?${q.toString()}`;
-    return tid
-      ? `/menu/${encodeURIComponent(rid)}/table/${encodeURIComponent(tid)}${qs}`
-      : `/menu/${encodeURIComponent(rid)}${qs}`;
+    return tid ? `${basePrefix}/table/${encodeURIComponent(tid)}${qs}` : `${basePrefix}${qs}`;
     // historyTick keeps search reactive on popstate
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [location, historyTick]);

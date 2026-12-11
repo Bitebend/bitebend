@@ -26,7 +26,8 @@ export function RestaurantDiscoveryCard({
   isGpsMode = false,
 }: RestaurantDiscoveryCardProps) {
   const [, setLocation] = useLocation();
-  const menuPath = `/menu/${encodeURIComponent(restaurant.slug)}`;
+  const encodedSlug = encodeURIComponent(restaurant.slug);
+  const menuPath = restaurant.businessType === "hotel" ? `/hotel/${encodedSlug}` : `/menu/${encodedSlug}`;
 
   const formatDistance = (km: number | null): string | null => {
     if (km === null || km === undefined) return null;

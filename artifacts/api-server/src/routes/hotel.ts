@@ -35,17 +35,15 @@ import {
 const router = Router();
 
 function getCommonMenuUrl(slug: string): string {
-  if (process.env.SITE_URL) {
-    return `${process.env.SITE_URL.replace(/\/$/, "")}/menu/${slug}`;
+  const cleanSlug = encodeURIComponent(slug.toLowerCase());
+  const menuBase = process.env.MENU_URL?.trim().replace(/\/$/, "");
+  if (menuBase) {
+    return `${menuBase}/hotel/${cleanSlug}`;
   }
-  const customDomain = process.env.REPLIT_DOMAINS?.split(",")[0]?.trim();
-  if (customDomain) {
-    return `https://${customDomain}/menu/${slug}`;
+  if (process.env.REPLIT_DEV_DOMAIN?.trim()) {
+    return `https://${process.env.REPLIT_DEV_DOMAIN.trim()}/menu/hotel/${cleanSlug}`;
   }
-  if (process.env.REPLIT_DEV_DOMAIN) {
-    return `https://${process.env.REPLIT_DEV_DOMAIN}/menu/${slug}`;
-  }
-  return `https://menu.bitebend.in/${slug}`;
+  return `https://menu.bitebend.in/hotel/${cleanSlug}`;
 }
 
 function getPgCode(err: unknown): string | undefined {

@@ -429,4 +429,42 @@ describe("Phase 1: Hotel/Restaurant Registration & Backend Route Protection", ()
     expect(overviewDeniedAgain.status).toBe(403);
     expect(overviewDeniedAgain.body.code).toBe("HOTEL_MODE_REQUIRED");
   });
+
+  it("4. Blocks reserved route slugs (hotel, menu, scanner, my-orders, restaurant) during registration", async () => {
+    const cases: Array<{ name: string; businessType: "restaurant" | "hotel" }> = [
+      { name: "Hotel", businessType: "hotel" },
+      { name: "Menu", businessType: "restaurant" },
+      { name: "Scanner", businessType: "restaurant" },
+      { name: "My Orders", businessType: "hotel" },
+      { name: "Restaurant", businessType: "restaurant" },
+    ];
+
+    const { RESERVED_ROUTE_SLUGS } = await import("../routes/auth");
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i];
+      const regRes = await reqJson(baseUrl, "POST", "/api/auth/register", {
+        name: `Reserved Test ${i}`,
+        email: `reserved-${i}@bitebend.local`,
+        password: "password123",
+        restaurantName: c.name,
+        restaurantPhone: `987650100${i}`,
+        restaurantAddress: "10 Park Street",
+        restaurantCity: "Pune",
+        cuisineType: c.businessType === "restaurant" ? "indian" : undefined,
+        businessType: c.businessType,
+        termsAccepted: true,
+        privacyAccepted: true,
+      });
+      expect(regRes.status).toBe(201);
+      const rid = regRes.body.user.restaurantId;
+      const [row] = await db
+        .select({ slug: schema.restaurants.slug })
+        .from(schema.restaurants)
+        .where(eq(schema.restaurants.id, rid))
+        .limit(1);
+      expect(row?.slug).toBeTruthy();
+      expect(RESERVED_ROUTE_SLUGS.has(row!.slug)).toBe(false);
+    }
+  });
 });

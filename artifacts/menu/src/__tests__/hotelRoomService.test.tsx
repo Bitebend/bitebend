@@ -131,7 +131,7 @@ describe("Hotel Room Service Customer Frontend", () => {
       orderMode: "room_service",
       sessionType: "room_service",
     });
-    expect(returnUrl).toBe("/menu/grand-horizon?view=menu&mode=room_service");
+    expect(returnUrl).toBe("/hotel/grand-horizon?view=menu&mode=room_service");
     expect(returnUrl).not.toContain("201");
   });
 
