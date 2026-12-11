@@ -458,7 +458,17 @@ const listMenuItems: RequestHandler = async (req, res) => {
 const createMenuItem: RequestHandler = async (req, res) => {
   const user = req.user!;
   if (!user.restaurantId) { res.status(400).json({ error: "No restaurant" }); return; }
-  const { categoryId, name, description, price, imageUrl, isVeg, displayOrder } = req.body as {
+  const {
+    categoryId,
+    name,
+    description,
+    price,
+    imageUrl,
+    isVeg,
+    displayOrder,
+    availableForRoomService,
+    availableForDineIn,
+  } = req.body as {
     categoryId: number;
     name: string;
     description?: string | null;
@@ -466,28 +476,55 @@ const createMenuItem: RequestHandler = async (req, res) => {
     imageUrl?: string | null;
     isVeg?: boolean;
     displayOrder?: number;
+    availableForRoomService?: unknown;
+    availableForDineIn?: unknown;
   };
   if (!categoryId || !name || price === undefined) {
     res.status(400).json({ error: "categoryId, name, price required" });
     return;
   }
+  if (availableForRoomService !== undefined && typeof availableForRoomService !== "boolean") {
+    res.status(400).json({ error: "availableForRoomService must be a boolean" });
+    return;
+  }
+  if (availableForDineIn !== undefined && typeof availableForDineIn !== "boolean") {
+    res.status(400).json({ error: "availableForDineIn must be a boolean" });
+    return;
+  }
+  const parsedCategoryId = Number(categoryId);
+  const [cat] = await db
+    .select({ id: menuCategories.id })
+    .from(menuCategories)
+    .where(and(eq(menuCategories.id, parsedCategoryId), eq(menuCategories.restaurantId, user.restaurantId)))
+    .limit(1);
+  if (!cat) {
+    res.status(400).json({ error: "Invalid categoryId for this property" });
+    return;
+  }
+
   const [item] = await db.insert(menuItems).values({
     restaurantId: user.restaurantId,
-    categoryId,
-    name,
+    categoryId: parsedCategoryId,
+    name: String(name).trim(),
     description: description ?? null,
-    price,
+    price: Number(price),
     imageUrl: imageUrl ?? null,
     isVeg: isVeg ?? true,
     displayOrder: displayOrder ?? 0,
+    availableForRoomService: availableForRoomService === undefined ? true : availableForRoomService,
+    availableForDineIn: availableForDineIn === undefined ? true : availableForDineIn,
   }).returning();
   res.status(201).json(item);
 };
 
 const updateMenuItem: RequestHandler = async (req, res) => {
   const user = req.user!;
+  if (!user.restaurantId) { res.status(404).json({ error: "No restaurant" }); return; }
   const itemId = parseInt(String(req.params.itemId));
-  const updates = req.body as Partial<{
+  if (isNaN(itemId)) { res.status(400).json({ error: "Invalid item ID" }); return; }
+
+  const body = req.body as Record<string, unknown>;
+  const updates: Partial<{
     categoryId: number;
     name: string;
     description: string | null;
@@ -496,11 +533,85 @@ const updateMenuItem: RequestHandler = async (req, res) => {
     isAvailable: boolean;
     isVeg: boolean;
     displayOrder: number;
-  }>;
+    availableForRoomService: boolean;
+    availableForDineIn: boolean;
+  }> = {};
+
+  if (body.categoryId !== undefined) {
+    const nextCatId = Number(body.categoryId);
+    if (!Number.isInteger(nextCatId) || nextCatId <= 0) {
+      res.status(400).json({ error: "Invalid categoryId" });
+      return;
+    }
+    const [cat] = await db
+      .select({ id: menuCategories.id })
+      .from(menuCategories)
+      .where(and(eq(menuCategories.id, nextCatId), eq(menuCategories.restaurantId, user.restaurantId)))
+      .limit(1);
+    if (!cat) {
+      res.status(400).json({ error: "Invalid categoryId for this property" });
+      return;
+    }
+    updates.categoryId = nextCatId;
+  }
+  if (body.name !== undefined) {
+    if (typeof body.name !== "string" || !body.name.trim()) {
+      res.status(400).json({ error: "Item name cannot be empty" });
+      return;
+    }
+    updates.name = body.name.trim();
+  }
+  if (body.description !== undefined) {
+    updates.description = typeof body.description === "string" ? body.description.trim() || null : null;
+  }
+  if (body.price !== undefined) {
+    const numPrice = Number(body.price);
+    if (!Number.isFinite(numPrice) || numPrice < 0) {
+      res.status(400).json({ error: "price must be a non-negative number" });
+      return;
+    }
+    updates.price = numPrice;
+  }
+  if (body.imageUrl !== undefined) {
+    updates.imageUrl = typeof body.imageUrl === "string" ? body.imageUrl.trim() || null : null;
+  }
+  if (body.isAvailable !== undefined) {
+    if (typeof body.isAvailable !== "boolean") { res.status(400).json({ error: "isAvailable must be a boolean" }); return; }
+    updates.isAvailable = body.isAvailable;
+  }
+  if (body.isVeg !== undefined) {
+    if (typeof body.isVeg !== "boolean") { res.status(400).json({ error: "isVeg must be a boolean" }); return; }
+    updates.isVeg = body.isVeg;
+  }
+  if (body.displayOrder !== undefined) {
+    const ord = Number(body.displayOrder);
+    if (!Number.isInteger(ord)) { res.status(400).json({ error: "displayOrder must be an integer" }); return; }
+    updates.displayOrder = ord;
+  }
+  if (body.availableForRoomService !== undefined) {
+    if (typeof body.availableForRoomService !== "boolean") {
+      res.status(400).json({ error: "availableForRoomService must be a boolean" });
+      return;
+    }
+    updates.availableForRoomService = body.availableForRoomService;
+  }
+  if (body.availableForDineIn !== undefined) {
+    if (typeof body.availableForDineIn !== "boolean") {
+      res.status(400).json({ error: "availableForDineIn must be a boolean" });
+      return;
+    }
+    updates.availableForDineIn = body.availableForDineIn;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    res.status(400).json({ error: "No valid menu item fields provided" });
+    return;
+  }
+
   const [item] = await db
     .update(menuItems)
     .set(updates)
-    .where(and(eq(menuItems.id, itemId), eq(menuItems.restaurantId, user.restaurantId!)))
+    .where(and(eq(menuItems.id, itemId), eq(menuItems.restaurantId, user.restaurantId)))
     .returning();
   if (!item) { res.status(404).json({ error: "Item not found" }); return; }
   res.json(item);
@@ -534,6 +645,87 @@ const deleteMenuItem: RequestHandler = async (req, res) => {
 
 // ─── Tables ───────────────────────────────────────────────────────────────────
 
+async function getOpenDineInOccupiedTableIds(
+  txOrDb: Pick<typeof db, "select">,
+  restaurantId: number,
+  tbls: Array<{ id: number; tableNumber: string; area: string | null }>,
+): Promise<Set<number>> {
+  const occupiedIds = new Set<number>();
+  if (tbls.length === 0) return occupiedIds;
+
+  const openSessions = await txOrDb
+    .select({ id: tableSessions.id, tableNumber: tableSessions.tableNumber })
+    .from(tableSessions)
+    .where(
+      and(
+        eq(tableSessions.restaurantId, restaurantId),
+        eq(tableSessions.sessionType, "dine_in"),
+        inArray(tableSessions.status, ["active", "awaiting_payment", "awaiting_verification"]),
+      ),
+    );
+  if (openSessions.length === 0) return occupiedIds;
+
+  const openSessionIds = openSessions.map((s) => s.id);
+  const orderRows = await txOrDb
+    .select({ sessionId: orders.sessionId, tableId: orders.tableId })
+    .from(orders)
+    .where(
+      and(
+        inArray(orders.sessionId, openSessionIds),
+        isNotNull(orders.tableId),
+        ne(orders.status, "cancelled"),
+      ),
+    );
+
+  const sessionsWithTableId = new Set<number>();
+  for (const row of orderRows) {
+    if (row.tableId !== null) occupiedIds.add(row.tableId);
+    if (row.sessionId !== null) sessionsWithTableId.add(row.sessionId);
+  }
+
+  const parseKey = (raw: string): { key: string; hasArea: boolean } | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const mid = trimmed.lastIndexOf("·");
+    const sep = mid !== -1 ? mid : trimmed.lastIndexOf(".");
+    if (sep !== -1) {
+      const a = trimmed.slice(0, sep).trim().toLowerCase();
+      const t = trimmed.slice(sep + 1).trim().toLowerCase();
+      if (a && t) return { key: `${a}::${t}`, hasArea: true };
+      const fb = (a || t).toLowerCase();
+      return fb ? { key: fb, hasArea: false } : null;
+    }
+    return { key: trimmed.toLowerCase(), hasArea: false };
+  };
+
+  const qualifiedKeys = new Set<string>();
+  const bareKeys = new Set<string>();
+  for (const sess of openSessions) {
+    if (!sess.tableNumber) continue;
+    const parsed = parseKey(sess.tableNumber);
+    if (!parsed) continue;
+    if (parsed.hasArea) qualifiedKeys.add(parsed.key);
+    else if (!sessionsWithTableId.has(sess.id)) bareKeys.add(parsed.key);
+  }
+
+  const numberCounts = new Map<string, number>();
+  for (const t of tbls) {
+    const k = t.tableNumber.trim().toLowerCase();
+    numberCounts.set(k, (numberCounts.get(k) ?? 0) + 1);
+  }
+
+  for (const t of tbls) {
+    const tn = t.tableNumber.trim().toLowerCase();
+    const ar = t.area?.trim().toLowerCase() ?? "";
+    const qk = ar ? `${ar}::${tn}` : tn;
+    const bareMatch = bareKeys.has(tn) && (!ar || numberCounts.get(tn) === 1);
+    if ((ar ? qualifiedKeys.has(qk) : bareKeys.has(tn)) || bareMatch) {
+      occupiedIds.add(t.id);
+    }
+  }
+  return occupiedIds;
+}
+
 const listTables: RequestHandler = async (req, res) => {
   const user = req.user!;
   if (!user.restaurantId) { res.json([]); return; }
@@ -541,37 +733,308 @@ const listTables: RequestHandler = async (req, res) => {
     .select()
     .from(restaurantTables)
     .where(eq(restaurantTables.restaurantId, user.restaurantId))
-    .orderBy(restaurantTables.tableNumber);
-  res.json(tbls);
+    .orderBy(asc(restaurantTables.area), asc(restaurantTables.tableNumber), asc(restaurantTables.id));
+  const liveOccupied = await getOpenDineInOccupiedTableIds(db, user.restaurantId, tbls);
+  res.json(
+    tbls.map((t) => ({
+      ...t,
+      isOccupied: Boolean(t.isOccupied) || liveOccupied.has(t.id),
+    })),
+  );
 };
 
 const createTable: RequestHandler = async (req, res) => {
   const user = req.user!;
   if (!user.restaurantId) { res.status(400).json({ error: "No restaurant" }); return; }
-  const { tableNumber, area } = req.body as { tableNumber: string; area?: string };
-  if (!tableNumber) { res.status(400).json({ error: "tableNumber required" }); return; }
+  const { tableNumber: rawTableNumber, area: rawArea, isActive: rawIsActive } = req.body as {
+    tableNumber?: unknown;
+    area?: unknown;
+    isActive?: unknown;
+  };
+  const tableNumber = typeof rawTableNumber === "string" ? rawTableNumber.trim() : "";
+  if (!tableNumber || tableNumber.length > 40) {
+    res.status(400).json({ error: "tableNumber is required (max 40 characters)" });
+    return;
+  }
+  const area = typeof rawArea === "string" ? rawArea.trim() || null : null;
+  if (area && area.length > 60) {
+    res.status(400).json({ error: "area cannot exceed 60 characters" });
+    return;
+  }
+  if (rawIsActive !== undefined && typeof rawIsActive !== "boolean") {
+    res.status(400).json({ error: "isActive must be a boolean" });
+    return;
+  }
+  const isActive = rawIsActive === undefined ? true : rawIsActive;
 
-  const slug = await getRestaurantSlug(user.restaurantId);
+  const outcome = await db.transaction(async (tx) => {
+    const [rest] = await tx
+      .select({ id: restaurants.id, slug: restaurants.slug, businessType: restaurants.businessType, seatingLabel: restaurants.seatingLabel })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .limit(1)
+      .for("update");
+    if (!rest) return { ok: false as const, status: 404, error: "Restaurant not found" };
 
-  const [tbl] = await db.insert(restaurantTables).values({
-    restaurantId: user.restaurantId,
-    tableNumber,
-    area: area?.trim() || null,
-  }).returning();
+    const existing = await tx
+      .select({ id: restaurantTables.id, tableNumber: restaurantTables.tableNumber, area: restaurantTables.area })
+      .from(restaurantTables)
+      .where(eq(restaurantTables.restaurantId, user.restaurantId!));
 
-  const qrUrl = getQrUrl(slug, tbl.id);
-  const qrDataUrl = await QRCode.toDataURL(qrUrl, { width: 600, margin: 4, errorCorrectionLevel: "H" });
+    const targetAreaKey = (area ?? "").toLowerCase();
+    const targetNumKey = tableNumber.toLowerCase();
+    const duplicate = existing.some(
+      (t) => (t.area?.trim().toLowerCase() ?? "") === targetAreaKey && t.tableNumber.trim().toLowerCase() === targetNumKey,
+    );
+    if (duplicate) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "TABLE_ALREADY_EXISTS",
+        error: area ? `Table "${tableNumber}" already exists in area "${area}".` : `Table "${tableNumber}" already exists.`,
+      };
+    }
 
-  const [updated] = await db.update(restaurantTables).set({ qrCodeUrl: qrDataUrl }).where(eq(restaurantTables.id, tbl.id)).returning();
-  res.status(201).json(updated);
+    if (rest.businessType === "hotel" && rest.seatingLabel === null) {
+      await tx.update(restaurants).set({ seatingLabel: "Table" }).where(eq(restaurants.id, rest.id));
+    }
+
+    const [tbl] = await tx
+      .insert(restaurantTables)
+      .values({
+        restaurantId: user.restaurantId!,
+        tableNumber,
+        area,
+        isActive,
+      })
+      .returning();
+
+    const slug = (rest.slug ?? String(rest.id)).toLowerCase();
+    const qrUrl = getQrUrl(slug, tbl.id);
+    const qrDataUrl = await QRCode.toDataURL(qrUrl, { width: 600, margin: 4, errorCorrectionLevel: "H" });
+    const [updated] = await tx
+      .update(restaurantTables)
+      .set({ qrCodeUrl: qrDataUrl })
+      .where(eq(restaurantTables.id, tbl.id))
+      .returning();
+    return { ok: true as const, data: updated };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) });
+    return;
+  }
+  res.status(201).json(outcome.data);
+};
+
+const updateTable: RequestHandler = async (req, res) => {
+  const user = req.user!;
+  if (!user.restaurantId) { res.status(404).json({ error: "No restaurant" }); return; }
+  const tableId = parseInt(String(req.params.tableId));
+  if (isNaN(tableId)) { res.status(400).json({ error: "Invalid table ID" }); return; }
+
+  const body = req.body as { tableNumber?: unknown; area?: unknown; isActive?: unknown };
+  if (body.tableNumber !== undefined && (typeof body.tableNumber !== "string" || !body.tableNumber.trim() || body.tableNumber.trim().length > 40)) {
+    res.status(400).json({ error: "tableNumber must be 1–40 characters" });
+    return;
+  }
+  if (body.area !== undefined && body.area !== null && (typeof body.area !== "string" || body.area.trim().length > 60)) {
+    res.status(400).json({ error: "area cannot exceed 60 characters" });
+    return;
+  }
+  if (body.isActive !== undefined && typeof body.isActive !== "boolean") {
+    res.status(400).json({ error: "isActive must be a boolean" });
+    return;
+  }
+
+  const outcome = await db.transaction(async (tx) => {
+    await tx
+      .select({ id: restaurants.id })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .for("update");
+
+    const allTables = await tx
+      .select()
+      .from(restaurantTables)
+      .where(eq(restaurantTables.restaurantId, user.restaurantId!));
+
+    const current = allTables.find((t) => t.id === tableId);
+    if (!current) return { ok: false as const, status: 404, error: "Table not found" };
+
+    const nextTableNumber = body.tableNumber !== undefined ? (body.tableNumber as string).trim() : current.tableNumber;
+    const nextArea =
+      body.area !== undefined
+        ? (typeof body.area === "string" ? body.area.trim() || null : null)
+        : current.area;
+    const nextIsActive = body.isActive !== undefined ? (body.isActive as boolean) : current.isActive;
+
+    const occupiedIds = await getOpenDineInOccupiedTableIds(tx, user.restaurantId!, allTables);
+    const isModifyingOccupiedTable =
+      occupiedIds.has(current.id) &&
+      (!nextIsActive || nextTableNumber !== current.tableNumber || (nextArea ?? null) !== (current.area ?? null));
+    if (isModifyingOccupiedTable) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "TABLE_IN_USE",
+        error: "Cannot edit or disable this table while it has an active dine-in session.",
+      };
+    }
+
+    const nextAreaKey = (nextArea ?? "").toLowerCase();
+    const nextNumKey = nextTableNumber.toLowerCase();
+    const dup = allTables.some(
+      (t) => t.id !== tableId && (t.area?.trim().toLowerCase() ?? "") === nextAreaKey && t.tableNumber.trim().toLowerCase() === nextNumKey,
+    );
+    if (dup) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "TABLE_ALREADY_EXISTS",
+        error: nextArea
+          ? `Table "${nextTableNumber}" already exists in area "${nextArea}".`
+          : `Table "${nextTableNumber}" already exists.`,
+      };
+    }
+
+    const [updated] = await tx
+      .update(restaurantTables)
+      .set({
+        tableNumber: nextTableNumber,
+        area: nextArea,
+        isActive: nextIsActive,
+      })
+      .where(and(eq(restaurantTables.id, tableId), eq(restaurantTables.restaurantId, user.restaurantId!)))
+      .returning();
+
+    return {
+      ok: true as const,
+      data: { ...updated, isOccupied: Boolean(updated.isOccupied) || occupiedIds.has(updated.id) },
+    };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) });
+    return;
+  }
+  res.json(outcome.data);
+};
+
+const renameTableArea: RequestHandler = async (req, res) => {
+  const user = req.user!;
+  if (!user.restaurantId) { res.status(404).json({ error: "No restaurant" }); return; }
+
+  const { fromArea: rawFrom, toArea: rawTo } = req.body as { fromArea?: unknown; toArea?: unknown };
+  const fromArea = typeof rawFrom === "string" ? rawFrom.trim() : "";
+  const toArea = typeof rawTo === "string" ? rawTo.trim() : "";
+  if (!fromArea || !toArea || toArea.length > 60) {
+    res.status(400).json({ error: "Valid fromArea and toArea (1–60 characters) are required." });
+    return;
+  }
+
+  const outcome = await db.transaction(async (tx) => {
+    await tx
+      .select({ id: restaurants.id })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .for("update");
+
+    const allTables = await tx
+      .select()
+      .from(restaurantTables)
+      .where(eq(restaurantTables.restaurantId, user.restaurantId!));
+
+    const fromKey = fromArea.toLowerCase();
+    const toKey = toArea.toLowerCase();
+    const matching = allTables.filter((t) => (t.area?.trim().toLowerCase() ?? "") === fromKey);
+    if (matching.length === 0) {
+      return { ok: false as const, status: 404, error: `Dining area "${fromArea}" was not found.` };
+    }
+
+    const occupiedIds = await getOpenDineInOccupiedTableIds(tx, user.restaurantId!, allTables);
+    if (matching.some((t) => occupiedIds.has(t.id))) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "AREA_IN_USE",
+        error: "Cannot rename this dining area while one of its tables has an active dine-in session.",
+      };
+    }
+
+    if (fromKey !== toKey) {
+      const targetNumbers = new Set(
+        allTables
+          .filter((t) => (t.area?.trim().toLowerCase() ?? "") === toKey)
+          .map((t) => t.tableNumber.trim().toLowerCase()),
+      );
+      const conflict = matching.find((t) => targetNumbers.has(t.tableNumber.trim().toLowerCase()));
+      if (conflict) {
+        return {
+          ok: false as const,
+          status: 409,
+          code: "TABLE_ALREADY_EXISTS",
+          error: `Table "${conflict.tableNumber}" already exists in "${toArea}".`,
+        };
+      }
+    }
+
+    const idsToUpdate = matching.map((t) => t.id);
+    await tx
+      .update(restaurantTables)
+      .set({ area: toArea })
+      .where(and(eq(restaurantTables.restaurantId, user.restaurantId!), inArray(restaurantTables.id, idsToUpdate)));
+
+    return { ok: true as const, updatedCount: idsToUpdate.length, fromArea, toArea };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) });
+    return;
+  }
+  res.json(outcome);
 };
 
 const deleteTable: RequestHandler = async (req, res) => {
   const user = req.user!;
+  if (!user.restaurantId) { res.status(404).json({ error: "No restaurant" }); return; }
   const tableId = parseInt(String(req.params.tableId));
-  await db
-    .delete(restaurantTables)
-    .where(and(eq(restaurantTables.id, tableId), eq(restaurantTables.restaurantId, user.restaurantId!)));
+  if (isNaN(tableId)) { res.status(400).json({ error: "Invalid table ID" }); return; }
+
+  const outcome = await db.transaction(async (tx) => {
+    await tx
+      .select({ id: restaurants.id })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .for("update");
+
+    const allTables = await tx
+      .select()
+      .from(restaurantTables)
+      .where(eq(restaurantTables.restaurantId, user.restaurantId!));
+    const current = allTables.find((t) => t.id === tableId);
+    if (!current) return { ok: false as const, status: 404, error: "Table not found" };
+
+    const occupiedIds = await getOpenDineInOccupiedTableIds(tx, user.restaurantId!, allTables);
+    if (occupiedIds.has(tableId)) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "TABLE_IN_USE",
+        error: "Cannot delete a table while it has an active dine-in session.",
+      };
+    }
+
+    await tx
+      .delete(restaurantTables)
+      .where(and(eq(restaurantTables.id, tableId), eq(restaurantTables.restaurantId, user.restaurantId!)));
+    return { ok: true as const };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) });
+    return;
+  }
   res.status(204).send();
 };
 
@@ -4075,6 +4538,8 @@ router.delete("/owner/menu-items/:itemId", requireOwner, deleteMenuItem);
 
 router.get("/owner/tables", requireOwner, listTables);
 router.post("/owner/tables", requireOwner, createTable);
+router.patch("/owner/tables/areas/rename", requireOwner, renameTableArea);
+router.patch("/owner/tables/:tableId", requireOwner, updateTable);
 router.delete("/owner/tables/:tableId", requireOwner, deleteTable);
 router.post("/owner/tables/:tableId/qr", requireOwner, regenerateQr);
 

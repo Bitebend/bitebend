@@ -1,13 +1,16 @@
 import { Router, type NextFunction, type Request, type RequestHandler, type Response } from "express";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
 import {
   db,
+  hotelAmenityRequests,
+  hotelComplimentaryAmenities,
   hotelFloors,
   hotelRooms,
   hotelStayActivityLogs,
   hotelStaySessions,
   orders,
   restaurants,
+  restaurantStaff,
   restaurantTables,
   sessionBills,
   tableSessions,
@@ -393,31 +396,77 @@ router.patch("/owner/hotel/floors/:floorId", requireOwner, requireHotelBusiness,
   }
 
   try {
-    const [updated] = await db
-      .update(hotelFloors)
-      .set(updates)
-      .where(and(eq(hotelFloors.id, floorId), eq(hotelFloors.restaurantId, user.restaurantId)))
-      .returning();
+    const outcome = await db.transaction(async (tx) => {
+      const [existingFloor] = await tx
+        .select({ id: hotelFloors.id })
+        .from(hotelFloors)
+        .where(and(eq(hotelFloors.id, floorId), eq(hotelFloors.restaurantId, user.restaurantId!)))
+        .limit(1)
+        .for("update");
 
-    if (!updated) {
-      res.status(404).json({ error: "Floor not found" });
+      if (!existingFloor) {
+        return { ok: false as const, status: 404, error: "Floor not found" };
+      }
+
+      if (updates.isActive === false) {
+        const [activeStay] = await tx
+          .select({ id: hotelStaySessions.id })
+          .from(hotelStaySessions)
+          .innerJoin(hotelRooms, eq(hotelRooms.id, hotelStaySessions.roomId))
+          .where(
+            and(
+              eq(hotelStaySessions.restaurantId, user.restaurantId!),
+              eq(hotelStaySessions.status, "active"),
+              or(eq(hotelRooms.floorId, floorId), eq(hotelStaySessions.floorId, floorId)),
+            ),
+          )
+          .limit(1);
+
+        if (activeStay) {
+          return {
+            ok: false as const,
+            status: 409,
+            code: "FLOOR_HAS_ACTIVE_STAYS",
+            error: "Cannot deactivate a floor that has rooms with active checked-in guest stays.",
+          };
+        }
+      }
+
+      const [updated] = await tx
+        .update(hotelFloors)
+        .set(updates)
+        .where(and(eq(hotelFloors.id, floorId), eq(hotelFloors.restaurantId, user.restaurantId!)))
+        .returning();
+
+      if (!updated) {
+        return { ok: false as const, status: 404, error: "Floor not found" };
+      }
+
+      if (typeof updates.name === "string") {
+        await tx
+          .update(hotelStaySessions)
+          .set({ floorNameSnapshot: updates.name, updatedAt: new Date() })
+          .where(
+            and(
+              eq(hotelStaySessions.restaurantId, user.restaurantId!),
+              eq(hotelStaySessions.floorId, floorId),
+              eq(hotelStaySessions.status, "active"),
+            ),
+          );
+      }
+
+      return { ok: true as const, updated };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({
+        error: outcome.error,
+        ...("code" in outcome && outcome.code ? { code: outcome.code } : {}),
+      });
       return;
     }
 
-    if (typeof updates.name === "string") {
-      await db
-        .update(hotelStaySessions)
-        .set({ floorNameSnapshot: updates.name, updatedAt: new Date() })
-        .where(
-          and(
-            eq(hotelStaySessions.restaurantId, user.restaurantId),
-            eq(hotelStaySessions.floorId, floorId),
-            eq(hotelStaySessions.status, "active"),
-          ),
-        );
-    }
-
-    res.json(updated);
+    res.json(outcome.updated);
   } catch (err) {
     if (getPgCode(err) === "23505") {
       res.status(409).json({ error: "A floor with this name already exists.", code: "FLOOR_NAME_EXISTS" });
@@ -1169,6 +1218,22 @@ router.patch("/owner/hotel/stays/:stayId/reassign-room", requireOwner, requireHo
           ),
         );
 
+      await tx
+        .update(hotelAmenityRequests)
+        .set({
+          roomId: targetRoom.id,
+          floorId: targetRoom.floorId,
+          roomNumberSnapshot: targetRoom.roomNumber,
+          floorNameSnapshot: newFloorName,
+        })
+        .where(
+          and(
+            eq(hotelAmenityRequests.restaurantId, user.restaurantId!),
+            eq(hotelAmenityRequests.hotelStaySessionId, stay.id),
+            inArray(hotelAmenityRequests.status, ["pending", "processing"]),
+          ),
+        );
+
       await recordHotelStayLog(tx, {
         restaurantId: user.restaurantId!,
         staySessionId: stay.id,
@@ -1580,6 +1645,411 @@ router.get("/owner/hotel/analytics", requireOwner, requireHotelBusiness, async (
   });
 
   res.json(analytics);
+});
+
+// ── Complimentary Hotel Amenities CRUD & Request Queue (strictly non-billable) ─
+function sanitizeAmenityImageUrl(raw: unknown): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 500) return undefined;
+  if (/^\/api\/images\/[0-9a-f-]+$/i.test(trimmed) || /^https?:\/\/.+/i.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+const VALID_AMENITY_REQUEST_STATUSES = ["pending", "processing", "delivered", "cancelled"] as const;
+type AmenityRequestStatus = (typeof VALID_AMENITY_REQUEST_STATUSES)[number];
+
+router.get("/owner/hotel/amenities", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const rows = await db
+    .select()
+    .from(hotelComplimentaryAmenities)
+    .where(eq(hotelComplimentaryAmenities.restaurantId, user.restaurantId))
+    .orderBy(
+      asc(hotelComplimentaryAmenities.displayOrder),
+      asc(hotelComplimentaryAmenities.name),
+      asc(hotelComplimentaryAmenities.id),
+    );
+
+  res.json(
+    rows.map((r) => ({
+      id: r.id,
+      restaurantId: r.restaurantId,
+      name: r.name,
+      description: r.description ?? null,
+      imageUrl: r.imageUrl ?? null,
+      maxQuantity: r.maxQuantity,
+      isActive: r.isActive,
+      displayOrder: r.displayOrder,
+      createdAt: r.createdAt.toISOString(),
+      updatedAt: r.updatedAt.toISOString(),
+    })),
+  );
+});
+
+router.post("/owner/hotel/amenities", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const body = req.body as {
+    name?: unknown;
+    description?: unknown;
+    imageUrl?: unknown;
+    maxQuantity?: unknown;
+    isActive?: unknown;
+    displayOrder?: unknown;
+  };
+
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  if (!name || name.length > 80) {
+    res.status(400).json({ error: "Amenity name is required (1–80 characters)." });
+    return;
+  }
+
+  const description =
+    body.description === undefined || body.description === null
+      ? null
+      : typeof body.description === "string"
+        ? body.description.trim().slice(0, 300) || null
+        : null;
+
+  const imageUrl = sanitizeAmenityImageUrl(body.imageUrl);
+  if (body.imageUrl !== undefined && body.imageUrl !== null && imageUrl === undefined) {
+    res.status(400).json({ error: "Invalid amenity imageUrl." });
+    return;
+  }
+
+  const maxQuantity = body.maxQuantity === undefined ? 2 : Number(body.maxQuantity);
+  if (!Number.isInteger(maxQuantity) || maxQuantity < 1 || maxQuantity > 20) {
+    res.status(400).json({ error: "maxQuantity must be an integer between 1 and 20." });
+    return;
+  }
+
+  if (body.isActive !== undefined && typeof body.isActive !== "boolean") {
+    res.status(400).json({ error: "isActive must be a boolean." });
+    return;
+  }
+  const isActive = body.isActive === undefined ? true : body.isActive;
+
+  const displayOrder = body.displayOrder === undefined ? 0 : Number(body.displayOrder);
+  if (!Number.isInteger(displayOrder)) {
+    res.status(400).json({ error: "displayOrder must be an integer." });
+    return;
+  }
+
+  const [created] = await db
+    .insert(hotelComplimentaryAmenities)
+    .values({
+      restaurantId: user.restaurantId,
+      name,
+      description,
+      imageUrl: imageUrl ?? null,
+      maxQuantity,
+      isActive,
+      displayOrder,
+    })
+    .returning();
+
+  res.status(201).json({
+    id: created.id,
+    restaurantId: created.restaurantId,
+    name: created.name,
+    description: created.description ?? null,
+    imageUrl: created.imageUrl ?? null,
+    maxQuantity: created.maxQuantity,
+    isActive: created.isActive,
+    displayOrder: created.displayOrder,
+    createdAt: created.createdAt.toISOString(),
+    updatedAt: created.updatedAt.toISOString(),
+  });
+});
+
+router.patch("/owner/hotel/amenities/:amenityId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const amenityId = parseInt(String(req.params.amenityId));
+  if (isNaN(amenityId)) {
+    res.status(400).json({ error: "Invalid amenity ID" });
+    return;
+  }
+
+  const body = req.body as {
+    name?: unknown;
+    description?: unknown;
+    imageUrl?: unknown;
+    maxQuantity?: unknown;
+    isActive?: unknown;
+    displayOrder?: unknown;
+  };
+
+  const updates: Record<string, unknown> = { updatedAt: new Date() };
+  if (body.name !== undefined) {
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name || name.length > 80) {
+      res.status(400).json({ error: "Amenity name must be 1–80 characters." });
+      return;
+    }
+    updates.name = name;
+  }
+  if (body.description !== undefined) {
+    updates.description =
+      typeof body.description === "string" ? body.description.trim().slice(0, 300) || null : null;
+  }
+  if (body.imageUrl !== undefined) {
+    const img = sanitizeAmenityImageUrl(body.imageUrl);
+    if (img === undefined) {
+      res.status(400).json({ error: "Invalid amenity imageUrl." });
+      return;
+    }
+    updates.imageUrl = img;
+  }
+  if (body.maxQuantity !== undefined) {
+    const mq = Number(body.maxQuantity);
+    if (!Number.isInteger(mq) || mq < 1 || mq > 20) {
+      res.status(400).json({ error: "maxQuantity must be an integer between 1 and 20." });
+      return;
+    }
+    updates.maxQuantity = mq;
+  }
+  if (body.isActive !== undefined) {
+    if (typeof body.isActive !== "boolean") {
+      res.status(400).json({ error: "isActive must be a boolean." });
+      return;
+    }
+    updates.isActive = body.isActive;
+  }
+  if (body.displayOrder !== undefined) {
+    const ord = Number(body.displayOrder);
+    if (!Number.isInteger(ord)) {
+      res.status(400).json({ error: "displayOrder must be an integer." });
+      return;
+    }
+    updates.displayOrder = ord;
+  }
+
+  const [updated] = await db
+    .update(hotelComplimentaryAmenities)
+    .set(updates)
+    .where(
+      and(
+        eq(hotelComplimentaryAmenities.id, amenityId),
+        eq(hotelComplimentaryAmenities.restaurantId, user.restaurantId),
+      ),
+    )
+    .returning();
+
+  if (!updated) {
+    res.status(404).json({ error: "Complimentary amenity not found." });
+    return;
+  }
+
+  res.json({
+    id: updated.id,
+    restaurantId: updated.restaurantId,
+    name: updated.name,
+    description: updated.description ?? null,
+    imageUrl: updated.imageUrl ?? null,
+    maxQuantity: updated.maxQuantity,
+    isActive: updated.isActive,
+    displayOrder: updated.displayOrder,
+    createdAt: updated.createdAt.toISOString(),
+    updatedAt: updated.updatedAt.toISOString(),
+  });
+});
+
+router.delete("/owner/hotel/amenities/:amenityId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const amenityId = parseInt(String(req.params.amenityId));
+  if (isNaN(amenityId)) {
+    res.status(400).json({ error: "Invalid amenity ID" });
+    return;
+  }
+
+  const [existingReq] = await db
+    .select({ id: hotelAmenityRequests.id })
+    .from(hotelAmenityRequests)
+    .where(
+      and(
+        eq(hotelAmenityRequests.restaurantId, user.restaurantId),
+        eq(hotelAmenityRequests.amenityId, amenityId),
+      ),
+    )
+    .limit(1);
+
+  if (existingReq) {
+    res.status(409).json({
+      error: "This amenity has existing guest request history. Deactivate it instead of deleting.",
+      code: "AMENITY_HAS_REQUESTS",
+    });
+    return;
+  }
+
+  const [deleted] = await db
+    .delete(hotelComplimentaryAmenities)
+    .where(
+      and(
+        eq(hotelComplimentaryAmenities.id, amenityId),
+        eq(hotelComplimentaryAmenities.restaurantId, user.restaurantId),
+      ),
+    )
+    .returning();
+
+  if (!deleted) {
+    res.status(404).json({ error: "Complimentary amenity not found." });
+    return;
+  }
+
+  res.json({ ok: true, id: deleted.id });
+});
+
+router.get("/owner/hotel/amenity-requests", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+
+  const statusParam = typeof req.query.status === "string" ? req.query.status : "all";
+  const parsedStayId = typeof req.query.staySessionId === "string" ? parseInt(req.query.staySessionId) : NaN;
+  const parsedRoomId = typeof req.query.roomId === "string" ? parseInt(req.query.roomId) : NaN;
+
+  const rows = await db
+    .select({
+      id: hotelAmenityRequests.id,
+      restaurantId: hotelAmenityRequests.restaurantId,
+      hotelStaySessionId: hotelAmenityRequests.hotelStaySessionId,
+      roomId: hotelAmenityRequests.roomId,
+      floorId: hotelAmenityRequests.floorId,
+      roomNumber: hotelAmenityRequests.roomNumberSnapshot,
+      floorName: hotelAmenityRequests.floorNameSnapshot,
+      customerName: hotelAmenityRequests.customerName,
+      customerPhone: hotelAmenityRequests.customerPhone,
+      amenityId: hotelAmenityRequests.amenityId,
+      amenityName: hotelAmenityRequests.amenityNameSnapshot,
+      quantity: hotelAmenityRequests.quantity,
+      status: hotelAmenityRequests.status,
+      notes: hotelAmenityRequests.notes,
+      handledByStaffId: hotelAmenityRequests.handledByStaffId,
+      handledByStaffName: restaurantStaff.name,
+      handledByUserId: hotelAmenityRequests.handledByUserId,
+      requestedAt: hotelAmenityRequests.requestedAt,
+      updatedAt: hotelAmenityRequests.updatedAt,
+    })
+    .from(hotelAmenityRequests)
+    .leftJoin(restaurantStaff, eq(restaurantStaff.id, hotelAmenityRequests.handledByStaffId))
+    .where(
+      and(
+        eq(hotelAmenityRequests.restaurantId, user.restaurantId),
+        statusParam !== "all" && (VALID_AMENITY_REQUEST_STATUSES as readonly string[]).includes(statusParam)
+          ? eq(hotelAmenityRequests.status, statusParam as AmenityRequestStatus)
+          : undefined,
+        !isNaN(parsedStayId) ? eq(hotelAmenityRequests.hotelStaySessionId, parsedStayId) : undefined,
+        !isNaN(parsedRoomId) ? eq(hotelAmenityRequests.roomId, parsedRoomId) : undefined,
+      ),
+    )
+    .orderBy(desc(hotelAmenityRequests.requestedAt), desc(hotelAmenityRequests.id));
+
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      handledByStaffName: r.handledByStaffName ?? null,
+      notes: r.notes ?? null,
+      requestedAt: r.requestedAt.toISOString(),
+      updatedAt: r.updatedAt.toISOString(),
+    })),
+  );
+});
+
+router.patch("/owner/hotel/amenity-requests/:requestId/status", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const requestId = parseInt(String(req.params.requestId));
+  if (isNaN(requestId)) {
+    res.status(400).json({ error: "Invalid request ID" });
+    return;
+  }
+
+  const nextStatus = (req.body as { status?: unknown })?.status;
+  if (typeof nextStatus !== "string" || !(VALID_AMENITY_REQUEST_STATUSES as readonly string[]).includes(nextStatus)) {
+    res.status(400).json({ error: "status must be pending, processing, delivered, or cancelled." });
+    return;
+  }
+
+  const outcome = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(hotelAmenityRequests)
+      .where(
+        and(
+          eq(hotelAmenityRequests.id, requestId),
+          eq(hotelAmenityRequests.restaurantId, user.restaurantId!),
+        ),
+      )
+      .limit(1)
+      .for("update");
+
+    if (!existing) {
+      return { ok: false as const, status: 404, error: "Amenity request not found." };
+    }
+    if (existing.status === nextStatus) {
+      return { ok: true as const, row: existing };
+    }
+    if (existing.status === "delivered" || existing.status === "cancelled") {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "AMENITY_REQUEST_FINALIZED",
+        error: `Cannot change status once request is ${existing.status}.`,
+      };
+    }
+
+    const [updated] = await tx
+      .update(hotelAmenityRequests)
+      .set({
+        status: nextStatus as AmenityRequestStatus,
+        handledByUserId: user.id,
+        updatedAt: new Date(),
+      })
+      .where(eq(hotelAmenityRequests.id, requestId))
+      .returning();
+
+    return { ok: true as const, row: updated };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) });
+    return;
+  }
+
+  res.json({
+    id: outcome.row.id,
+    status: outcome.row.status,
+    handledByUserId: outcome.row.handledByUserId,
+    updatedAt: outcome.row.updatedAt.toISOString(),
+  });
 });
 
 export default router;

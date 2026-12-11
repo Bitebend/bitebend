@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { Link } from "wouter";
 import { AppShell } from "@/components/layout/AppShell";
+import { HotelSpacesAndQr } from "@/components/hotel/HotelSpacesAndQr";
 import { apiFetch } from "@/lib/api";
 import { useAuth } from "@/contexts/AuthContext";
 import type { RestaurantSummary, RestaurantTable } from "@/lib/types";
@@ -886,6 +887,23 @@ export default function TablesManagement() {
             </p>
           </div>
         </div>
+      </AppShell>
+    );
+  }
+
+  if (restaurant && (restaurant.businessType ?? user?.businessType) === "hotel") {
+    return (
+      <AppShell>
+        <HotelSpacesAndQr
+          restaurant={restaurant}
+          tables={tables}
+          onRefreshTables={async () => {
+            const tabs = await apiFetch<RestaurantTable[]>("/owner/tables");
+            setTables(tabs);
+          }}
+          buildQRLabelPNG={buildQRLabelPNG}
+          printQRLabel={printQRLabel}
+        />
       </AppShell>
     );
   }

@@ -19,6 +19,7 @@ const C = {
 };
 
 interface LockedSessionViewProps extends SessionLockState {
+  isHotel?: boolean;
   onBack: () => void;
   onViewMyOrders?: () => void;
   onChooseAnotherTable?: () => void;
@@ -30,6 +31,7 @@ export function LockedSessionView({
   billStatus,
   billTotal,
   billNumber,
+  isHotel = false,
   onBack,
   onViewMyOrders,
   onChooseAnotherTable,
@@ -192,7 +194,9 @@ export function LockedSessionView({
           >
             {isBillLocked
               ? "Ordering is currently locked because a bill has already been generated for this session."
-              : "This table already has an active session. Choose another available table or switch to Take Away."}
+              : isHotel
+                ? "This table already has an active session. Please choose another available table."
+                : "This table already has an active session. Choose another available table or switch to Take Away."}
           </p>
 
           {/* Buttons */}

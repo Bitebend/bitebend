@@ -440,8 +440,9 @@ describe("Hotel Room Service Customer Frontend", () => {
       </WouterRouter>,
     );
 
-    await waitFor(() => expect(screen.getByText("Dine In")).toBeTruthy());
-    fireEvent.click(screen.getByText("Dine In"));
+    await waitFor(() => expect(screen.getByText("Table Dine-in")).toBeTruthy());
+    expect(screen.queryByText("Take Away")).toBeNull();
+    fireEvent.click(screen.getByText("Table Dine-in"));
     await waitFor(() => expect(screen.getByText("Lobby")).toBeTruthy());
     fireEvent.click(screen.getByText("Lobby"));
     await waitFor(() => expect(screen.getByText("T1")).toBeTruthy());
@@ -507,8 +508,9 @@ describe("Hotel Room Service Customer Frontend", () => {
       </WouterRouter>,
     );
 
-    await waitFor(() => expect(screen.getByText("Dine In")).toBeTruthy());
-    fireEvent.click(screen.getByText("Dine In"));
+    await waitFor(() => expect(screen.getByText("Table Dine-in")).toBeTruthy());
+    expect(screen.queryByText("Take Away")).toBeNull();
+    fireEvent.click(screen.getByText("Table Dine-in"));
     await waitFor(() => expect(screen.getByText("Lobby")).toBeTruthy());
     fireEvent.click(screen.getByText("Lobby"));
     await waitFor(() => expect(screen.getByText("T1")).toBeTruthy());

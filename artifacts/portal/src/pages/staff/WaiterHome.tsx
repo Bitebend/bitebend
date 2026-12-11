@@ -21,6 +21,9 @@ import {
   Check,
   Lock,
   BedDouble,
+  Gift,
+  PlayCircle,
+  XCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -34,6 +37,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { API_BASE } from "@/lib/api";
 import { formatSingleTableLabel } from "@/lib/tableLabel";
+import type { AmenityRequestStatus, WaiterAmenityRequest } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // ── Types & Interfaces ────────────────────────────────────────────────────────
@@ -45,6 +49,7 @@ interface StaffData {
   restaurantId: number;
   restaurantName: string;
   restaurantSlug?: string;
+  businessType?: "restaurant" | "hotel";
 }
 
 interface WaiterOrderItem {
@@ -258,6 +263,12 @@ export default function WaiterHome() {
   const [activeTab, setActiveTab] = useState<"all" | "ordered" | "preparing" | "ready">("all");
   const [orderTypeFilter, setOrderTypeFilter] = useState<"all" | "room_service" | "dine_in" | "takeaway">("all");
 
+  // Hotel complimentary room service amenity requests state
+  const [waiterSection, setWaiterSection] = useState<"orders" | "amenities">("orders");
+  const [amenityRequests, setAmenityRequests] = useState<WaiterAmenityRequest[]>([]);
+  const [amenityFilter, setAmenityFilter] = useState<"open" | "completed" | "all">("open");
+  const [submittingAmenityIds, setSubmittingAmenityIds] = useState<Set<number>>(new Set());
+
   // Emergency Ready Dialog state
   const [emergencyOrder, setEmergencyOrder] = useState<WaiterOrder | null>(null);
   const [emergencyReason, setEmergencyReason] = useState("");
@@ -345,9 +356,15 @@ export default function WaiterHome() {
       let authTerminated = false;
 
       try {
-        const [meResult, ordersResult] = await Promise.allSettled([
+        const shouldFetchAmenitiesInitially = staff?.businessType === "hotel";
+        const [meResult, ordersResult, amenitiesResult] = await Promise.allSettled([
           staffFetchJson<StaffMeResponse>("/staff/me", token, { signal: syncController.signal }),
           staffFetchJson<WaiterOrder[]>("/staff/waiter/orders", token, { signal: syncController.signal }),
+          shouldFetchAmenitiesInitially
+            ? staffFetchJson<WaiterAmenityRequest[]>("/staff/waiter/amenity-requests", token, {
+                signal: syncController.signal,
+              })
+            : Promise.resolve([] as WaiterAmenityRequest[]),
         ]);
 
         if (!isMountedRef.current || syncController.signal.aborted) return;
@@ -366,8 +383,12 @@ export default function WaiterHome() {
         }
 
         // Handle /staff/me result
+        let resolvedIsHotel = shouldFetchAmenitiesInitially;
         if (meResult.status === "fulfilled") {
           const meData = meResult.value;
+          if (meData.staff?.businessType) {
+            resolvedIsHotel = meData.staff.businessType === "hotel";
+          }
           if (meData.staff?.role === "chef") {
             try {
               const rawAuth = localStorage.getItem("bitebend_staff_auth");
@@ -416,6 +437,27 @@ export default function WaiterHome() {
           }
         } else {
           setChefModeState("unknown");
+        }
+
+        if (resolvedIsHotel) {
+          if (shouldFetchAmenitiesInitially && amenitiesResult.status === "fulfilled") {
+            setAmenityRequests(Array.isArray(amenitiesResult.value) ? amenitiesResult.value : []);
+          } else if (!shouldFetchAmenitiesInitially) {
+            try {
+              const fetchedAmenities = await staffFetchJson<WaiterAmenityRequest[]>(
+                "/staff/waiter/amenity-requests",
+                token,
+                { signal: syncController.signal },
+              );
+              if (isMountedRef.current && !syncController.signal.aborted) {
+                setAmenityRequests(Array.isArray(fetchedAmenities) ? fetchedAmenities : []);
+              }
+            } catch {
+              /* non-fatal on first discovery */
+            }
+          }
+        } else {
+          setAmenityRequests([]);
         }
 
         // Handle /staff/waiter/orders result
@@ -499,7 +541,7 @@ export default function WaiterHome() {
         }
       }
     },
-    [token, handleAuthRevoked, setLocation],
+    [token, staff?.businessType, handleAuthRevoked, setLocation],
   );
 
   // 3. Reliable Polling & Automatic Reconnection Lifecycle
@@ -731,6 +773,48 @@ export default function WaiterHome() {
     }
   };
 
+  // 9. Action: Update Hotel Complimentary Room Service Amenity Request Status
+  const handleAmenityStatusUpdate = async (
+    requestId: number,
+    nextStatus: Extract<AmenityRequestStatus, "processing" | "delivered" | "cancelled">,
+  ) => {
+    if (submittingAmenityIds.has(requestId) || !token) return;
+    setSubmittingAmenityIds((prev) => new Set(prev).add(requestId));
+    try {
+      await staffFetchJson(`/staff/waiter/amenity-requests/${requestId}/status`, token, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      toast.success(
+        nextStatus === "processing"
+          ? "Request marked as Processing"
+          : nextStatus === "delivered"
+            ? "Complimentary item marked Delivered"
+            : "Request cancelled",
+      );
+      void fetchDashboardData(false);
+    } catch (err) {
+      if (err instanceof StaffRequestError && err.kind === "auth") {
+        handleAuthRevoked();
+        return;
+      }
+      toast.error(
+        err instanceof StaffRequestError && !err.isUnreachable
+          ? err.message
+          : "Network error while updating room service request",
+      );
+      void fetchDashboardData(false);
+    } finally {
+      if (isMountedRef.current) {
+        setSubmittingAmenityIds((prev) => {
+          const next = new Set(prev);
+          next.delete(requestId);
+          return next;
+        });
+      }
+    }
+  };
+
   // ── Loading Skeleton Screen ──────────────────────────────────────────────────
   if (loading || !staff) {
     return (
@@ -768,6 +852,30 @@ export default function WaiterHome() {
 
   const trimmedEmergencyReason = emergencyReason.trim();
   const isEmergencyReasonValid = trimmedEmergencyReason.length >= 5;
+  const isHotelStaff = staff.businessType === "hotel";
+  const openAmenityRequests = amenityRequests.filter(
+    (r) => r.status === "pending" || r.status === "processing",
+  );
+  const filteredAmenityRequests = amenityRequests.filter((r) => {
+    if (amenityFilter === "open") return r.status === "pending" || r.status === "processing";
+    if (amenityFilter === "completed") return r.status === "delivered" || r.status === "cancelled";
+    return true;
+  });
+  const takeawayOrderCount = allActiveOrders.filter(isTakeawayOrder).length;
+  const destinationOptions = [
+    { id: "all" as const, label: `All (${allActiveOrders.length})` },
+    {
+      id: "room_service" as const,
+      label: `Room Service (${allActiveOrders.filter(isRoomServiceOrder).length})`,
+    },
+    {
+      id: "dine_in" as const,
+      label: `Dine-In (${allActiveOrders.filter((o) => !isRoomServiceOrder(o) && !isTakeawayOrder(o)).length})`,
+    },
+    ...(!isHotelStaff || takeawayOrderCount > 0 || orderTypeFilter === "takeaway"
+      ? [{ id: "takeaway" as const, label: `Takeaway (${takeawayOrderCount})` }]
+      : []),
+  ];
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-blue-500/30 selection:text-blue-200">
@@ -924,6 +1032,240 @@ export default function WaiterHome() {
 
       {/* ── Main Operations Board Container ───────────────────────────────────── */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+        {isHotelStaff && (
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 border border-slate-800 rounded-2xl p-2">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setWaiterSection("orders")}
+                className={cn(
+                  "px-3.5 py-2 rounded-xl text-xs font-bold transition-colors flex items-center gap-2",
+                  waiterSection === "orders"
+                    ? "bg-blue-600 text-white shadow-sm"
+                    : "text-slate-300 hover:text-white hover:bg-slate-800/70",
+                )}
+              >
+                <UtensilsCrossed className="h-3.5 w-3.5" />
+                <span>Food Orders</span>
+                <span className="bg-slate-950/40 text-[11px] px-1.5 py-0.5 rounded-full font-mono tabular-nums">
+                  {allActiveOrders.length}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setWaiterSection("amenities")}
+                className={cn(
+                  "px-3.5 py-2 rounded-xl text-xs font-bold transition-colors flex items-center gap-2",
+                  waiterSection === "amenities"
+                    ? "bg-sky-600 text-white shadow-sm"
+                    : "text-slate-300 hover:text-white hover:bg-slate-800/70",
+                )}
+              >
+                <Gift className="h-3.5 w-3.5" />
+                <span>Room Service Requests</span>
+                <span
+                  className={cn(
+                    "text-[11px] px-1.5 py-0.5 rounded-full font-mono tabular-nums",
+                    openAmenityRequests.length > 0 && waiterSection !== "amenities"
+                      ? "bg-amber-500 text-slate-950 font-black"
+                      : "bg-slate-950/40",
+                  )}
+                >
+                  {openAmenityRequests.length}
+                </span>
+              </button>
+            </div>
+            {waiterSection === "orders" && openAmenityRequests.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setWaiterSection("amenities")}
+                className="text-xs font-semibold text-amber-300 hover:text-amber-200 bg-amber-500/10 border border-amber-500/30 px-3 py-1.5 rounded-xl flex items-center gap-1.5 transition-colors"
+              >
+                <BedDouble className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {openAmenityRequests.length} pending complimentary room request
+                  {openAmenityRequests.length === 1 ? "" : "s"}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {isHotelStaff && waiterSection === "amenities" ? (
+          <section className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Gift className="h-4 w-4 text-sky-400" />
+                  Complimentary Room Service Requests
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Non-billable guest requests (₹0). Fulfill and update delivery status directly from the floor.
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 bg-slate-900/80 border border-slate-800 p-1 rounded-xl">
+                {([
+                  { id: "open", label: `Active (${openAmenityRequests.length})` },
+                  {
+                    id: "completed",
+                    label: `Completed (${amenityRequests.length - openAmenityRequests.length})`,
+                  },
+                  { id: "all", label: `All (${amenityRequests.length})` },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setAmenityFilter(opt.id)}
+                    className={cn(
+                      "px-3 py-1.5 rounded-lg text-xs font-bold transition-colors",
+                      amenityFilter === opt.id
+                        ? "bg-sky-600 text-white"
+                        : "text-slate-400 hover:text-white hover:bg-slate-800/60",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredAmenityRequests.length === 0 ? (
+              <div className="bg-slate-900/40 border border-dashed border-slate-800/80 rounded-3xl p-12 text-center space-y-3">
+                <div className="h-14 w-14 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-sky-400 flex items-center justify-center mx-auto">
+                  <Gift className="h-7 w-7" />
+                </div>
+                <div className="space-y-1 max-w-md mx-auto">
+                  <h3 className="text-base font-bold text-white">No room service amenity requests</h3>
+                  <p className="text-xs text-slate-400">
+                    When hotel guests request complimentary room items like towels, pillows, or water bottles, they appear here immediately.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {filteredAmenityRequests.map((req) => {
+                  const isBusy = submittingAmenityIds.has(req.id);
+                  const statusTone =
+                    req.status === "pending"
+                      ? "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                      : req.status === "processing"
+                        ? "bg-sky-500/15 text-sky-300 border-sky-500/30"
+                        : req.status === "delivered"
+                          ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                          : "bg-slate-800 text-slate-400 border-slate-700";
+
+                  return (
+                    <div
+                      key={req.id}
+                      className="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden flex flex-col justify-between"
+                    >
+                      <div>
+                        <div className="p-3.5 bg-slate-900/70 border-b border-slate-800 flex items-start justify-between gap-2">
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="px-2.5 py-0.5 rounded-lg text-sm font-black border bg-sky-500/15 text-sky-300 border-sky-500/40 font-mono flex items-center gap-1.5">
+                                <BedDouble className="h-3.5 w-3.5 shrink-0" />
+                                Room {req.roomNumber}
+                              </span>
+                              <span className="text-[11px] text-slate-400 font-medium">
+                                {req.floorName}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 text-xs text-slate-300">
+                              <User className="h-3 w-3 text-slate-500 shrink-0" />
+                              <span className="font-medium truncate">{req.customerName}</span>
+                              <span className="text-slate-600">·</span>
+                              <span className="text-[11px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-1.5 py-0.2 rounded">
+                                Complimentary (₹0)
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="text-right space-y-1 shrink-0">
+                            <span
+                              className={cn(
+                                "inline-block text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md border",
+                                statusTone,
+                              )}
+                            >
+                              {req.status}
+                            </span>
+                            <div className="text-[10px] font-mono text-slate-400">
+                              {formatElapsed(req.requestedAt)} · {formatClockTime(req.requestedAt)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="p-3.5 space-y-2.5">
+                          <div className="flex items-center gap-2.5 bg-slate-950/60 p-2.5 rounded-xl border border-slate-800/70">
+                            <div className="h-8 w-8 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 font-black text-xs flex items-center justify-center shrink-0 font-mono tabular-nums">
+                              {req.quantity}×
+                            </div>
+                            <span className="text-sm font-bold text-white">{req.amenityName}</span>
+                          </div>
+
+                          {req.notes && (
+                            <div className="bg-amber-950/30 border border-amber-800/40 rounded-xl p-2.5 text-xs text-amber-200 flex items-start gap-2">
+                              <FileText className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                              <span>{req.notes}</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {(req.status === "pending" || req.status === "processing") && (
+                        <div className="p-3 bg-slate-900 border-t border-slate-800/80 flex items-center gap-2 flex-wrap">
+                          {req.status === "pending" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isBusy}
+                              onClick={() => void handleAmenityStatusUpdate(req.id, "processing")}
+                              className="flex-1 h-9 text-xs font-bold bg-sky-600 hover:bg-sky-500 text-white rounded-xl"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                              ) : (
+                                <PlayCircle className="h-3.5 w-3.5 mr-1" />
+                              )}
+                              Start Processing
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => void handleAmenityStatusUpdate(req.id, "delivered")}
+                            className="flex-1 h-9 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
+                            )}
+                            Mark Delivered
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={isBusy}
+                            onClick={() => void handleAmenityStatusUpdate(req.id, "cancelled")}
+                            className="h-9 text-xs font-semibold border-slate-700 bg-slate-800/80 text-slate-300 hover:text-red-300 hover:border-red-500/40 rounded-xl"
+                          >
+                            <XCircle className="h-3.5 w-3.5 mr-1" />
+                            Cancel
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        ) : (
+          <>
         {/* Summary Counters Header */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           {/* Card: Total Active */}
@@ -1059,21 +1401,7 @@ export default function WaiterHome() {
             <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider mr-1">
               Destination:
             </span>
-            {([
-              { id: "all", label: `All (${allActiveOrders.length})` },
-              {
-                id: "room_service",
-                label: `Room Service (${allActiveOrders.filter(isRoomServiceOrder).length})`,
-              },
-              {
-                id: "dine_in",
-                label: `Dine-In (${allActiveOrders.filter((o) => !isRoomServiceOrder(o) && !isTakeawayOrder(o)).length})`,
-              },
-              {
-                id: "takeaway",
-                label: `Takeaway (${allActiveOrders.filter(isTakeawayOrder).length})`,
-              },
-            ] as const).map((opt) => (
+            {destinationOptions.map((opt) => (
               <button
                 key={opt.id}
                 type="button"
@@ -1258,6 +1586,8 @@ export default function WaiterHome() {
               </section>
             )}
           </div>
+        )}
+          </>
         )}
       </main>
 

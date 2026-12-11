@@ -7,6 +7,8 @@ export interface MenuItemData {
   isVeg: boolean;
   isAvailable: boolean;
   categoryId: number;
+  availableForRoomService?: boolean;
+  availableForDineIn?: boolean;
 }
 
 export interface CategoryData {
@@ -31,10 +33,36 @@ export interface HotelRoomPublic {
   roomPhoneLock: boolean;
 }
 
+export interface HotelComplimentaryAmenityPublic {
+  id: number;
+  name: string;
+  description: string | null;
+  imageUrl: string | null;
+  maxQuantity: number;
+  displayOrder: number;
+}
+
+export interface HotelAmenityRequestRecord {
+  id: number;
+  roomId: number;
+  roomNumber: string;
+  floorName: string;
+  amenityId: number;
+  amenityName: string;
+  quantity: number;
+  status: "pending" | "processing" | "delivered" | "cancelled";
+  notes: string | null;
+  isComplimentary: boolean;
+  chargeAmount: number;
+  requestedAt: string;
+  updatedAt: string;
+}
+
 export interface HotelPublicMetadata {
   otpRequired?: boolean;
   floors: HotelFloorPublic[];
   rooms: HotelRoomPublic[];
+  complimentaryAmenities?: HotelComplimentaryAmenityPublic[];
 }
 
 export interface HotelVerifiedStay {

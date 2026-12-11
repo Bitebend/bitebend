@@ -330,6 +330,13 @@
       "when": 1796459200000,
       "tag": "0046_hotel_concurrency_and_parity_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1796545600000,
+      "tag": "0047_hotel_spaces_menu_amenities",
+      "breakpoints": true
     }
   ]
 }

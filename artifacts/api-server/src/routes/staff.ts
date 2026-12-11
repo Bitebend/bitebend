@@ -1,7 +1,16 @@
 import { Router, type IRouter, type RequestHandler } from "express";
 import { db } from "@workspace/db";
-import { restaurantStaff, restaurants, orders, orderItems, tableSessions, orderActivityLogs, hotelStaySessions } from "@workspace/db/schema";
-import { eq, and, gt, desc, inArray, asc } from "drizzle-orm";
+import {
+  restaurantStaff,
+  restaurants,
+  orders,
+  orderItems,
+  tableSessions,
+  orderActivityLogs,
+  hotelStaySessions,
+  hotelAmenityRequests,
+} from "@workspace/db/schema";
+import { eq, and, gt, desc, inArray, asc, or } from "drizzle-orm";
 import { createRateLimiter } from "../lib/rateLimiter";
 import { hashPinDigest, generateStaffToken } from "../lib/staffToken";
 import { requireStaff, requireStaffRole } from "../middlewares/staffAuth";
@@ -45,6 +54,7 @@ const connectPin: RequestHandler = async (req, res) => {
       connectionPinExpiresAt: restaurantStaff.connectionPinExpiresAt,
       restaurantName: restaurants.name,
       restaurantSlug: restaurants.slug,
+      businessType: restaurants.businessType,
     })
     .from(restaurantStaff)
     .innerJoin(restaurants, eq(restaurants.id, restaurantStaff.restaurantId))
@@ -91,6 +101,7 @@ const connectPin: RequestHandler = async (req, res) => {
       restaurantId: staff.restaurantId,
       restaurantName: staff.restaurantName,
       restaurantSlug: staff.restaurantSlug,
+      businessType: staff.businessType,
     },
   });
 };
@@ -124,6 +135,7 @@ const getMe: RequestHandler = async (req, res) => {
       restaurantId: staff.restaurantId,
       restaurantName: restaurant.name,
       restaurantSlug: restaurant.slug,
+      businessType: restaurant.businessType,
     },
     chefDashboardEnabled: Boolean(restaurant.chefDashboardEnabled),
   });
@@ -829,9 +841,147 @@ const listChefOrders: RequestHandler = async (req, res) => {
   res.json(result);
 };
 
+const listWaiterAmenityRequests: RequestHandler = async (req, res) => {
+  setNoStoreHeaders(res);
+  const staff = req.staff!;
+  const restaurant = req.restaurant;
+  if (!restaurant || restaurant.businessType !== "hotel") {
+    res.status(403).json({
+      error: "Complimentary room service requests are only available for hotel properties.",
+      code: "HOTEL_MODE_REQUIRED",
+    });
+    return;
+  }
+
+  const rows = await db
+    .select({
+      id: hotelAmenityRequests.id,
+      roomId: hotelAmenityRequests.roomId,
+      floorId: hotelAmenityRequests.floorId,
+      roomNumber: hotelAmenityRequests.roomNumberSnapshot,
+      floorName: hotelAmenityRequests.floorNameSnapshot,
+      customerName: hotelAmenityRequests.customerName,
+      amenityId: hotelAmenityRequests.amenityId,
+      amenityName: hotelAmenityRequests.amenityNameSnapshot,
+      quantity: hotelAmenityRequests.quantity,
+      status: hotelAmenityRequests.status,
+      notes: hotelAmenityRequests.notes,
+      handledByStaffId: hotelAmenityRequests.handledByStaffId,
+      requestedAt: hotelAmenityRequests.requestedAt,
+      updatedAt: hotelAmenityRequests.updatedAt,
+    })
+    .from(hotelAmenityRequests)
+    .innerJoin(
+      hotelStaySessions,
+      eq(hotelStaySessions.id, hotelAmenityRequests.hotelStaySessionId),
+    )
+    .where(
+      and(
+        eq(hotelAmenityRequests.restaurantId, staff.restaurantId),
+        or(
+          inArray(hotelAmenityRequests.status, ["pending", "processing"]),
+          eq(hotelStaySessions.status, "active"),
+        ),
+      ),
+    )
+    .orderBy(desc(hotelAmenityRequests.requestedAt), desc(hotelAmenityRequests.id));
+
+  res.json(
+    rows.map((r) => ({
+      ...r,
+      notes: r.notes ?? null,
+      requestedAt: r.requestedAt.toISOString(),
+      updatedAt: r.updatedAt.toISOString(),
+    })),
+  );
+};
+
+const updateWaiterAmenityRequestStatus: RequestHandler = async (req, res) => {
+  setNoStoreHeaders(res);
+  const staff = req.staff!;
+  const restaurant = req.restaurant;
+  if (!restaurant || restaurant.businessType !== "hotel") {
+    res.status(403).json({
+      error: "Complimentary room service requests are only available for hotel properties.",
+      code: "HOTEL_MODE_REQUIRED",
+    });
+    return;
+  }
+
+  const requestId = parseInt(String(req.params.requestId));
+  if (isNaN(requestId)) {
+    res.status(400).json({ error: "Invalid request ID" });
+    return;
+  }
+
+  const nextStatus = (req.body as { status?: unknown })?.status;
+  if (nextStatus !== "processing" && nextStatus !== "delivered" && nextStatus !== "cancelled") {
+    res.status(400).json({ error: "status must be processing, delivered, or cancelled." });
+    return;
+  }
+
+  const outcome = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(hotelAmenityRequests)
+      .where(
+        and(
+          eq(hotelAmenityRequests.id, requestId),
+          eq(hotelAmenityRequests.restaurantId, staff.restaurantId),
+        ),
+      )
+      .limit(1)
+      .for("update");
+
+    if (!existing) {
+      return { ok: false as const, status: 404, error: "Room service request not found." };
+    }
+    if (existing.status === nextStatus) {
+      return { ok: true as const, row: existing };
+    }
+    if (existing.status === "delivered" || existing.status === "cancelled") {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "AMENITY_REQUEST_FINALIZED",
+        error: `Request is already ${existing.status}.`,
+      };
+    }
+    if (existing.status === "processing" && nextStatus === "processing") {
+      return { ok: true as const, row: existing };
+    }
+
+    const [updated] = await tx
+      .update(hotelAmenityRequests)
+      .set({
+        status: nextStatus,
+        handledByStaffId: staff.id,
+        updatedAt: new Date(),
+      })
+      .where(eq(hotelAmenityRequests.id, requestId))
+      .returning();
+
+    return { ok: true as const, row: updated };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, ...(outcome.code ? { code: outcome.code } : {}) });
+    return;
+  }
+
+  res.json({
+    id: outcome.row.id,
+    status: outcome.row.status,
+    handledByStaffId: outcome.row.handledByStaffId,
+    updatedAt: outcome.row.updatedAt.toISOString(),
+  });
+};
+
 router.post("/staff/connect-pin", pinRateLimiter, connectPin);
 router.get("/staff/me", requireStaff, getMe);
 router.get("/staff/waiter/orders", requireStaffRole("waiter"), listWaiterOrders);
+router.get("/staff/waiter/amenity-requests", requireStaffRole("waiter"), listWaiterAmenityRequests);
+router.patch("/staff/waiter/amenity-requests/:requestId/status", requireStaffRole("waiter"), updateWaiterAmenityRequestStatus);
 router.post("/staff/waiter/orders/:orderId/start-prep", requireStaffRole("waiter"), startPreparation);
 router.post("/staff/chef/orders/:orderId/ready", requireStaffRole("chef"), chefReady);
 router.post("/staff/waiter/orders/:orderId/ready", requireStaffRole("waiter"), waiterReady);

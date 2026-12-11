@@ -14,6 +14,8 @@ import {
   hotelFloors,
   hotelRooms,
   hotelStaySessions,
+  hotelComplimentaryAmenities,
+  hotelAmenityRequests,
 } from "@workspace/db";
 import { eq, and, inArray, desc, ne, isNotNull, isNull, asc } from "drizzle-orm";
 import { sql } from "drizzle-orm";
@@ -229,7 +231,7 @@ const getPublicMenu: RequestHandler = async (req, res) => {
       area: restaurantTables.area,
     })
     .from(restaurantTables)
-    .where(eq(restaurantTables.restaurantId, restaurantId))
+    .where(and(eq(restaurantTables.restaurantId, restaurantId), eq(restaurantTables.isActive, true)))
     .orderBy(restaurantTables.area, restaurantTables.tableNumber);
 
   // Derive authoritative live table occupancy from open dine-in table_sessions
@@ -339,10 +341,18 @@ const getPublicMenu: RequestHandler = async (req, res) => {
       isOccupied: boolean;
       roomPhoneLock: boolean;
     }>;
+    complimentaryAmenities: Array<{
+      id: number;
+      name: string;
+      description: string | null;
+      imageUrl: string | null;
+      maxQuantity: number;
+      displayOrder: number;
+    }>;
   } | null = null;
 
   if (restaurant.businessType === "hotel") {
-    const [floorRows, roomRows, activeStayRows] = await Promise.all([
+    const [floorRows, roomRows, activeStayRows, amenityRows] = await Promise.all([
       db
         .select({
           id: hotelFloors.id,
@@ -374,6 +384,27 @@ const getPublicMenu: RequestHandler = async (req, res) => {
             eq(hotelStaySessions.status, "active"),
           ),
         ),
+      db
+        .select({
+          id: hotelComplimentaryAmenities.id,
+          name: hotelComplimentaryAmenities.name,
+          description: hotelComplimentaryAmenities.description,
+          imageUrl: hotelComplimentaryAmenities.imageUrl,
+          maxQuantity: hotelComplimentaryAmenities.maxQuantity,
+          displayOrder: hotelComplimentaryAmenities.displayOrder,
+        })
+        .from(hotelComplimentaryAmenities)
+        .where(
+          and(
+            eq(hotelComplimentaryAmenities.restaurantId, restaurantId),
+            eq(hotelComplimentaryAmenities.isActive, true),
+          ),
+        )
+        .orderBy(
+          asc(hotelComplimentaryAmenities.displayOrder),
+          asc(hotelComplimentaryAmenities.name),
+          asc(hotelComplimentaryAmenities.id),
+        ),
     ]);
 
     const stayByRoom = new Map(activeStayRows.map((s) => [s.roomId, s]));
@@ -395,6 +426,14 @@ const getPublicMenu: RequestHandler = async (req, res) => {
             roomPhoneLock: stay ? stay.roomPhoneLock : false,
           };
         }),
+      complimentaryAmenities: amenityRows.map((a) => ({
+        id: a.id,
+        name: a.name,
+        description: a.description ?? null,
+        imageUrl: a.imageUrl ?? null,
+        maxQuantity: a.maxQuantity,
+        displayOrder: a.displayOrder,
+      })),
     };
   }
 
@@ -1015,9 +1054,10 @@ const placeOrder: RequestHandler = async (req, res) => {
   }
 
   // ── Offering mode enforcement ───────────────────────────────────────────────
-  // seatingLabel === null means no dining tables (Take Away Only for restaurants, or Room Service + Takeaway for hotels).
-  if (resolvedOrderMode === "dine_in" && restaurant.seatingLabel === null) {
-    res.status(400).json({ error: "This property does not accept table dine-in orders." });
+  // seatingLabel === null means Take Away Only for restaurants; for hotels, Table Dine-in is
+  // governed by configured active dining tables as well as seatingLabel.
+  if (resolvedOrderMode === "dine_in" && restaurant.businessType !== "hotel" && restaurant.seatingLabel === null) {
+    res.status(400).json({ error: "This restaurant only accepts Take Away orders." });
     return;
   }
 
@@ -1043,6 +1083,7 @@ const placeOrder: RequestHandler = async (req, res) => {
           id: restaurantTables.id,
           tableNumber: restaurantTables.tableNumber,
           area: restaurantTables.area,
+          isActive: restaurantTables.isActive,
         })
         .from(restaurantTables)
         .where(and(eq(restaurantTables.id, parsedTableId), eq(restaurantTables.restaurantId, restaurantId)))
@@ -1052,6 +1093,14 @@ const placeOrder: RequestHandler = async (req, res) => {
         res.status(400).json({
           error: "Invalid or unauthorized table reference for this property.",
           code: "INVALID_TABLE_REFERENCE",
+        });
+        return;
+      }
+
+      if (!tbl.isActive) {
+        res.status(400).json({
+          error: "This table is currently disabled.",
+          code: "TABLE_DISABLED",
         });
         return;
       }
@@ -1069,11 +1118,36 @@ const placeOrder: RequestHandler = async (req, res) => {
           id: restaurantTables.id,
           tableNumber: restaurantTables.tableNumber,
           area: restaurantTables.area,
+          isActive: restaurantTables.isActive,
         })
         .from(restaurantTables)
         .where(eq(restaurantTables.restaurantId, restaurantId));
 
-      if (configuredTables.length > 0 && !configuredTables.some((t) => matchesPhysicalTable(t, trimmedTableNumber))) {
+      const activeTables = configuredTables.filter((t) => t.isActive);
+      const matchedActive = activeTables.some((t) => matchesPhysicalTable(t, trimmedTableNumber));
+      const matchedInactive = !matchedActive && configuredTables.some((t) => !t.isActive && matchesPhysicalTable(t, trimmedTableNumber));
+
+      if (matchedInactive) {
+        res.status(400).json({
+          error: "This table is currently disabled.",
+          code: "TABLE_DISABLED",
+        });
+        return;
+      }
+
+      if (restaurant.businessType === "hotel") {
+        if (activeTables.length === 0) {
+          res.status(400).json({ error: "This property does not have any active dining tables." });
+          return;
+        }
+        if (!matchedActive) {
+          res.status(400).json({
+            error: "Invalid table number for this property.",
+            code: "INVALID_TABLE_NUMBER",
+          });
+          return;
+        }
+      } else if (configuredTables.length > 0 && !matchedActive) {
         res.status(400).json({
           error: "Invalid table number for this property.",
           code: "INVALID_TABLE_NUMBER",
@@ -1126,13 +1200,40 @@ const placeOrder: RequestHandler = async (req, res) => {
   // ─────────────────────────────────────────────────────────────────────────
 
   const itemIds = items.map((i) => i.menuItemId);
-  const dbItems = await db.select().from(menuItems).where(inArray(menuItems.id, itemIds));
+  const dbItems = await db
+    .select()
+    .from(menuItems)
+    .where(and(inArray(menuItems.id, itemIds), eq(menuItems.restaurantId, restaurantId)));
   const itemMap = new Map(dbItems.map((i) => [i.id, i]));
 
   for (const item of items) {
-    if (!itemMap.has(item.menuItemId)) {
+    const dbItem = itemMap.get(item.menuItemId);
+    if (!dbItem) {
       res.status(400).json({ error: `Menu item ${item.menuItemId} not found` });
       return;
+    }
+    if (!dbItem.isAvailable) {
+      res.status(400).json({
+        error: `"${dbItem.name}" is currently unavailable.`,
+        code: "ITEM_UNAVAILABLE",
+      });
+      return;
+    }
+    if (restaurant.businessType === "hotel") {
+      if (resolvedOrderMode === "room_service" && !dbItem.availableForRoomService) {
+        res.status(400).json({
+          error: `"${dbItem.name}" is not available for Room Service.`,
+          code: "ITEM_UNAVAILABLE_FOR_SERVICE",
+        });
+        return;
+      }
+      if (resolvedOrderMode === "dine_in" && !dbItem.availableForDineIn) {
+        res.status(400).json({
+          error: `"${dbItem.name}" is not available for Table Dine-in.`,
+          code: "ITEM_UNAVAILABLE_FOR_SERVICE",
+        });
+        return;
+      }
     }
   }
 
@@ -1253,12 +1354,17 @@ const placeOrder: RequestHandler = async (req, res) => {
 
       if (resolvedOrderMode === "room_service") {
         const [room] = await tx
-          .select({ id: hotelRooms.id, isActive: hotelRooms.isActive })
+          .select({
+            id: hotelRooms.id,
+            isActive: hotelRooms.isActive,
+            floorActive: hotelFloors.isActive,
+          })
           .from(hotelRooms)
+          .innerJoin(hotelFloors, eq(hotelFloors.id, hotelRooms.floorId))
           .where(and(eq(hotelRooms.id, parsedRoomId!), eq(hotelRooms.restaurantId, restaurantId)))
           .limit(1);
 
-        if (!room || !room.isActive) {
+        if (!room || !room.isActive || !room.floorActive) {
           throw new HotelOrderValidationError(
             404,
             "ROOM_NOT_FOUND",
@@ -2507,12 +2613,14 @@ const checkHotelRoomAccess: RequestHandler = async (req, res) => {
       floorId: hotelRooms.floorId,
       roomNumber: hotelRooms.roomNumber,
       isActive: hotelRooms.isActive,
+      floorActive: hotelFloors.isActive,
     })
     .from(hotelRooms)
+    .innerJoin(hotelFloors, eq(hotelFloors.id, hotelRooms.floorId))
     .where(and(eq(hotelRooms.id, roomId), eq(hotelRooms.restaurantId, restaurant.id)))
     .limit(1);
 
-  if (!room || !room.isActive) {
+  if (!room || !room.isActive || !room.floorActive) {
     res.status(404).json({ error: "Room not found or inactive.", code: "ROOM_NOT_FOUND" });
     return;
   }
@@ -2566,6 +2674,333 @@ const checkHotelRoomAccess: RequestHandler = async (req, res) => {
   });
 };
 
+// ── Complimentary Hotel Amenity Requests (strictly isolated from billing) ───────
+const createHotelAmenityRequest: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+  if (restaurant.businessType !== "hotel") {
+    res.status(400).json({
+      error: "Complimentary room services are only available for hotel properties.",
+      code: "HOTEL_MODE_REQUIRED",
+    });
+    return;
+  }
+
+  const eligibility = evaluateRestaurantEligibility(restaurant, new Date());
+  if (!eligibility.eligible) {
+    res.status(403).json({
+      error: eligibility.message ?? "This property is not currently accepting requests.",
+      code: "RESTAURANT_UNAVAILABLE",
+      reason: eligibility.reason,
+    });
+    return;
+  }
+
+  const body = req.body as {
+    roomId?: unknown;
+    amenityId?: unknown;
+    quantity?: unknown;
+    customerName?: unknown;
+    customerPhone?: unknown;
+    phone?: unknown;
+    notes?: unknown;
+  };
+
+  const roomId = Number(body.roomId);
+  const amenityId = Number(body.amenityId);
+  const quantity = body.quantity === undefined ? 1 : Number(body.quantity);
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    res.status(400).json({ error: "Please select a checked-in room.", code: "INVALID_ROOM_ID" });
+    return;
+  }
+  if (!Number.isInteger(amenityId) || amenityId <= 0) {
+    res.status(400).json({ error: "Please select a valid complimentary service.", code: "INVALID_AMENITY_ID" });
+    return;
+  }
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
+    res.status(400).json({ error: "Quantity must be an integer between 1 and 20.", code: "INVALID_QUANTITY" });
+    return;
+  }
+
+  const rawPhone = body.customerPhone ?? body.phone ?? "";
+  const normalizedPhone = typeof rawPhone === "string" && rawPhone.trim() ? normalizePhone(rawPhone) : null;
+  const otpEnabled = isHotelPhoneOtpEnabled();
+  const otpProof = extractVerifiedCustomerPhone(req, restaurant.id);
+
+  let effectivePhone: string | null = otpProof?.phone ?? null;
+  if (otpEnabled) {
+    if (!effectivePhone) {
+      res.status(401).json({
+        error: "Phone verification via OTP is required before requesting room amenities.",
+        code: "PHONE_VERIFICATION_REQUIRED",
+      });
+      return;
+    }
+    if (normalizedPhone && normalizedPhone !== effectivePhone) {
+      res.status(403).json({
+        error: "Submitted phone number does not match your verified phone number.",
+        code: "VERIFIED_PHONE_MISMATCH",
+      });
+      return;
+    }
+  } else {
+    if (normalizedPhone) effectivePhone = normalizedPhone;
+    if (!effectivePhone) {
+      res.status(400).json({
+        error: "Please enter a valid 10-digit mobile number.",
+        code: "PHONE_REQUIRED",
+      });
+      return;
+    }
+  }
+
+  const rawName = typeof body.customerName === "string" ? body.customerName.trim().slice(0, 80) : "";
+  const notes = typeof body.notes === "string" ? body.notes.trim().slice(0, 300) || null : null;
+
+  const outcome = await db.transaction(async (tx) => {
+    const [room] = await tx
+      .select({
+        id: hotelRooms.id,
+        floorId: hotelRooms.floorId,
+        roomNumber: hotelRooms.roomNumber,
+        isActive: hotelRooms.isActive,
+        floorActive: hotelFloors.isActive,
+        floorName: hotelFloors.name,
+      })
+      .from(hotelRooms)
+      .innerJoin(hotelFloors, eq(hotelFloors.id, hotelRooms.floorId))
+      .where(and(eq(hotelRooms.id, roomId), eq(hotelRooms.restaurantId, restaurant.id)))
+      .limit(1)
+      .for("share");
+
+    if (!room || !room.isActive || !room.floorActive) {
+      return {
+        ok: false as const,
+        status: 404,
+        code: "ROOM_NOT_FOUND",
+        error: "Selected room is unavailable.",
+      };
+    }
+
+    const [activeStay] = await tx
+      .select()
+      .from(hotelStaySessions)
+      .where(
+        and(
+          eq(hotelStaySessions.restaurantId, restaurant.id),
+          eq(hotelStaySessions.roomId, room.id),
+          eq(hotelStaySessions.status, "active"),
+        ),
+      )
+      .limit(1)
+      .for("share");
+
+    if (!activeStay) {
+      return {
+        ok: false as const,
+        status: 409,
+        code: "ROOM_NOT_CHECKED_IN",
+        error: "This room does not have an active guest check-in.",
+      };
+    }
+
+    if (activeStay.roomPhoneLock && activeStay.customerPhone !== effectivePhone) {
+      return {
+        ok: false as const,
+        status: 403,
+        code: "ROOM_LOCKED_PHONE_MISMATCH",
+        error: "This room is locked to the checked-in guest phone number.",
+      };
+    }
+
+    const [amenity] = await tx
+      .select()
+      .from(hotelComplimentaryAmenities)
+      .where(
+        and(
+          eq(hotelComplimentaryAmenities.id, amenityId),
+          eq(hotelComplimentaryAmenities.restaurantId, restaurant.id),
+        ),
+      )
+      .limit(1)
+      .for("share");
+
+    if (!amenity || !amenity.isActive) {
+      return {
+        ok: false as const,
+        status: 404,
+        code: "AMENITY_UNAVAILABLE",
+        error: "Selected complimentary service is currently unavailable.",
+      };
+    }
+
+    if (quantity > amenity.maxQuantity) {
+      return {
+        ok: false as const,
+        status: 400,
+        code: "AMENITY_MAX_QUANTITY_EXCEEDED",
+        error: `Maximum ${amenity.maxQuantity} allowed per request for ${amenity.name}.`,
+      };
+    }
+
+    const resolvedName = rawName || activeStay.guestName?.trim() || "Hotel Guest";
+
+    const [created] = await tx
+      .insert(hotelAmenityRequests)
+      .values({
+        restaurantId: restaurant.id,
+        hotelStaySessionId: activeStay.id,
+        roomId: room.id,
+        floorId: room.floorId,
+        roomNumberSnapshot: activeStay.roomNumberSnapshot,
+        floorNameSnapshot: activeStay.floorNameSnapshot,
+        customerName: resolvedName,
+        customerPhone: effectivePhone!,
+        amenityId: amenity.id,
+        amenityNameSnapshot: amenity.name,
+        quantity,
+        status: "pending",
+        notes,
+      })
+      .returning();
+
+    return { ok: true as const, created };
+  });
+
+  if (!outcome.ok) {
+    res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
+    return;
+  }
+
+  const r = outcome.created;
+  res.status(201).json({
+    id: r.id,
+    restaurantId: r.restaurantId,
+    hotelStaySessionId: r.hotelStaySessionId,
+    roomId: r.roomId,
+    roomNumber: r.roomNumberSnapshot,
+    floorName: r.floorNameSnapshot,
+    amenityId: r.amenityId,
+    amenityName: r.amenityNameSnapshot,
+    quantity: r.quantity,
+    status: r.status,
+    notes: r.notes ?? null,
+    isComplimentary: true,
+    chargeAmount: 0,
+    requestedAt: r.requestedAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  });
+};
+
+const listHotelAmenityRequests: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId), {
+    includeInactive: true,
+  });
+  if (!restaurant) {
+    res.status(404).json({ error: "Property not found" });
+    return;
+  }
+  if (restaurant.businessType !== "hotel") {
+    res.status(400).json({ error: "Property is not configured as a hotel." });
+    return;
+  }
+
+  const roomId = Number(req.query.roomId);
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    res.status(400).json({ error: "Valid roomId query parameter is required." });
+    return;
+  }
+
+  const rawPhone = typeof req.query.phone === "string" ? req.query.phone : "";
+  const normalizedPhone = rawPhone.trim() ? normalizePhone(rawPhone) : null;
+  const otpEnabled = isHotelPhoneOtpEnabled();
+  const otpProof = extractVerifiedCustomerPhone(req, restaurant.id);
+  const phoneToCheck = otpProof?.phone ?? (otpEnabled ? null : normalizedPhone);
+
+  if (otpEnabled && !phoneToCheck) {
+    res.status(401).json({
+      error: "Phone verification via OTP is required.",
+      code: "PHONE_VERIFICATION_REQUIRED",
+    });
+    return;
+  }
+
+  const [activeStay] = await db
+    .select({
+      id: hotelStaySessions.id,
+      customerPhone: hotelStaySessions.customerPhone,
+      roomPhoneLock: hotelStaySessions.roomPhoneLock,
+    })
+    .from(hotelStaySessions)
+    .where(
+      and(
+        eq(hotelStaySessions.restaurantId, restaurant.id),
+        eq(hotelStaySessions.roomId, roomId),
+        eq(hotelStaySessions.status, "active"),
+      ),
+    )
+    .limit(1);
+
+  if (!activeStay) {
+    res.status(409).json({
+      error: "No active stay found for this room.",
+      code: "ROOM_NOT_CHECKED_IN",
+    });
+    return;
+  }
+
+  if (activeStay.roomPhoneLock) {
+    if (!phoneToCheck) {
+      res.status(400).json({ error: "Mobile number is required for this room.", code: "PHONE_REQUIRED" });
+      return;
+    }
+    if (activeStay.customerPhone !== phoneToCheck) {
+      res.status(403).json({
+        error: "This room is locked to the checked-in guest phone number.",
+        code: "ROOM_LOCKED_PHONE_MISMATCH",
+      });
+      return;
+    }
+  }
+
+  const rows = await db
+    .select({
+      id: hotelAmenityRequests.id,
+      roomId: hotelAmenityRequests.roomId,
+      roomNumber: hotelAmenityRequests.roomNumberSnapshot,
+      floorName: hotelAmenityRequests.floorNameSnapshot,
+      amenityId: hotelAmenityRequests.amenityId,
+      amenityName: hotelAmenityRequests.amenityNameSnapshot,
+      quantity: hotelAmenityRequests.quantity,
+      status: hotelAmenityRequests.status,
+      notes: hotelAmenityRequests.notes,
+      requestedAt: hotelAmenityRequests.requestedAt,
+      updatedAt: hotelAmenityRequests.updatedAt,
+    })
+    .from(hotelAmenityRequests)
+    .where(
+      and(
+        eq(hotelAmenityRequests.restaurantId, restaurant.id),
+        eq(hotelAmenityRequests.hotelStaySessionId, activeStay.id),
+      ),
+    )
+    .orderBy(desc(hotelAmenityRequests.requestedAt), desc(hotelAmenityRequests.id));
+
+  res.json({
+    requests: rows.map((r) => ({
+      ...r,
+      notes: r.notes ?? null,
+      isComplimentary: true,
+      chargeAmount: 0,
+      requestedAt: r.requestedAt.toISOString(),
+      updatedAt: r.updatedAt.toISOString(),
+    })),
+  });
+};
+
 router.get("/menu/customer/orders/segmented", getCustomerOrdersSegmented);
 router.get("/menu/customer/orders", getCustomerOrders);
 router.get("/menu/:restaurantId", getPublicMenu);
@@ -2574,6 +3009,8 @@ router.post("/menu/:restaurantId/hotel/verify-phone/request-otp", requestHotelPh
 router.post("/menu/:restaurantId/hotel/verify-phone/confirm", confirmHotelPhoneOtp);
 router.get("/menu/:restaurantId/hotel/active-stay", getVerifiedActiveStay);
 router.post("/menu/:restaurantId/hotel/rooms/:roomId/check-access", checkHotelRoomAccess);
+router.get("/menu/:restaurantId/hotel/amenity-requests", listHotelAmenityRequests);
+router.post("/menu/:restaurantId/hotel/amenity-requests", createHotelAmenityRequest);
 router.get("/menu/:restaurantId/payment-qr", getPaymentQr);
 router.post("/menu/:restaurantId/razorpay-order", createRazorpayOrder);
 router.post("/menu/:restaurantId/orders", placeOrder);

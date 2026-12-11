@@ -9,6 +9,7 @@ interface Props {
   getQty: (id: number) => number;
   onAdd: (item: MenuItemData) => void;
   onRemove: (itemId: number) => void;
+  compactBottomPadding?: boolean;
 }
 
 export function MenuItemList({
@@ -18,12 +19,13 @@ export function MenuItemList({
   getQty,
   onAdd,
   onRemove,
+  compactBottomPadding = false,
 }: Props) {
   return (
     <div
       style={{
         padding: "8px 14px 0",
-        paddingBottom: "calc(96px + env(safe-area-inset-bottom, 0px))",
+        paddingBottom: compactBottomPadding ? "16px" : "calc(96px + env(safe-area-inset-bottom, 0px))",
         maxWidth: "640px",
         margin: "0 auto",
       }}

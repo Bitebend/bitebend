@@ -1,10 +1,13 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { AppShell } from "@/components/layout/AppShell";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, API_BASE, resolveImageUrl } from "@/lib/api";
 import { formatSingleTableLabel } from "@/lib/tableLabel";
 import { useAuth } from "@/contexts/AuthContext";
 import type {
+  AmenityRequestStatus,
+  HotelAmenityRequest,
+  HotelComplimentaryAmenity,
   HotelOverviewResponse,
   HotelFloor,
   HotelRoom,
@@ -49,11 +52,15 @@ import {
   Clock,
   Pencil,
   RefreshCw,
+  Sparkles,
+  ClipboardList,
+  ImagePlus,
+  ImageOff,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { QRCodeCanvas } from "qrcode.react";
 
-type HotelTab = "stays" | "rooms" | "analytics" | "settings";
+type HotelTab = "stays" | "rooms" | "amenities" | "requests" | "analytics" | "settings";
 type AnalyticsRange = "today" | "yesterday" | "7days" | "30days" | "all" | "custom";
 
 function formatCurrency(val: number | null | undefined) {
@@ -182,6 +189,26 @@ export default function HotelManagement() {
   const [analytics, setAnalytics] = useState<HotelRevenueAnalytics | null>(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
 
+  // Complimentary amenities & room requests state
+  const [amenities, setAmenities] = useState<HotelComplimentaryAmenity[]>([]);
+  const [amenitiesLoading, setAmenitiesLoading] = useState(false);
+  const [amenityDialogOpen, setAmenityDialogOpen] = useState(false);
+  const [editingAmenity, setEditingAmenity] = useState<HotelComplimentaryAmenity | null>(null);
+  const [amenityName, setAmenityName] = useState("");
+  const [amenityDescription, setAmenityDescription] = useState("");
+  const [amenityMaxQty, setAmenityMaxQty] = useState("2");
+  const [amenityDisplayOrder, setAmenityDisplayOrder] = useState("0");
+  const [amenityIsActive, setAmenityIsActive] = useState(true);
+  const [amenityImageUrl, setAmenityImageUrl] = useState<string | null>(null);
+  const [amenityUploading, setAmenityUploading] = useState(false);
+  const [savingAmenity, setSavingAmenity] = useState(false);
+  const amenityFileRef = useRef<HTMLInputElement>(null);
+
+  const [amenityRequests, setAmenityRequests] = useState<HotelAmenityRequest[]>([]);
+  const [amenityRequestsLoading, setAmenityRequestsLoading] = useState(false);
+  const [requestStatusFilter, setRequestStatusFilter] = useState<AmenityRequestStatus | "all">("all");
+  const [updatingRequestId, setUpdatingRequestId] = useState<number | null>(null);
+
   const loadOverview = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     else setRefreshing(true);
@@ -212,6 +239,34 @@ export default function HotelManagement() {
     }
   }, [stayStatusFilter, stayFloorFilter, stayPaymentFilter]);
 
+  const loadAmenities = useCallback(async () => {
+    setAmenitiesLoading(true);
+    try {
+      const data = await apiFetch<HotelComplimentaryAmenity[]>("/owner/hotel/amenities");
+      setAmenities(data);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load complimentary amenities");
+    } finally {
+      setAmenitiesLoading(false);
+    }
+  }, []);
+
+  const loadAmenityRequests = useCallback(async () => {
+    setAmenityRequestsLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (requestStatusFilter !== "all") params.set("status", requestStatusFilter);
+      const data = await apiFetch<HotelAmenityRequest[]>(
+        `/owner/hotel/amenity-requests?${params.toString()}`,
+      );
+      setAmenityRequests(data);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load room amenity requests");
+    } finally {
+      setAmenityRequestsLoading(false);
+    }
+  }, [requestStatusFilter]);
+
   const loadAnalytics = useCallback(async (range: AnalyticsRange, from?: string, to?: string) => {
     setAnalyticsLoading(true);
     try {
@@ -240,8 +295,10 @@ export default function HotelManagement() {
   useEffect(() => {
     if (isHotelOwner && overview?.businessType === "hotel") {
       void loadStays();
+      void loadAmenities();
+      void loadAmenityRequests();
     }
-  }, [isHotelOwner, overview?.businessType, loadStays]);
+  }, [isHotelOwner, overview?.businessType, loadStays, loadAmenities, loadAmenityRequests]);
 
   useEffect(() => {
     if (isHotelOwner && activeTab === "analytics" && analyticsRange !== "custom") {
@@ -250,11 +307,11 @@ export default function HotelManagement() {
   }, [isHotelOwner, activeTab, analyticsRange, loadAnalytics]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadOverview(true), loadStays()]);
+    await Promise.all([loadOverview(true), loadStays(), loadAmenities(), loadAmenityRequests()]);
     if (activeTab === "analytics" && analyticsRange !== "custom") {
       await loadAnalytics(analyticsRange);
     }
-  }, [loadOverview, loadStays, activeTab, analyticsRange, loadAnalytics]);
+  }, [loadOverview, loadStays, loadAmenities, loadAmenityRequests, activeTab, analyticsRange, loadAnalytics]);
 
   const openStayDetail = async (stayId: number) => {
     setDetailStayId(stayId);
@@ -655,6 +712,132 @@ export default function HotelManagement() {
     }
   };
 
+  // Complimentary Amenity Handlers
+  const openAddAmenity = () => {
+    setEditingAmenity(null);
+    setAmenityName("");
+    setAmenityDescription("");
+    setAmenityMaxQty("2");
+    setAmenityDisplayOrder(String(amenities.length));
+    setAmenityIsActive(true);
+    setAmenityImageUrl(null);
+    setAmenityDialogOpen(true);
+  };
+
+  const openEditAmenity = (item: HotelComplimentaryAmenity) => {
+    setEditingAmenity(item);
+    setAmenityName(item.name);
+    setAmenityDescription(item.description ?? "");
+    setAmenityMaxQty(String(item.maxQuantity));
+    setAmenityDisplayOrder(String(item.displayOrder));
+    setAmenityIsActive(item.isActive);
+    setAmenityImageUrl(item.imageUrl ?? null);
+    setAmenityDialogOpen(true);
+  };
+
+  const handleUploadAmenityImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setAmenityUploading(true);
+    try {
+      const formData = new FormData();
+      formData.append("image", file, file.name);
+      const res = await fetch(`${API_BASE}/owner/upload-image`, {
+        method: "POST",
+        credentials: "include",
+        body: formData,
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error((body as { error?: string }).error ?? "Image upload failed");
+      }
+      const data = (await res.json()) as { imageUrl: string };
+      setAmenityImageUrl(data.imageUrl);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to upload image");
+    } finally {
+      setAmenityUploading(false);
+    }
+  };
+
+  const handleSaveAmenity = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!amenityName.trim()) return;
+    const parsedMax = parseInt(amenityMaxQty, 10);
+    const parsedOrder = parseInt(amenityDisplayOrder, 10);
+    setSavingAmenity(true);
+    try {
+      const payload = {
+        name: amenityName.trim(),
+        description: amenityDescription.trim() || null,
+        imageUrl: amenityImageUrl,
+        maxQuantity: Number.isNaN(parsedMax) ? 2 : Math.min(20, Math.max(1, parsedMax)),
+        displayOrder: Number.isNaN(parsedOrder) ? 0 : parsedOrder,
+        isActive: amenityIsActive,
+      };
+      if (editingAmenity) {
+        await apiFetch(`/owner/hotel/amenities/${editingAmenity.id}`, {
+          method: "PATCH",
+          body: JSON.stringify(payload),
+        });
+        toast.success("Complimentary amenity updated");
+      } else {
+        await apiFetch("/owner/hotel/amenities", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        toast.success("Complimentary amenity added");
+      }
+      setAmenityDialogOpen(false);
+      await loadAmenities();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save amenity");
+    } finally {
+      setSavingAmenity(false);
+    }
+  };
+
+  const handleToggleAmenityActive = async (item: HotelComplimentaryAmenity) => {
+    try {
+      await apiFetch(`/owner/hotel/amenities/${item.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ isActive: !item.isActive }),
+      });
+      toast.success(item.isActive ? `${item.name} hidden from Room Service` : `${item.name} enabled for Room Service`);
+      await loadAmenities();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update amenity");
+    }
+  };
+
+  const handleDeleteAmenity = async (item: HotelComplimentaryAmenity) => {
+    if (!confirm(`Delete "${item.name}"?`)) return;
+    try {
+      await apiFetch(`/owner/hotel/amenities/${item.id}`, { method: "DELETE" });
+      toast.success("Amenity deleted");
+      await loadAmenities();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Cannot delete amenity");
+    }
+  };
+
+  const handleUpdateRequestStatus = async (reqId: number, status: AmenityRequestStatus) => {
+    setUpdatingRequestId(reqId);
+    try {
+      await apiFetch(`/owner/hotel/amenity-requests/${reqId}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ status }),
+      });
+      toast.success(`Request marked ${status}`);
+      await loadAmenityRequests();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update request status");
+    } finally {
+      setUpdatingRequestId(null);
+    }
+  };
+
   if (!isHotelOwner) {
     return (
       <AppShell>
@@ -795,6 +978,17 @@ export default function HotelManagement() {
                 [
                   { key: "stays", label: "Guest Stays", icon: BedDouble },
                   { key: "rooms", label: "Floors & Rooms", icon: Building2 },
+                  { key: "amenities", label: "Complimentary Amenities", icon: Sparkles },
+                  {
+                    key: "requests",
+                    label: (() => {
+                      const openCount = amenityRequests.filter(
+                        (r) => r.status === "pending" || r.status === "processing",
+                      ).length;
+                      return openCount > 0 ? `Room Requests (${openCount})` : "Room Requests";
+                    })(),
+                    icon: ClipboardList,
+                  },
                   { key: "analytics", label: "Hotel Analytics", icon: BarChart3 },
                   { key: "settings", label: "Settings & Common QR", icon: Settings2 },
                 ] as const
@@ -1211,6 +1405,253 @@ export default function HotelManagement() {
               </div>
             )}
 
+            {/* ── TAB: COMPLIMENTARY AMENITIES ────────────────────────────────── */}
+            {activeTab === "amenities" && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-bold text-base">Complimentary Hotel Amenities</h2>
+                    <p className="text-xs text-muted-foreground">
+                      Visible exclusively under Room Service (₹0 non-billable). Examples: Towel, Soap, Shampoo, Water Bottle, Additional Pillow.
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    className="bg-sky-600 hover:bg-sky-700 text-white"
+                    onClick={openAddAmenity}
+                  >
+                    <Plus className="w-4 h-4 mr-1.5" /> Add Complimentary Item
+                  </Button>
+                </div>
+
+                {amenitiesLoading ? (
+                  <div className="py-12 flex justify-center">
+                    <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+                  </div>
+                ) : amenities.length === 0 ? (
+                  <div className="bg-card border border-dashed border-border rounded-xl py-12 text-center text-muted-foreground">
+                    <Sparkles className="w-9 h-9 mx-auto mb-2 opacity-30" />
+                    <p className="font-medium text-sm text-foreground">No complimentary amenities configured yet</p>
+                    <p className="text-xs mt-1">
+                      Add complimentary services like Towel, Soap, or Water Bottle for checked-in Room Service guests.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {amenities.map((item) => (
+                      <div
+                        key={item.id}
+                        className={cn(
+                          "bg-card border rounded-xl p-4 flex flex-col justify-between gap-3",
+                          item.isActive ? "border-border" : "border-border bg-muted/40 opacity-75",
+                        )}
+                      >
+                        <div className="flex items-start gap-3">
+                          {item.imageUrl ? (
+                            <img
+                              src={resolveImageUrl(item.imageUrl)!}
+                              alt={item.name}
+                              className="w-14 h-14 rounded-lg object-cover border border-border shrink-0"
+                            />
+                          ) : (
+                            <div className="w-14 h-14 rounded-lg bg-sky-50 border border-sky-200 text-sky-600 flex items-center justify-center shrink-0">
+                              <Sparkles className="w-5 h-5" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <p className="font-semibold text-sm truncate">{item.name}</p>
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">
+                                Complimentary ₹0
+                              </span>
+                            </div>
+                            {item.description && (
+                              <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{item.description}</p>
+                            )}
+                            <p className="text-[11px] text-muted-foreground mt-1">
+                              Max {item.maxQuantity} per request · Order #{item.displayOrder}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-border">
+                          <div className="flex items-center gap-2">
+                            <Switch
+                              checked={item.isActive}
+                              onCheckedChange={() => void handleToggleAmenityActive(item)}
+                            />
+                            <span className="text-xs text-muted-foreground">
+                              {item.isActive ? "Active" : "Hidden"}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 w-7 p-0"
+                              onClick={() => openEditAmenity(item)}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-7 w-7 p-0 text-destructive hover:text-destructive"
+                              onClick={() => void handleDeleteAmenity(item)}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* ── TAB: ROOM AMENITY REQUESTS ─────────────────────────────────── */}
+            {activeTab === "requests" && (
+              <div className="space-y-4">
+                <div className="bg-card border border-border rounded-xl p-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap gap-1 bg-muted p-0.5 rounded-lg">
+                    {(
+                      [
+                        { key: "all", label: "All" },
+                        { key: "pending", label: "Pending" },
+                        { key: "processing", label: "Processing" },
+                        { key: "delivered", label: "Delivered" },
+                        { key: "cancelled", label: "Cancelled" },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.key}
+                        onClick={() => setRequestStatusFilter(f.key)}
+                        className={cn(
+                          "text-xs px-2.5 py-1 rounded-md font-medium transition-all",
+                          requestStatusFilter === f.key
+                            ? "bg-background text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    onClick={() => void loadAmenityRequests()}
+                    disabled={amenityRequestsLoading}
+                  >
+                    <RefreshCw className={cn("w-3.5 h-3.5 mr-1", amenityRequestsLoading && "animate-spin")} />
+                    Refresh
+                  </Button>
+                </div>
+
+                {amenityRequestsLoading ? (
+                  <div className="py-12 flex justify-center">
+                    <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+                  </div>
+                ) : amenityRequests.length === 0 ? (
+                  <div className="bg-card border border-dashed border-border rounded-xl py-12 text-center text-muted-foreground">
+                    <ClipboardList className="w-9 h-9 mx-auto mb-2 opacity-30" />
+                    <p className="font-medium text-sm text-foreground">No room service requests found</p>
+                    <p className="text-xs mt-1">
+                      Complimentary room service requests placed by checked-in guests appear here and in Waiter dashboards.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {amenityRequests.map((reqItem) => {
+                      const isFinal = reqItem.status === "delivered" || reqItem.status === "cancelled";
+                      return (
+                        <div key={reqItem.id} className="bg-card border border-border rounded-xl p-4 space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-sm">
+                                  Room {reqItem.roomNumber}
+                                </span>
+                                <span className="text-xs text-muted-foreground">
+                                  ({reqItem.floorName})
+                                </span>
+                                <span className="text-[10px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-700">
+                                  Complimentary ₹0
+                                </span>
+                              </div>
+                              <p className="text-sm font-medium mt-1">
+                                {reqItem.quantity}× {reqItem.amenityName}
+                              </p>
+                              <p className="text-xs text-muted-foreground">
+                                Guest: {reqItem.customerName} · {formatDateTime(reqItem.requestedAt)}
+                              </p>
+                              {reqItem.notes && (
+                                <p className="text-xs text-sky-900 bg-sky-50 border border-sky-100 rounded px-2 py-1 mt-1.5">
+                                  Note: {reqItem.notes}
+                                </p>
+                              )}
+                              {reqItem.handledByStaffName && (
+                                <p className="text-[11px] text-muted-foreground mt-1">
+                                  Staff: {reqItem.handledByStaffName}
+                                </p>
+                              )}
+                            </div>
+
+                            <span
+                              className={cn(
+                                "text-[11px] font-semibold px-2.5 py-0.5 rounded-full capitalize shrink-0",
+                                reqItem.status === "pending" && "bg-amber-100 text-amber-800",
+                                reqItem.status === "processing" && "bg-sky-100 text-sky-800",
+                                reqItem.status === "delivered" && "bg-emerald-100 text-emerald-800",
+                                reqItem.status === "cancelled" && "bg-slate-100 text-slate-600",
+                              )}
+                            >
+                              {reqItem.status}
+                            </span>
+                          </div>
+
+                          {!isFinal && (
+                            <div className="flex flex-wrap gap-2 pt-2 border-t border-border">
+                              {reqItem.status === "pending" && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs border-sky-200 text-sky-700 hover:bg-sky-50"
+                                  disabled={updatingRequestId === reqItem.id}
+                                  onClick={() => void handleUpdateRequestStatus(reqItem.id, "processing")}
+                                >
+                                  Start Processing
+                                </Button>
+                              )}
+                              <Button
+                                size="sm"
+                                className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                                disabled={updatingRequestId === reqItem.id}
+                                onClick={() => void handleUpdateRequestStatus(reqItem.id, "delivered")}
+                              >
+                                Mark Delivered
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="h-7 text-xs text-destructive hover:text-destructive ml-auto"
+                                disabled={updatingRequestId === reqItem.id}
+                                onClick={() => void handleUpdateRequestStatus(reqItem.id, "cancelled")}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* ── TAB 3: HOTEL ANALYTICS ───────────────────────────────────────── */}
             {activeTab === "analytics" && (
               <div className="space-y-4">
@@ -1363,7 +1804,7 @@ export default function HotelManagement() {
                         </div>
                       </div>
                       <p className="text-xs text-muted-foreground leading-relaxed">
-                        Guests scan this single QR code from any room or dining table, choose Room Service, Dine In, or Take Away using their checked-in phone number for room-locked rooms, and place orders directly.
+                        Guests scan this single QR code from any room or dining table, choose Room Service or Table Dine-in using their checked-in phone number for room-locked rooms, and place orders directly.
                       </p>
                     </div>
                   </div>
@@ -2107,6 +2548,125 @@ export default function HotelManagement() {
               </Button>
             )}
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Complimentary Amenity Modal ──────────────────────────────────── */}
+      <Dialog open={amenityDialogOpen} onOpenChange={setAmenityDialogOpen}>
+        <DialogContent className="sm:max-w-[440px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-sky-600" />
+              {editingAmenity ? "Edit Complimentary Amenity" : "Add Complimentary Amenity"}
+            </DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleSaveAmenity} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label>Amenity Name *</Label>
+              <Input
+                placeholder="e.g. Towel, Soap, Shampoo, Water Bottle, Pillow"
+                value={amenityName}
+                onChange={(e) => setAmenityName(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label>Description (Optional)</Label>
+              <Input
+                placeholder="e.g. Fresh bath towel delivered to your room"
+                value={amenityDescription}
+                onChange={(e) => setAmenityDescription(e.target.value)}
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label>Max Qty / Request</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={amenityMaxQty}
+                  onChange={(e) => setAmenityMaxQty(e.target.value)}
+                  required
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label>Display Order</Label>
+                <Input
+                  type="number"
+                  value={amenityDisplayOrder}
+                  onChange={(e) => setAmenityDisplayOrder(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <Label>Photo (Optional)</Label>
+              <div className="flex items-center gap-3">
+                <div className="w-16 h-16 rounded-lg border border-border bg-muted/30 flex items-center justify-center overflow-hidden shrink-0">
+                  {amenityImageUrl ? (
+                    <img
+                      src={resolveImageUrl(amenityImageUrl)!}
+                      alt="Amenity"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <ImagePlus className="w-5 h-5 text-muted-foreground" />
+                  )}
+                </div>
+                <div className="flex-1 flex flex-wrap gap-2">
+                  <input
+                    ref={amenityFileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={handleUploadAmenityImage}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={amenityUploading}
+                    onClick={() => amenityFileRef.current?.click()}
+                  >
+                    {amenityUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <ImagePlus className="w-3.5 h-3.5 mr-1" />}
+                    {amenityImageUrl ? "Change Image" : "Upload Image"}
+                  </Button>
+                  {amenityImageUrl && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="text-destructive"
+                      onClick={() => setAmenityImageUrl(null)}
+                    >
+                      <ImageOff className="w-3.5 h-3.5 mr-1" /> Remove
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between rounded-xl border border-border p-3 bg-muted/30">
+              <div>
+                <p className="text-sm font-medium">Available for Room Service</p>
+                <p className="text-xs text-muted-foreground">Always ₹0 complimentary — never billed</p>
+              </div>
+              <Switch checked={amenityIsActive} onCheckedChange={setAmenityIsActive} />
+            </div>
+
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setAmenityDialogOpen(false)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={savingAmenity || amenityUploading} className="bg-sky-600 hover:bg-sky-700 text-white">
+                {savingAmenity && <Loader2 className="w-4 h-4 animate-spin mr-1.5" />}
+                Save Amenity
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
     </AppShell>

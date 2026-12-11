@@ -287,6 +287,8 @@ export interface MenuItem {
   isAvailable: boolean;
   isVeg: boolean;
   displayOrder: number;
+  availableForRoomService?: boolean;
+  availableForDineIn?: boolean;
 }
 
 export interface RestaurantTable {
@@ -296,6 +298,7 @@ export interface RestaurantTable {
   area: string | null;
   qrCodeUrl: string | null;
   isOccupied: boolean;
+  isActive?: boolean;
 }
 
 export interface OrderItem {
@@ -1117,3 +1120,56 @@ export interface OwnerPhoneSearchResponse {
   };
 }
 
+export type AmenityRequestStatus = "pending" | "processing" | "delivered" | "cancelled";
+
+export interface HotelComplimentaryAmenity {
+  id: number;
+  restaurantId: number;
+  name: string;
+  description: string | null;
+  imageUrl: string | null;
+  maxQuantity: number;
+  isActive: boolean;
+  displayOrder: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HotelAmenityRequest {
+  id: number;
+  restaurantId: number;
+  hotelStaySessionId: number;
+  roomId: number;
+  floorId: number;
+  roomNumber: string;
+  floorName: string;
+  customerName: string;
+  customerPhone: string;
+  amenityId: number;
+  amenityName: string;
+  quantity: number;
+  status: AmenityRequestStatus;
+  notes: string | null;
+  handledByStaffId: number | null;
+  handledByStaffName: string | null;
+  handledByUserId: number | null;
+  requestedAt: string;
+  updatedAt: string;
+}
+
+export interface WaiterAmenityRequest {
+  id: number;
+  roomId: number;
+  floorId: number;
+  roomNumber: string;
+  floorName: string;
+  customerName: string;
+  amenityId: number;
+  amenityName: string;
+  quantity: number;
+  status: AmenityRequestStatus;
+  notes: string | null;
+  handledByStaffId: number | null;
+  requestedAt: string;
+  updatedAt: string;
+}

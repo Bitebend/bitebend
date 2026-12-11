@@ -120,7 +120,7 @@ export function LandingView({
 }: Props) {
   const isHotel = restaurant.businessType === "hotel";
   const otpRequired = hotel?.otpRequired === true;
-  const hideDineIn = takeAwayOnly || noDineInTables;
+  const hideDineIn = isHotel ? false : (takeAwayOnly || noDineInTables);
   const hotelFloors = hotel?.floors ?? [];
   const hotelRooms = hotel?.rooms ?? [];
   const roomsOnFloor = selectedFloorId !== null
@@ -157,7 +157,7 @@ export function LandingView({
         );
   const isCtaDisabled = !isReadyToContinue || checkingAvailability;
 
-  const compactCard = isHotel && !hideDineIn;
+  const compactCard = false;
 
   /* ── Option-card style factory ───────────────────────────── */
   const optionCard = (active: boolean): React.CSSProperties => ({
@@ -287,7 +287,7 @@ export function LandingView({
             How would you like to order?
           </h2>
           <p style={{ fontSize: "12px", color: C.muted, textAlign: "center", marginBottom: "20px" }}>
-            Choose your preference to continue
+            {isHotel ? "Choose Room Service or Table Dine-in" : "Choose your preference to continue"}
           </p>
 
           {/* ── Order mode option row ─────────────────────────── */}
@@ -339,8 +339,12 @@ export function LandingView({
                   <UtensilsCrossed style={{ width: compactCard ? "19px" : "22px", height: compactCard ? "19px" : "22px", color: orderType === "dine_in" ? C.orange : C.muted }} />
                 </div>
                 <div style={{ textAlign: "center" }}>
-                  <p style={{ fontSize: compactCard ? "12px" : "14px", fontWeight: 700, color: C.ink, lineHeight: "1.2" }}>Dine In</p>
-                  <p style={{ fontSize: "10px", color: C.muted, marginTop: "2px" }}>Eat at restaurant</p>
+                  <p style={{ fontSize: compactCard ? "12px" : "14px", fontWeight: 700, color: C.ink, lineHeight: "1.2" }}>
+                    {isHotel ? "Table Dine-in" : "Dine In"}
+                  </p>
+                  <p style={{ fontSize: "10px", color: C.muted, marginTop: "2px" }}>
+                    {isHotel ? "Dine at hotel table" : "Eat at restaurant"}
+                  </p>
                 </div>
                 {orderType === "dine_in" && (
                   <div style={{
@@ -354,35 +358,37 @@ export function LandingView({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setOrderType("take_away");
-                setSelectedArea(null);
-                setManualTableNumber("");
-                setSelectedTableId(null);
-                setTableInputError("");
-                onClearRoomAccessError?.();
-              }}
-              style={optionCard(orderType === "take_away")}
-            >
-              <div style={iconWrap(orderType === "take_away")}>
-                <ShoppingBag style={{ width: compactCard ? "19px" : "22px", height: compactCard ? "19px" : "22px", color: orderType === "take_away" ? C.orange : C.muted }} />
-              </div>
-              <div style={{ textAlign: "center" }}>
-                <p style={{ fontSize: compactCard ? "12px" : "14px", fontWeight: 700, color: C.ink, lineHeight: "1.2" }}>Take Away</p>
-                <p style={{ fontSize: "10px", color: C.muted, marginTop: "2px" }}>Pick up &amp; go</p>
-              </div>
-              {orderType === "take_away" && (
-                <div style={{
-                  width: "20px", height: "20px", borderRadius: "50%",
-                  backgroundColor: C.orange,
-                  display: "flex", alignItems: "center", justifyContent: "center",
-                }}>
-                  <CheckCircle2 style={{ width: "13px", height: "13px", color: "#fff" }} />
+            {!isHotel && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderType("take_away");
+                  setSelectedArea(null);
+                  setManualTableNumber("");
+                  setSelectedTableId(null);
+                  setTableInputError("");
+                  onClearRoomAccessError?.();
+                }}
+                style={optionCard(orderType === "take_away")}
+              >
+                <div style={iconWrap(orderType === "take_away")}>
+                  <ShoppingBag style={{ width: compactCard ? "19px" : "22px", height: compactCard ? "19px" : "22px", color: orderType === "take_away" ? C.orange : C.muted }} />
                 </div>
-              )}
-            </button>
+                <div style={{ textAlign: "center" }}>
+                  <p style={{ fontSize: compactCard ? "12px" : "14px", fontWeight: 700, color: C.ink, lineHeight: "1.2" }}>Take Away</p>
+                  <p style={{ fontSize: "10px", color: C.muted, marginTop: "2px" }}>Pick up &amp; go</p>
+                </div>
+                {orderType === "take_away" && (
+                  <div style={{
+                    width: "20px", height: "20px", borderRadius: "50%",
+                    backgroundColor: C.orange,
+                    display: "flex", alignItems: "center", justifyContent: "center",
+                  }}>
+                    <CheckCircle2 style={{ width: "13px", height: "13px", color: "#fff" }} />
+                  </div>
+                )}
+              </button>
+            )}
           </div>
 
           {/* ── Hotel Room Service: Floor + Room + OTP Verification ─ */}
@@ -398,7 +404,7 @@ export function LandingView({
                     No rooms are configured yet
                   </p>
                   <p style={{ fontSize: "11px", color: C.muted, marginTop: "3px" }}>
-                    Please ask hotel reception for assistance or choose Take Away.
+                    Please ask hotel reception for assistance or choose Table Dine-in.
                   </p>
                 </div>
               ) : (
@@ -804,7 +810,7 @@ export function LandingView({
                 <div>
                   <label style={{ display: "flex", alignItems: "center", gap: "5px", fontSize: "13px", fontWeight: 600, color: C.ink, marginBottom: "8px" }}>
                     <UtensilsCrossed style={{ width: "13px", height: "13px", color: C.orange }} />
-                    Your {restaurant.seatingLabel} Number
+                    Your {restaurant.seatingLabel ?? "Table"} Number
                     {selectedArea && (
                       <span style={{ fontSize: "11px", color: C.muted, fontWeight: 400 }}>· {selectedArea}</span>
                     )}
@@ -854,10 +860,14 @@ export function LandingView({
                       backgroundColor: C.mutedBg, padding: "16px 12px", textAlign: "center",
                     }}>
                       <p style={{ fontSize: "13px", color: C.muted, fontWeight: 500 }}>
-                        No {restaurant.seatingLabel?.toLowerCase() ?? "table"}s configured
+                        {isHotel
+                          ? "No dining tables currently configured"
+                          : `No ${restaurant.seatingLabel?.toLowerCase() ?? "table"}s configured`}
                       </p>
                       <p style={{ fontSize: "11px", color: C.muted, opacity: 0.7, marginTop: "3px" }}>
-                        Please ask staff for assistance
+                        {isHotel
+                          ? "Please ask hotel staff for assistance or choose Room Service."
+                          : "Please ask staff for assistance"}
                       </p>
                     </div>
                   )}

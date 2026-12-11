@@ -3,9 +3,16 @@ import { UtensilsCrossed, ShoppingBag, Receipt, BedDouble } from "lucide-react";
 import { MenuHeader } from "./MenuHeader";
 import { CategoryTabs } from "./CategoryTabs";
 import { MenuItemList } from "./MenuItemList";
+import { ComplimentaryAmenitiesSection } from "./ComplimentaryAmenitiesSection";
 import { CartBar } from "./CartBar";
 import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
-import type { RestaurantData, CategoryData, MenuItemData, OrderType } from "./types";
+import type {
+  RestaurantData,
+  CategoryData,
+  MenuItemData,
+  OrderType,
+  HotelComplimentaryAmenityPublic,
+} from "./types";
 
 interface Props {
   restaurant: RestaurantData;
@@ -16,8 +23,17 @@ interface Props {
   searchQuery: string;
   orderType: OrderType | null;
   manualTableNumber: string;
+  selectedRoomId?: number | null;
   selectedRoomNumber?: string;
   selectedFloorName?: string;
+  complimentaryAmenities?: HotelComplimentaryAmenityPublic[];
+  guestPhone?: string;
+  onGuestPhoneChange?: (phone: string) => void;
+  verifiedPhoneTenDigit?: string | null;
+  hotelPhoneToken?: string;
+  otpRequired?: boolean;
+  guestName?: string;
+  modeSwitchNotice?: string;
   takeAwayOnly: boolean;
   itemCount: number;
   subtotal: number;
@@ -41,7 +57,17 @@ export function MenuView({
   searchQuery,
   orderType,
   manualTableNumber,
+  selectedRoomId = null,
   selectedRoomNumber,
+  selectedFloorName,
+  complimentaryAmenities = [],
+  guestPhone = "",
+  onGuestPhoneChange,
+  verifiedPhoneTenDigit = null,
+  hotelPhoneToken = "",
+  otpRequired = false,
+  guestName = "",
+  modeSwitchNotice = "",
   takeAwayOnly,
   itemCount,
   subtotal,
@@ -56,6 +82,7 @@ export function MenuView({
   onMyOrders,
 }: Props) {
   const [, setLocation] = useLocation();
+  const isHotelRoomService = restaurant.businessType === "hotel" && orderType === "room_service";
 
   const modeLabel =
     orderType === "take_away"
@@ -197,6 +224,25 @@ export function MenuView({
         />
       </div>
 
+      {modeSwitchNotice && (
+        <div style={{ maxWidth: "640px", margin: "10px auto 0", padding: "0 14px" }}>
+          <div
+            role="status"
+            style={{
+              backgroundColor: "#fff7ed",
+              border: "1px solid #fed7aa",
+              color: "#9a3412",
+              borderRadius: "12px",
+              padding: "9px 12px",
+              fontSize: "12px",
+              fontWeight: 600,
+            }}
+          >
+            {modeSwitchNotice}
+          </div>
+        </div>
+      )}
+
       <MenuItemList
         filteredCategories={filteredCategories}
         allItems={allItems}
@@ -204,7 +250,25 @@ export function MenuView({
         getQty={getQty}
         onAdd={onAdd}
         onRemove={onRemove}
+        compactBottomPadding={isHotelRoomService && complimentaryAmenities.length > 0}
       />
+
+      {isHotelRoomService && (
+        <ComplimentaryAmenitiesSection
+          restaurantId={restaurant.id}
+          amenities={complimentaryAmenities}
+          roomId={selectedRoomId}
+          roomNumber={selectedRoomNumber}
+          floorName={selectedFloorName}
+          guestPhone={guestPhone}
+          onGuestPhoneChange={onGuestPhoneChange}
+          verifiedPhoneTenDigit={verifiedPhoneTenDigit}
+          hotelPhoneToken={hotelPhoneToken}
+          otpRequired={otpRequired}
+          defaultGuestName={guestName}
+        />
+      )}
+
       <CartBar itemCount={itemCount} subtotal={subtotal} onOpen={onOpenCart} />
     </div>
   );

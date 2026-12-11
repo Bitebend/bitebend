@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { AppShell } from "@/components/layout/AppShell";
 import { apiFetch, API_BASE, resolveImageUrl } from "@/lib/api";
+import { useAuth } from "@/contexts/AuthContext";
 import type { MenuCategory, MenuItem } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -18,6 +19,8 @@ import {
   Check,
   ImagePlus,
   ImageOff,
+  BedDouble,
+  UtensilsCrossed,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -29,6 +32,8 @@ interface ItemFormData {
   isVeg: boolean;
   isAvailable: boolean;
   imageUrl: string | null;
+  availableForRoomService: boolean;
+  availableForDineIn: boolean;
 }
 
 interface CatFormData {
@@ -37,6 +42,7 @@ interface CatFormData {
 
 interface ItemFormProps {
   catId: number;
+  isHotel: boolean;
   itemForm: ItemFormData;
   setItemForm: React.Dispatch<React.SetStateAction<ItemFormData>>;
   itemLoading: boolean;
@@ -119,7 +125,7 @@ function compressImage(file: File): Promise<Blob> {
 
 type UploadStatus = "idle" | "processing" | "uploading";
 
-function ItemForm({ itemForm, setItemForm, itemLoading, onSave, onCancel }: ItemFormProps) {
+function ItemForm({ isHotel, itemForm, setItemForm, itemLoading, onSave, onCancel }: ItemFormProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [uploadStatus, setUploadStatus] = useState<UploadStatus>("idle");
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -326,6 +332,54 @@ function ItemForm({ itemForm, setItemForm, itemLoading, onSave, onCancel }: Item
             </div>
           </div>
         </div>
+        {/* ── Service Availability (Hotel Only) ──────────────────────────── */}
+        {isHotel && (
+          <div className="col-span-2 space-y-1.5 pt-1 border-t border-border">
+            <Label className="text-xs">Hotel Service Availability</Label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setItemForm((f) => ({ ...f, availableForRoomService: !f.availableForRoomService }))
+                }
+                className={cn(
+                  "h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-between gap-2 transition-all",
+                  itemForm.availableForRoomService
+                    ? "bg-sky-50 border-sky-300 text-sky-800"
+                    : "border-border text-muted-foreground bg-background",
+                )}
+              >
+                <span className="flex items-center gap-1.5">
+                  <BedDouble className="w-3.5 h-3.5" />
+                  Room Service
+                </span>
+                <span className="text-[11px] font-semibold">
+                  {itemForm.availableForRoomService ? "Visible" : "Hidden"}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setItemForm((f) => ({ ...f, availableForDineIn: !f.availableForDineIn }))
+                }
+                className={cn(
+                  "h-9 px-3 rounded-lg border text-xs font-medium flex items-center justify-between gap-2 transition-all",
+                  itemForm.availableForDineIn
+                    ? "bg-orange-50 border-orange-300 text-orange-800"
+                    : "border-border text-muted-foreground bg-background",
+                )}
+              >
+                <span className="flex items-center gap-1.5">
+                  <UtensilsCrossed className="w-3.5 h-3.5" />
+                  Table Dine-in
+                </span>
+                <span className="text-[11px] font-semibold">
+                  {itemForm.availableForDineIn ? "Visible" : "Hidden"}
+                </span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="flex gap-2">
@@ -347,6 +401,8 @@ function ItemForm({ itemForm, setItemForm, itemLoading, onSave, onCancel }: Item
 }
 
 export default function MenuManagement() {
+  const { user } = useAuth();
+  const isHotel = user?.businessType === "hotel";
   const [categories, setCategories] = useState<MenuCategory[]>([]);
   const [items, setItems] = useState<MenuItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -367,6 +423,8 @@ export default function MenuManagement() {
     isVeg: true,
     isAvailable: true,
     imageUrl: null,
+    availableForRoomService: true,
+    availableForDineIn: true,
   });
 
   const [itemForm, setItemForm] = useState<ItemFormData>(emptyItemForm());
@@ -447,6 +505,8 @@ export default function MenuManagement() {
       isVeg: item.isVeg,
       isAvailable: item.isAvailable,
       imageUrl: item.imageUrl ?? null,
+      availableForRoomService: item.availableForRoomService ?? true,
+      availableForDineIn: item.availableForDineIn ?? true,
     });
   };
 
@@ -458,10 +518,16 @@ export default function MenuManagement() {
         categoryId: itemForm.categoryId,
         name: itemForm.name,
         description: itemForm.description || null,
-        price: parseInt(itemForm.price),
+        price: parseFloat(itemForm.price),
         isVeg: itemForm.isVeg,
         isAvailable: itemForm.isAvailable,
         imageUrl: itemForm.imageUrl ?? null,
+        ...(isHotel
+          ? {
+              availableForRoomService: itemForm.availableForRoomService,
+              availableForDineIn: itemForm.availableForDineIn,
+            }
+          : {}),
       };
       if (editingItemId) {
         await apiFetch(`/owner/menu-items/${editingItemId}`, {
@@ -505,6 +571,20 @@ export default function MenuManagement() {
     await apiFetch(`/owner/menu-items/${item.id}`, {
       method: "PUT",
       body: JSON.stringify({ isAvailable: !item.isAvailable }),
+    });
+    await fetchAll();
+  };
+
+  const toggleServiceMode = async (
+    item: MenuItem,
+    field: "availableForRoomService" | "availableForDineIn",
+  ) => {
+    const current = field === "availableForRoomService"
+      ? (item.availableForRoomService ?? true)
+      : (item.availableForDineIn ?? true);
+    await apiFetch(`/owner/menu-items/${item.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ [field]: !current }),
     });
     await fetchAll();
   };
@@ -645,6 +725,7 @@ export default function MenuManagement() {
                           {editingItemId === item.id ? (
                             <ItemForm
                               catId={item.categoryId}
+                              isHotel={isHotel}
                               itemForm={itemForm}
                               setItemForm={setItemForm}
                               itemLoading={itemLoading}
@@ -652,7 +733,7 @@ export default function MenuManagement() {
                               onCancel={handleCancelItem}
                             />
                           ) : (
-                            <div className="flex items-center gap-3 px-4 py-3 border-t border-border hover:bg-muted/20 transition-colors">
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 px-4 py-3 border-t border-border hover:bg-muted/20 transition-colors">
                               {/* Dish thumbnail or veg/non-veg dot */}
                               {item.imageUrl ? (
                                 <img
@@ -676,6 +757,38 @@ export default function MenuManagement() {
                                   )}
                                 </div>
                                 {item.description && <p className="text-xs text-muted-foreground truncate">{item.description}</p>}
+                                {isHotel && (
+                                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => void toggleServiceMode(item, "availableForRoomService")}
+                                      className={cn(
+                                        "inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border font-medium transition-colors",
+                                        item.availableForRoomService !== false
+                                          ? "border-sky-200 bg-sky-50 text-sky-700 hover:bg-sky-100"
+                                          : "border-border bg-muted/50 text-muted-foreground line-through hover:bg-muted",
+                                      )}
+                                      title="Toggle Room Service visibility"
+                                    >
+                                      <BedDouble className="w-3 h-3" />
+                                      Room Service
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void toggleServiceMode(item, "availableForDineIn")}
+                                      className={cn(
+                                        "inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded border font-medium transition-colors",
+                                        item.availableForDineIn !== false
+                                          ? "border-orange-200 bg-orange-50 text-orange-700 hover:bg-orange-100"
+                                          : "border-border bg-muted/50 text-muted-foreground line-through hover:bg-muted",
+                                      )}
+                                      title="Toggle Table Dine-in visibility"
+                                    >
+                                      <UtensilsCrossed className="w-3 h-3" />
+                                      Table Dine-in
+                                    </button>
+                                  </div>
+                                )}
                               </div>
                               <span className="font-semibold text-sm shrink-0">₹{item.price}</span>
                               <div className="flex gap-1">
@@ -706,6 +819,7 @@ export default function MenuManagement() {
                       {addingItemForCatId === cat.id && (
                         <ItemForm
                           catId={cat.id}
+                          isHotel={isHotel}
                           itemForm={itemForm}
                           setItemForm={setItemForm}
                           itemLoading={itemLoading}

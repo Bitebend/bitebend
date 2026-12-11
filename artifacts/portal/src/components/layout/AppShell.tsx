@@ -58,9 +58,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <nav className="flex-1 overflow-y-auto p-3 space-y-1">
         {navItems.map((item) => {
           const active = location === item.href || location.startsWith(item.href + "/");
+          const label =
+            item.href === "/restaurant/tables" && user?.businessType === "hotel"
+              ? "Spaces & QR"
+              : item.name;
           return (
             <Link
-              key={item.name}
+              key={item.href}
               href={item.href}
               onClick={() => setMobileOpen(false)}
               className={cn(
@@ -71,7 +75,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             >
               <item.icon className="w-5 h-5 shrink-0" />
-              {item.name}
+              {label}
             </Link>
           );
         })}

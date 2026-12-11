@@ -214,6 +214,8 @@ export const menuItems = pgTable("menu_items", {
   isAvailable: boolean("is_available").notNull().default(true),
   isVeg: boolean("is_veg").notNull().default(true),
   displayOrder: integer("display_order").notNull().default(0),
+  availableForRoomService: boolean("available_for_room_service").notNull().default(true),
+  availableForDineIn: boolean("available_for_dine_in").notNull().default(true),
 });
 
 export const restaurantTables = pgTable("restaurant_tables", {
@@ -225,6 +227,7 @@ export const restaurantTables = pgTable("restaurant_tables", {
   area: text("area"),
   qrCodeUrl: text("qr_code_url"),
   isOccupied: boolean("is_occupied").notNull().default(false),
+  isActive: boolean("is_active").notNull().default(true),
 });
 
 export const restaurantStaff = pgTable(
@@ -1365,6 +1368,103 @@ export const hotelCheckoutSettlementItems = pgTable(
     check(
       "chk_hcsi_status",
       sql`${t.settlementStatus} IN ('pending', 'paid', 'failed', 'cancelled')`,
+    ),
+  ],
+);
+
+// ── Hotel Complimentary Amenities & Guest Service Requests (migration 0047) ───
+// Strictly separated from menu_items, orders, session_bills, and checkout settlements.
+// Complimentary requests never generate billing charges or revenue rows.
+export const hotelComplimentaryAmenities = pgTable(
+  "hotel_complimentary_amenities",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    description: text("description"),
+    imageUrl: text("image_url"),
+    maxQuantity: integer("max_quantity").notNull().default(2),
+    isActive: boolean("is_active").notNull().default(true),
+    displayOrder: integer("display_order").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique("uq_hca_rest_id").on(t.restaurantId, t.id),
+    index("idx_hca_rest_active_order").on(t.restaurantId, t.isActive, t.displayOrder),
+    check("chk_hca_max_quantity", sql`${t.maxQuantity} >= 1 AND ${t.maxQuantity} <= 20`),
+  ],
+);
+
+export const hotelAmenityRequests = pgTable(
+  "hotel_amenity_requests",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    hotelStaySessionId: integer("hotel_stay_session_id")
+      .notNull()
+      .references(() => hotelStaySessions.id, { onDelete: "restrict" }),
+    roomId: integer("room_id")
+      .notNull()
+      .references(() => hotelRooms.id, { onDelete: "restrict" }),
+    floorId: integer("floor_id")
+      .notNull()
+      .references(() => hotelFloors.id, { onDelete: "restrict" }),
+    roomNumberSnapshot: text("room_number_snapshot").notNull(),
+    floorNameSnapshot: text("floor_name_snapshot").notNull(),
+    customerName: text("customer_name").notNull(),
+    customerPhone: text("customer_phone").notNull(),
+    amenityId: integer("amenity_id")
+      .notNull()
+      .references(() => hotelComplimentaryAmenities.id, { onDelete: "restrict" }),
+    amenityNameSnapshot: text("amenity_name_snapshot").notNull(),
+    quantity: integer("quantity").notNull().default(1),
+    status: text("status", {
+      enum: ["pending", "processing", "delivered", "cancelled"],
+    })
+      .notNull()
+      .default("pending"),
+    notes: text("notes"),
+    handledByStaffId: integer("handled_by_staff_id").references(() => restaurantStaff.id, {
+      onDelete: "set null",
+    }),
+    handledByUserId: integer("handled_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    requestedAt: timestamp("requested_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("idx_har_rest_status_req").on(t.restaurantId, t.status, t.requestedAt),
+    index("idx_har_rest_stay_req").on(t.restaurantId, t.hotelStaySessionId, t.requestedAt),
+    foreignKey({
+      columns: [t.restaurantId, t.hotelStaySessionId],
+      foreignColumns: [hotelStaySessions.restaurantId, hotelStaySessions.id],
+      name: "fk_har_rest_stay",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.restaurantId, t.roomId],
+      foreignColumns: [hotelRooms.restaurantId, hotelRooms.id],
+      name: "fk_har_rest_room",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.restaurantId, t.floorId],
+      foreignColumns: [hotelFloors.restaurantId, hotelFloors.id],
+      name: "fk_har_rest_floor",
+    }).onDelete("restrict"),
+    foreignKey({
+      columns: [t.restaurantId, t.amenityId],
+      foreignColumns: [hotelComplimentaryAmenities.restaurantId, hotelComplimentaryAmenities.id],
+      name: "fk_har_rest_amenity",
+    }).onDelete("restrict"),
+    check("chk_har_quantity", sql`${t.quantity} >= 1 AND ${t.quantity} <= 20`),
+    check(
+      "chk_har_status",
+      sql`${t.status} IN ('pending', 'processing', 'delivered', 'cancelled')`,
     ),
   ],
 );

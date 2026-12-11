@@ -221,6 +221,7 @@ export default function MenuPage() {
   const [roomAccessError, setRoomAccessError] = useState("");
   const [linkToHotelStay, setLinkToHotelStay] = useState(false);
   const [tableInputError, setTableInputError] = useState("");
+  const [modeSwitchNotice, setModeSwitchNotice] = useState("");
 
   const [customerName, setCustomerName] = useState(() => lsGet("ts_name"));
   const [customerPhone, setCustomerPhone] = useState(() => lsGet("ts_phone"));
@@ -379,7 +380,7 @@ export default function MenuPage() {
   }, [rawParam]);
 
   useEffect(() => {
-    if (view !== "landing" || !restaurant || restaurant.seatingLabel === null) return;
+    if (view !== "landing" || !restaurant || (restaurant.seatingLabel === null && restaurant.businessType !== "hotel")) return;
     const onFocus = () => {
       void refreshTables();
     };
@@ -535,7 +536,11 @@ export default function MenuPage() {
           setQrError("");
           setView("menu");
         } else if (hasMalformedUrlTableId) {
-          setQrError("Invalid table QR code. Please select an available table or choose Take Away.");
+          setQrError(
+            isHotelProperty
+              ? "Invalid table QR code. Please select an available table or choose Room Service."
+              : "Invalid table QR code. Please select an available table or choose Take Away.",
+          );
           setOrderType(null);
           setSelectedArea(null);
           setSelectedTableId(null);
@@ -544,7 +549,11 @@ export default function MenuPage() {
         } else if (parsedUrlTableId !== null) {
           const tableEntry = loadedTables.find((t) => t.id === parsedUrlTableId);
           if (!tableEntry) {
-            setQrError("This table QR code is invalid or no longer exists. Please select an available table or choose Take Away.");
+            setQrError(
+              isHotelProperty
+                ? "This table QR code is invalid or no longer exists. Please select an available table or choose Room Service."
+                : "This table QR code is invalid or no longer exists. Please select an available table or choose Take Away.",
+            );
             setOrderType(null);
             setSelectedArea(null);
             setSelectedTableId(null);
@@ -555,19 +564,25 @@ export default function MenuPage() {
             const matchesSavedForThisTable =
               !isReturningToMenu && latestSaved?.sourceUrlTableId === parsedUrlTableId;
 
-            if (isReturningToMenu && urlMode === "take_away") {
+            if (isReturningToMenu && urlMode === "take_away" && !isHotelProperty) {
               setOrderType("take_away");
               setSelectedArea(null);
               setSelectedTableId(null);
               setManualTableNumber("");
               setView("menu");
             } else if (matchesSavedForThisTable && latestSaved) {
-              if (latestSaved.orderType === "take_away") {
+              if (latestSaved.orderType === "take_away" && !isHotelProperty) {
                 setOrderType("take_away");
                 setSelectedArea(null);
                 setSelectedTableId(null);
                 setManualTableNumber("");
                 setView(latestSaved.lastView === "menu" ? "menu" : "landing");
+              } else if (latestSaved.orderType === "take_away" && isHotelProperty) {
+                setOrderType(null);
+                setSelectedArea(null);
+                setSelectedTableId(null);
+                setManualTableNumber("");
+                setView("landing");
               } else {
                 const savedTbl =
                   latestSaved.selectedTableId !== null
@@ -582,7 +597,9 @@ export default function MenuPage() {
                     setSelectedTableId(null);
                     setManualTableNumber("");
                     setTableInputError(
-                      `${data.restaurant.seatingLabel ?? "Table"} ${savedTbl.tableNumber} is currently occupied. Please choose another available ${(data.restaurant.seatingLabel ?? "table").toLowerCase()} or switch to Take Away.`,
+                      isHotelProperty
+                        ? `${data.restaurant.seatingLabel ?? "Table"} ${savedTbl.tableNumber} is currently occupied. Please choose another available ${(data.restaurant.seatingLabel ?? "table").toLowerCase()} or choose Room Service.`
+                        : `${data.restaurant.seatingLabel ?? "Table"} ${savedTbl.tableNumber} is currently occupied. Please choose another available ${(data.restaurant.seatingLabel ?? "table").toLowerCase()} or switch to Take Away.`,
                     );
                     setView("landing");
                   } else {
@@ -610,7 +627,9 @@ export default function MenuPage() {
                 setSelectedTableId(null);
                 setManualTableNumber("");
                 setTableInputError(
-                  `${data.restaurant.seatingLabel ?? "Table"} ${tableEntry.tableNumber} is currently occupied. Please choose another available ${(data.restaurant.seatingLabel ?? "table").toLowerCase()} or switch to Take Away.`,
+                  isHotelProperty
+                    ? `${data.restaurant.seatingLabel ?? "Table"} ${tableEntry.tableNumber} is currently occupied. Please choose another available ${(data.restaurant.seatingLabel ?? "table").toLowerCase()} or choose Room Service.`
+                    : `${data.restaurant.seatingLabel ?? "Table"} ${tableEntry.tableNumber} is currently occupied. Please choose another available ${(data.restaurant.seatingLabel ?? "table").toLowerCase()} or switch to Take Away.`,
                 );
                 setView("landing");
               } else {
@@ -631,7 +650,7 @@ export default function MenuPage() {
                 (latestSaved.sourceUrlTableId === null || latestSaved.sourceUrlTableId === undefined),
             );
 
-          if (isReturningToMenu && urlMode === "take_away") {
+          if (isReturningToMenu && urlMode === "take_away" && !isHotelProperty) {
             setOrderType("take_away");
             setSelectedArea(null);
             setSelectedTableId(null);
@@ -659,12 +678,18 @@ export default function MenuPage() {
               setView("landing");
             }
           } else if (matchesSavedRestaurantCtx && latestSaved) {
-            if (latestSaved.orderType === "take_away") {
+            if (latestSaved.orderType === "take_away" && !isHotelProperty) {
               setOrderType("take_away");
               setSelectedArea(null);
               setSelectedTableId(null);
               setManualTableNumber("");
               setView(latestSaved.lastView === "landing" ? "landing" : "menu");
+            } else if (latestSaved.orderType === "take_away" && isHotelProperty) {
+              setOrderType(null);
+              setSelectedArea(null);
+              setSelectedTableId(null);
+              setManualTableNumber("");
+              setView("landing");
             } else if (latestSaved.orderType === "room_service" && isHotelProperty) {
               const matchedRoom = latestSaved.selectedRoomId
                 ? loadedHotel?.rooms.find((rm) => rm.id === latestSaved.selectedRoomId)
@@ -679,7 +704,7 @@ export default function MenuPage() {
                 setSelectedRoomId(null);
                 setView("landing");
               }
-            } else if (!data.restaurant.seatingLabel && isHotelProperty) {
+            } else if (isHotelProperty && loadedTables.length === 0 && !data.restaurant.seatingLabel) {
               setOrderType(null);
               setView("landing");
             } else {
@@ -728,7 +753,7 @@ export default function MenuPage() {
               setManualTableNumber(returnSavedTbl.tableNumber);
               setView("menu");
             } else {
-              setOrderType(urlMode);
+              setOrderType(isHotelProperty && urlMode === "take_away" ? null : urlMode);
               setSelectedArea(null);
               setSelectedTableId(null);
               setManualTableNumber("");
@@ -761,6 +786,9 @@ export default function MenuPage() {
     if (restaurant.seatingLabel === null && restaurant.businessType !== "hotel") {
       if (orderType !== "take_away") setOrderType("take_away");
       if (view === "landing") setView("menu");
+    } else if (restaurant.businessType === "hotel" && orderType === "take_away") {
+      setOrderType(null);
+      setView("landing");
     }
   }, [restaurant, orderType, view]);
 
@@ -961,8 +989,9 @@ export default function MenuPage() {
     return realAreas;
   }, [realAreas, hasUngroupedTables]);
   const hasAreas = realAreas.length > 0;
-  const noDineInTables = !restaurant || restaurant.seatingLabel === null;
-  const takeAwayOnly = !restaurant || (restaurant.businessType !== "hotel" && restaurant.seatingLabel === null);
+  const isHotelProperty = restaurant?.businessType === "hotel";
+  const noDineInTables = !restaurant || (isHotelProperty ? tables.length === 0 : restaurant.seatingLabel === null);
+  const takeAwayOnly = !restaurant || (!isHotelProperty && restaurant.seatingLabel === null);
 
   const selectedRoomObj = useMemo(
     () =>
@@ -1045,13 +1074,58 @@ export default function MenuPage() {
   ]);
 
   // ── ALL HOOKS MUST APPEAR BEFORE ANY CONDITIONAL RETURN ────────────────────
-  const allItems = categories.flatMap((c) => c.items);
+  const serviceCategories = useMemo(() => {
+    if (!isHotelProperty || !orderType) return categories;
+    return categories
+      .map((cat) => ({
+        ...cat,
+        items: (cat.items ?? []).filter((item) => {
+          if (!item.isAvailable) return false;
+          if (orderType === "room_service") return item.availableForRoomService !== false;
+          if (orderType === "dine_in") return item.availableForDineIn !== false;
+          return true;
+        }),
+      }))
+      .filter((cat) => cat.items.length > 0);
+  }, [categories, isHotelProperty, orderType]);
+
+  // Prune incompatible cart items when hotel orderType changes (Room Service <-> Table Dine-in)
+  useEffect(() => {
+    if (!isHotelProperty || !orderType) return;
+    setCart((prev) => {
+      if (prev.length === 0) return prev;
+      const filtered = prev.filter((c) => {
+        if (!c.item.isAvailable) return false;
+        if (orderType === "room_service") return c.item.availableForRoomService !== false;
+        if (orderType === "dine_in") return c.item.availableForDineIn !== false;
+        return true;
+      });
+      if (filtered.length !== prev.length) {
+        const removedCount = prev.length - filtered.length;
+        setModeSwitchNotice(
+          `${removedCount} cart item${removedCount === 1 ? " was" : "s were"} removed because ${removedCount === 1 ? "it is" : "they are"} not available for ${orderType === "room_service" ? "Room Service" : "Table Dine-in"}.`,
+        );
+      }
+      return filtered;
+    });
+  }, [isHotelProperty, orderType]);
+
+  useEffect(() => {
+    if (
+      activeCategory !== null &&
+      !serviceCategories.some((c) => c.id === activeCategory)
+    ) {
+      setActiveCategory(null);
+    }
+  }, [activeCategory, serviceCategories]);
+
+  const allItems = serviceCategories.flatMap((c) => c.items);
 
   const filteredCategories = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const source = activeCategory
-      ? categories.filter((c) => c.id === activeCategory)
-      : categories;
+      ? serviceCategories.filter((c) => c.id === activeCategory)
+      : serviceCategories;
     if (!query) return source;
     return source
       .map((cat) => ({
@@ -1064,7 +1138,7 @@ export default function MenuPage() {
         ),
       }))
       .filter((cat) => cat.items.length > 0);
-  }, [categories, searchQuery, activeCategory]);
+  }, [serviceCategories, searchQuery, activeCategory]);
 
   const handleRequestHotelOtp = async (phone: string) => {
     if (!restaurant || otpSending) return;
@@ -1295,7 +1369,9 @@ export default function MenuPage() {
             setSelectedTableId(null);
             setManualTableNumber("");
             setTableInputError(
-              `${restaurant?.seatingLabel ?? "Table"} ${occupiedNum} just became occupied. Please choose another available ${(restaurant?.seatingLabel ?? "table").toLowerCase()} or switch to Take Away.`,
+              isHotelProperty
+                ? `${restaurant?.seatingLabel ?? "Table"} ${occupiedNum} just became occupied. Please choose another available ${(restaurant?.seatingLabel ?? "table").toLowerCase()} or choose Room Service.`
+                : `${restaurant?.seatingLabel ?? "Table"} ${occupiedNum} just became occupied. Please choose another available ${(restaurant?.seatingLabel ?? "table").toLowerCase()} or switch to Take Away.`,
             );
             return;
           }
@@ -1720,6 +1796,7 @@ export default function MenuPage() {
         billTotal={sessionLock.billTotal}
         billNumber={sessionLock.billNumber}
         tableOwnedByThisPhone={sessionLock.tableOwnedByThisPhone}
+        isHotel={isHotelProperty}
         onBack={() => {
           if (sessionLock.lockType === "bill_locked") {
             setLocation("/");
@@ -1749,16 +1826,20 @@ export default function MenuPage() {
           setView("landing");
           void refreshTables();
         }}
-        onSwitchToTakeAway={() => {
-          initialTableLockDismissedRef.current = true;
-          setSessionLock(null);
-          setOrderType("take_away");
-          setSelectedArea(null);
-          setSelectedTableId(null);
-          setManualTableNumber("");
-          setTableInputError("");
-          setView("menu");
-        }}
+        onSwitchToTakeAway={
+          isHotelProperty
+            ? undefined
+            : () => {
+                initialTableLockDismissedRef.current = true;
+                setSessionLock(null);
+                setOrderType("take_away");
+                setSelectedArea(null);
+                setSelectedTableId(null);
+                setManualTableNumber("");
+                setTableInputError("");
+                setView("menu");
+              }
+        }
         onViewMyOrders={goToMyOrders}
       />
     );
@@ -1992,15 +2073,27 @@ export default function MenuPage() {
   return (
     <MenuView
       restaurant={restaurant}
-      categories={categories}
+      categories={serviceCategories}
       filteredCategories={filteredCategories}
       allItems={allItems}
       activeCategory={activeCategory}
       searchQuery={searchQuery}
       orderType={orderType}
       manualTableNumber={manualTableNumber}
+      selectedRoomId={selectedRoomObj?.id ?? selectedRoomId}
       selectedRoomNumber={selectedRoomObj?.roomNumber}
       selectedFloorName={selectedFloorObj?.name}
+      complimentaryAmenities={hotelMeta?.complimentaryAmenities ?? []}
+      guestPhone={customerPhone}
+      onGuestPhoneChange={(phone) => {
+        setCustomerPhone(phone);
+        lsSet("ts_phone", phone);
+      }}
+      verifiedPhoneTenDigit={isHotelOtpRequired ? verifiedPhoneTenDigit : null}
+      hotelPhoneToken={hotelPhoneToken}
+      otpRequired={isHotelOtpRequired}
+      guestName={customerName}
+      modeSwitchNotice={modeSwitchNotice}
       takeAwayOnly={takeAwayOnly}
       itemCount={itemCount}
       subtotal={subtotal}
@@ -2010,7 +2103,10 @@ export default function MenuPage() {
           : (selectedTableId ? String(selectedTableId) : params.tableId)
       }
       getQty={getQty}
-      onAdd={addToCart}
+      onAdd={(item) => {
+        setModeSwitchNotice("");
+        addToCart(item);
+      }}
       onRemove={removeFromCart}
       onSelectCategory={(id) => {
         setActiveCategory(id);
@@ -2018,6 +2114,7 @@ export default function MenuPage() {
       }}
       onSearch={setSearchQuery}
       onChangeMode={() => {
+        setModeSwitchNotice("");
         clearOrderContext(rawParam);
         if (window.location.search) {
           window.history.replaceState({}, "", window.location.pathname);
