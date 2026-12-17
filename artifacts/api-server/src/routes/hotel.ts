@@ -7,6 +7,7 @@ import {
   hotelFloors,
   hotelRooms,
   hotelStayActivityLogs,
+  hotelStayInvitations,
   hotelStaySessions,
   orders,
   restaurants,
@@ -16,7 +17,18 @@ import {
   tableSessions,
 } from "@workspace/db";
 import { requireOwner } from "../middlewares/auth";
-import { normalizePhone } from "../lib/profilePinCrypto";
+import { maskPhone, normalizePhone } from "../lib/profilePinCrypto";
+import { respondSecurityContention } from "../lib/securityTx";
+import {
+  createOrResendActivationInvite,
+  invalidateStayPinOnCheckoutTx,
+  notifyChatStayEventNonBlocking,
+  PIN_PENDING_RESET_STATUSES,
+  revokeOpenInvitesOnRoomReassignTx,
+  revokePinFromDashboard,
+  revokeStayInvitation,
+  sendPinResetLinkFromDashboard,
+} from "../lib/hotelGuestPinService";
 import {
   buildStayCheckoutSummary,
   buildStayOrdersDetail,
@@ -736,63 +748,290 @@ router.delete("/owner/hotel/rooms/:roomId", requireOwner, requireHotelBusiness, 
   res.json({ ok: true, id: deleted.id });
 });
 
-// ── Stays: List, Detail, Check-in, Lock, Reassign, Settle Combined, Check-out ─
-router.get("/owner/hotel/stays", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
-  const user = req.user!;
-  if (!user.restaurantId) {
-    res.json([]);
-    return;
-  }
-
-  const { status, floorId, roomId, paymentStatus } = req.query as Record<string, string | undefined>;
-
+// ── Stays: Active Room Sessions, History, Detail, Check-in, PIN Lifecycle ──────
+async function buildHotelStaysListing(params: {
+  restaurantId: number;
+  statusFilter: "active" | "checked_out" | "all";
+  floorId?: number;
+  roomId?: number;
+  paymentStatus?: string;
+  pinStatus?: string;
+  q?: string;
+  maskPrimaryPhone: boolean;
+}) {
   const stayRows = await db
     .select()
     .from(hotelStaySessions)
     .where(
       and(
-        eq(hotelStaySessions.restaurantId, user.restaurantId),
-        status && status !== "all"
-          ? eq(hotelStaySessions.status, status as "active" | "checked_out")
+        eq(hotelStaySessions.restaurantId, params.restaurantId),
+        params.statusFilter !== "all"
+          ? eq(hotelStaySessions.status, params.statusFilter)
           : undefined,
-        floorId && !isNaN(parseInt(floorId))
-          ? eq(hotelStaySessions.floorId, parseInt(floorId))
+        params.floorId && Number.isInteger(params.floorId)
+          ? eq(hotelStaySessions.floorId, params.floorId)
           : undefined,
-        roomId && !isNaN(parseInt(roomId))
-          ? eq(hotelStaySessions.roomId, parseInt(roomId))
+        params.roomId && Number.isInteger(params.roomId)
+          ? eq(hotelStaySessions.roomId, params.roomId)
           : undefined,
       ),
     )
-    .orderBy(desc(hotelStaySessions.checkedInAt));
+    .orderBy(desc(hotelStaySessions.checkedInAt), desc(hotelStaySessions.id));
 
-  const summaries = await getStaySettlementSummaries(
-    user.restaurantId,
-    stayRows.map((s) => s.id),
-  );
+  const stayIds = stayRows.map((s) => s.id);
+  const [summaries, inviteRows] = await Promise.all([
+    getStaySettlementSummaries(params.restaurantId, stayIds),
+    stayIds.length > 0
+      ? db
+          .select({
+            id: hotelStayInvitations.id,
+            staySessionId: hotelStayInvitations.staySessionId,
+            invitationType: hotelStayInvitations.invitationType,
+            status: hotelStayInvitations.status,
+            deliveryChannel: hotelStayInvitations.deliveryChannel,
+            expiresAt: hotelStayInvitations.expiresAt,
+            consumedAt: hotelStayInvitations.consumedAt,
+            revokedAt: hotelStayInvitations.revokedAt,
+            createdAt: hotelStayInvitations.createdAt,
+          })
+          .from(hotelStayInvitations)
+          .where(inArray(hotelStayInvitations.staySessionId, stayIds))
+          .orderBy(desc(hotelStayInvitations.createdAt), desc(hotelStayInvitations.id))
+      : Promise.resolve([]),
+  ]);
 
-  let results = stayRows.map((s) => ({
-    id: s.id,
-    roomId: s.roomId,
-    floorId: s.floorId,
-    roomNumber: s.roomNumberSnapshot,
-    floorName: s.floorNameSnapshot,
-    guestName: s.guestName ?? null,
-    customerPhone: s.customerPhone,
-    roomPhoneLock: s.roomPhoneLock,
-    status: s.status,
-    notes: s.notes ?? null,
-    checkedInAt: s.checkedInAt.toISOString(),
-    checkedOutAt: s.checkedOutAt?.toISOString() ?? null,
-    summary: summaries.get(s.id) ?? null,
-  }));
+  const invitesByStay = new Map<
+    number,
+    {
+      activation: (typeof inviteRows)[number] | null;
+      reset: (typeof inviteRows)[number] | null;
+    }
+  >();
 
-  if (paymentStatus === "paid") {
+  for (const inv of inviteRows) {
+    const entry = invitesByStay.get(inv.staySessionId) ?? { activation: null, reset: null };
+    if (inv.invitationType === "activation" && !entry.activation) {
+      entry.activation = inv;
+    } else if (inv.invitationType === "reset" && !entry.reset) {
+      entry.reset = inv;
+    }
+    invitesByStay.set(inv.staySessionId, entry);
+  }
+
+  let results = stayRows.map((s) => {
+    const invEntry = invitesByStay.get(s.id);
+    const mapInvite = (inv: (typeof inviteRows)[number] | null | undefined) =>
+      inv
+        ? {
+            id: inv.id,
+            status: inv.status,
+            deliveryChannel: inv.deliveryChannel,
+            expiresAt: inv.expiresAt.toISOString(),
+            consumedAt: inv.consumedAt?.toISOString() ?? null,
+            revokedAt: inv.revokedAt?.toISOString() ?? null,
+            createdAt: inv.createdAt.toISOString(),
+          }
+        : null;
+
+    const masked = maskPhone(s.customerPhone);
+    return {
+      id: s.id,
+      roomId: s.roomId,
+      floorId: s.floorId,
+      roomNumber: s.roomNumberSnapshot,
+      floorName: s.floorNameSnapshot,
+      guestName: s.guestName ?? null,
+      customerPhone: params.maskPrimaryPhone ? masked : s.customerPhone,
+      customerPhoneMasked: masked,
+      _rawPhoneSearch: s.customerPhone,
+      roomPhoneLock: s.roomPhoneLock,
+      status: s.status,
+      pinStatus: s.pinStatus,
+      pinVersion: s.pinVersion,
+      messagingLinked: Boolean(s.linkedChatAccountId),
+      pinSetAt: s.pinSetAt?.toISOString() ?? null,
+      pinLinkedAt: s.pinLinkedAt?.toISOString() ?? null,
+      pinResetRequestedAt: s.pinResetRequestedAt?.toISOString() ?? null,
+      pinResetCompletedAt: s.pinResetCompletedAt?.toISOString() ?? null,
+      lastPinActionAt: s.lastPinActionAt?.toISOString() ?? null,
+      latestActivationInvite: mapInvite(invEntry?.activation),
+      latestResetInvite: mapInvite(invEntry?.reset),
+      notes: s.notes ?? null,
+      checkedInAt: s.checkedInAt.toISOString(),
+      checkedOutAt: s.checkedOutAt?.toISOString() ?? null,
+      summary: summaries.get(s.id) ?? null,
+    };
+  });
+
+  // Compute global active summary counts when viewing active sessions
+  const activeOnlyForCounts =
+    params.statusFilter === "active"
+      ? results
+      : null;
+
+  const summaryCounts = activeOnlyForCounts
+    ? {
+        totalActive: activeOnlyForCounts.length,
+        pinLinkedCount: activeOnlyForCounts.filter((r) => r.pinStatus === "linked").length,
+        invitationPendingCount: activeOnlyForCounts.filter((r) => r.pinStatus === "invitation_pending").length,
+        resetPendingCount: activeOnlyForCounts.filter((r) => PIN_PENDING_RESET_STATUSES.has(r.pinStatus)).length,
+        unsettledStaysCount: activeOnlyForCounts.filter(
+          (r) => (r.summary?.pendingTotal ?? 0) > 0 || (r.summary?.openFoodSessionsCount ?? 0) > 0,
+        ).length,
+      }
+    : undefined;
+
+  if (params.paymentStatus === "paid") {
     results = results.filter((r) => (r.summary?.paidTotal ?? 0) > 0 && (r.summary?.pendingTotal ?? 0) === 0);
-  } else if (paymentStatus === "pending") {
+  } else if (params.paymentStatus === "pending") {
     results = results.filter((r) => (r.summary?.pendingTotal ?? 0) > 0 || (r.summary?.openFoodSessionsCount ?? 0) > 0);
   }
 
-  res.json(results);
+  if (params.pinStatus && params.pinStatus !== "all") {
+    if (params.pinStatus === "reset_any") {
+      results = results.filter((r) => PIN_PENDING_RESET_STATUSES.has(r.pinStatus));
+    } else {
+      results = results.filter((r) => r.pinStatus === params.pinStatus);
+    }
+  }
+
+  const trimmedQ = params.q?.trim().toLowerCase();
+  if (trimmedQ) {
+    const qDigits = trimmedQ.replace(/\D/g, "");
+    results = results.filter((r) => {
+      const roomMatch = r.roomNumber.toLowerCase().includes(trimmedQ);
+      const floorMatch = r.floorName.toLowerCase().includes(trimmedQ);
+      const nameMatch = (r.guestName ?? "").toLowerCase().includes(trimmedQ);
+      const phoneMatch = qDigits.length >= 2 && r._rawPhoneSearch.replace(/\D/g, "").includes(qDigits);
+      return roomMatch || floorMatch || nameMatch || phoneMatch;
+    });
+  }
+
+  // Never serialize internal search phone copy
+  const cleaned = results.map(({ _rawPhoneSearch: _unused, ...item }) => item);
+
+  return { items: cleaned, summaryCounts };
+}
+
+router.get("/owner/hotel/stays", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.json(req.query.paginated === "true" ? { items: [], page: 1, pageSize: 20, totalCount: 0, totalPages: 1 } : []);
+    return;
+  }
+
+  const { status, floorId, roomId, paymentStatus, pinStatus, q, paginated, page, pageSize } =
+    req.query as Record<string, string | undefined>;
+
+  const statusFilter: "active" | "checked_out" | "all" =
+    status === "all" || status === "checked_out" ? status : "active";
+
+  const isPaginated = paginated === "true";
+
+  const { items, summaryCounts } = await buildHotelStaysListing({
+    restaurantId: user.restaurantId,
+    statusFilter,
+    floorId: floorId && !isNaN(parseInt(floorId)) ? parseInt(floorId) : undefined,
+    roomId: roomId && !isNaN(parseInt(roomId)) ? parseInt(roomId) : undefined,
+    paymentStatus,
+    pinStatus,
+    q,
+    maskPrimaryPhone: isPaginated,
+  });
+
+  if (!isPaginated) {
+    res.json(items);
+    return;
+  }
+
+  const pageNum = Math.max(1, parseInt(page ?? "1") || 1);
+  const sizeNum = Math.min(100, Math.max(1, parseInt(pageSize ?? "20") || 20));
+  const totalCount = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / sizeNum));
+  const safePage = Math.min(pageNum, totalPages);
+  const offset = (safePage - 1) * sizeNum;
+
+  res.json({
+    items: items.slice(offset, offset + sizeNum),
+    page: safePage,
+    pageSize: sizeNum,
+    totalCount,
+    totalPages,
+    ...(summaryCounts ? { summaryCounts } : {}),
+  });
+});
+
+router.get("/owner/hotel/active-sessions", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.json({ items: [], page: 1, pageSize: 20, totalCount: 0, totalPages: 1 });
+    return;
+  }
+  const { floorId, roomId, paymentStatus, pinStatus, q, page, pageSize } =
+    req.query as Record<string, string | undefined>;
+
+  const { items, summaryCounts } = await buildHotelStaysListing({
+    restaurantId: user.restaurantId,
+    statusFilter: "active",
+    floorId: floorId && !isNaN(parseInt(floorId)) ? parseInt(floorId) : undefined,
+    roomId: roomId && !isNaN(parseInt(roomId)) ? parseInt(roomId) : undefined,
+    paymentStatus,
+    pinStatus,
+    q,
+    maskPrimaryPhone: true,
+  });
+
+  const pageNum = Math.max(1, parseInt(page ?? "1") || 1);
+  const sizeNum = Math.min(100, Math.max(1, parseInt(pageSize ?? "20") || 20));
+  const totalCount = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / sizeNum));
+  const safePage = Math.min(pageNum, totalPages);
+  const offset = (safePage - 1) * sizeNum;
+
+  res.json({
+    items: items.slice(offset, offset + sizeNum),
+    page: safePage,
+    pageSize: sizeNum,
+    totalCount,
+    totalPages,
+    summaryCounts,
+  });
+});
+
+router.get("/owner/hotel/stays/history", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.json({ items: [], page: 1, pageSize: 20, totalCount: 0, totalPages: 1 });
+    return;
+  }
+  const { floorId, roomId, paymentStatus, pinStatus, q, page, pageSize } =
+    req.query as Record<string, string | undefined>;
+
+  const { items } = await buildHotelStaysListing({
+    restaurantId: user.restaurantId,
+    statusFilter: "checked_out",
+    floorId: floorId && !isNaN(parseInt(floorId)) ? parseInt(floorId) : undefined,
+    roomId: roomId && !isNaN(parseInt(roomId)) ? parseInt(roomId) : undefined,
+    paymentStatus,
+    pinStatus,
+    q,
+    maskPrimaryPhone: true,
+  });
+
+  const pageNum = Math.max(1, parseInt(page ?? "1") || 1);
+  const sizeNum = Math.min(100, Math.max(1, parseInt(pageSize ?? "20") || 20));
+  const totalCount = items.length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / sizeNum));
+  const safePage = Math.min(pageNum, totalPages);
+  const offset = (safePage - 1) * sizeNum;
+
+  res.json({
+    items: items.slice(offset, offset + sizeNum),
+    page: safePage,
+    pageSize: sizeNum,
+    totalCount,
+    totalPages,
+  });
 });
 
 router.get("/owner/hotel/stays/:stayId", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
@@ -818,7 +1057,7 @@ router.get("/owner/hotel/stays/:stayId", requireOwner, requireHotelBusiness, asy
     return;
   }
 
-  const [summaries, detailOrders, logs, linkedSessions] = await Promise.all([
+  const [summaries, detailOrders, logs, linkedSessions, invites] = await Promise.all([
     getStaySettlementSummaries(user.restaurantId, [stayId]),
     buildStayOrdersDetail(user.restaurantId, stayId),
     db
@@ -841,6 +1080,20 @@ router.get("/owner/hotel/stays/:stayId", requireOwner, requireHotelBusiness, asy
         ),
       )
       .orderBy(desc(tableSessions.createdAt)),
+    db
+      .select({
+        id: hotelStayInvitations.id,
+        invitationType: hotelStayInvitations.invitationType,
+        status: hotelStayInvitations.status,
+        deliveryChannel: hotelStayInvitations.deliveryChannel,
+        expiresAt: hotelStayInvitations.expiresAt,
+        consumedAt: hotelStayInvitations.consumedAt,
+        revokedAt: hotelStayInvitations.revokedAt,
+        createdAt: hotelStayInvitations.createdAt,
+      })
+      .from(hotelStayInvitations)
+      .where(eq(hotelStayInvitations.staySessionId, stayId))
+      .orderBy(desc(hotelStayInvitations.createdAt)),
   ]);
 
   res.json({
@@ -852,12 +1105,28 @@ router.get("/owner/hotel/stays/:stayId", requireOwner, requireHotelBusiness, asy
       floorName: stay.floorNameSnapshot,
       guestName: stay.guestName ?? null,
       customerPhone: stay.customerPhone,
+      customerPhoneMasked: maskPhone(stay.customerPhone),
       roomPhoneLock: stay.roomPhoneLock,
       status: stay.status,
+      pinStatus: stay.pinStatus,
+      pinVersion: stay.pinVersion,
+      messagingLinked: Boolean(stay.linkedChatAccountId),
+      pinSetAt: stay.pinSetAt?.toISOString() ?? null,
+      pinLinkedAt: stay.pinLinkedAt?.toISOString() ?? null,
+      pinResetRequestedAt: stay.pinResetRequestedAt?.toISOString() ?? null,
+      pinResetCompletedAt: stay.pinResetCompletedAt?.toISOString() ?? null,
+      lastPinActionAt: stay.lastPinActionAt?.toISOString() ?? null,
       notes: stay.notes ?? null,
       checkedInAt: stay.checkedInAt.toISOString(),
       checkedOutAt: stay.checkedOutAt?.toISOString() ?? null,
     },
+    invitations: invites.map((inv) => ({
+      ...inv,
+      expiresAt: inv.expiresAt.toISOString(),
+      consumedAt: inv.consumedAt?.toISOString() ?? null,
+      revokedAt: inv.revokedAt?.toISOString() ?? null,
+      createdAt: inv.createdAt.toISOString(),
+    })),
     summary: summaries.get(stayId) ?? null,
     orders: detailOrders,
     paidOrders: detailOrders.filter((o) => o.paymentStatus === "paid" && o.status !== "cancelled" && o.status !== "payment_failed"),
@@ -998,8 +1267,11 @@ router.post("/owner/hotel/stays/check-in", requireOwner, requireHotelBusiness, a
       floorName: outcome.stay.floorNameSnapshot,
       guestName: outcome.stay.guestName ?? null,
       customerPhone: outcome.stay.customerPhone,
+      customerPhoneMasked: maskPhone(outcome.stay.customerPhone),
       roomPhoneLock: outcome.stay.roomPhoneLock,
       status: outcome.stay.status,
+      pinStatus: outcome.stay.pinStatus,
+      messagingLinked: false,
       checkedInAt: outcome.stay.checkedInAt.toISOString(),
     });
   } catch (err) {
@@ -1232,6 +1504,17 @@ router.patch("/owner/hotel/stays/:stayId/reassign-room", requireOwner, requireHo
           ),
         );
 
+      await revokeOpenInvitesOnRoomReassignTx(tx, {
+        staySessionId: stay.id,
+        actorUserId: user.id,
+      });
+
+      const [restMeta] = await tx
+        .select({ name: restaurants.name, slug: restaurants.slug })
+        .from(restaurants)
+        .where(eq(restaurants.id, user.restaurantId!))
+        .limit(1);
+
       await recordHotelStayLog(tx, {
         restaurantId: user.restaurantId!,
         staySessionId: stay.id,
@@ -1247,12 +1530,35 @@ router.patch("/owner/hotel/stays/:stayId/reassign-room", requireOwner, requireHo
         },
       });
 
-      return { ok: true as const, stay: updatedStay };
+      return {
+        ok: true as const,
+        stay: updatedStay,
+        hotelName: restMeta?.name ?? "Hotel",
+        hotelSlug: restMeta?.slug ?? null,
+      };
     });
 
     if (!outcome.ok) {
       res.status(outcome.status).json({ error: outcome.error, code: outcome.code });
       return;
+    }
+
+    if ("hotelName" in outcome && outcome.stay.linkedChatAccountId) {
+      void notifyChatStayEventNonBlocking({
+        restaurantId: user.restaurantId!,
+        staySessionId: outcome.stay.id,
+        guestAccountId: outcome.stay.linkedChatAccountId,
+        hotelName: outcome.hotelName ?? "Hotel",
+        hotelSlug: outcome.hotelSlug ?? null,
+        roomId: outcome.stay.roomId,
+        roomNumber: outcome.stay.roomNumberSnapshot,
+        floorName: outcome.stay.floorNameSnapshot,
+        pinStatus: outcome.stay.pinStatus,
+        pinVersion: outcome.stay.pinVersion,
+        stayStatus: outcome.stay.status,
+        eventKind: "room_reassigned",
+        messageText: `Your stay has been moved to Room ${outcome.stay.roomNumberSnapshot}. Your Room PIN remains active.`,
+      });
     }
 
     res.json({
@@ -1590,6 +1896,18 @@ router.patch("/owner/hotel/stays/:stayId/checkout", requireOwner, requireHotelBu
         .where(inArray(tableSessions.id, nonClosedSessionIds));
     }
 
+    const invalidatedPinInfo = await invalidateStayPinOnCheckoutTx(tx, {
+      restaurantId: user.restaurantId!,
+      staySessionId: stay.id,
+      actorUserId: user.id,
+    });
+
+    const [restMeta] = await tx
+      .select({ name: restaurants.name, slug: restaurants.slug })
+      .from(restaurants)
+      .where(eq(restaurants.id, user.restaurantId!))
+      .limit(1);
+
     await recordHotelStayLog(tx, {
       restaurantId: user.restaurantId!,
       staySessionId: stay.id,
@@ -1599,10 +1917,18 @@ router.patch("/owner/hotel/stays/:stayId/checkout", requireOwner, requireHotelBu
       metadata: {
         roomNumber: stay.roomNumberSnapshot,
         pendingTotalAtCheckout: summary?.pendingTotal ?? 0,
+        pinInvalidatedOnCheckout: Boolean(invalidatedPinInfo),
       },
     });
 
-    return { ok: true as const, alreadyCheckedOut: false, stay: updatedStay };
+    return {
+      ok: true as const,
+      alreadyCheckedOut: false,
+      stay: updatedStay,
+      invalidatedPinInfo,
+      hotelName: restMeta?.name ?? "Hotel",
+      hotelSlug: restMeta?.slug ?? null,
+    };
   });
 
   if (!outcome.ok) {
@@ -1614,12 +1940,265 @@ router.patch("/owner/hotel/stays/:stayId/checkout", requireOwner, requireHotelBu
     return;
   }
 
+  if (!outcome.alreadyCheckedOut && outcome.invalidatedPinInfo?.linkedChatAccountId) {
+    void notifyChatStayEventNonBlocking({
+      restaurantId: user.restaurantId!,
+      staySessionId: outcome.stay.id,
+      guestAccountId: outcome.invalidatedPinInfo.linkedChatAccountId,
+      hotelName: outcome.hotelName,
+      hotelSlug: outcome.hotelSlug,
+      roomId: outcome.stay.roomId,
+      roomNumber: outcome.stay.roomNumberSnapshot,
+      floorName: outcome.stay.floorNameSnapshot,
+      pinStatus: "expired",
+      pinVersion: outcome.invalidatedPinInfo.pinVersion,
+      stayStatus: "checked_out",
+      eventKind: "checked_out",
+      messageText: `You have checked out from Room ${outcome.stay.roomNumberSnapshot}. Your Room PIN has been automatically expired and revoked.`,
+    });
+  }
+
   res.json({
     ok: true,
     id: outcome.stay.id,
     status: outcome.stay.status,
+    pinStatus: "expired",
     checkedOutAt: outcome.stay.checkedOutAt?.toISOString() ?? null,
     alreadyCheckedOut: outcome.alreadyCheckedOut,
+  });
+});
+
+// ── Hotel Guest PIN Dashboard Actions ─────────────────────────────────────────
+router.post("/owner/hotel/stays/:stayId/pin/activation-invite", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+  try {
+    const result = await createOrResendActivationInvite({
+      restaurantId: user.restaurantId,
+      stayId,
+      actorUserId: user.id,
+      req,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
+});
+
+router.post("/owner/hotel/stays/:stayId/pin/revoke-invite", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+  try {
+    const result = await revokeStayInvitation({
+      restaurantId: user.restaurantId,
+      stayId,
+      invitationType: "activation",
+      actorUserId: user.id,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
+});
+
+router.post("/owner/hotel/stays/:stayId/pin/send-reset-link", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const forbiddenOverrideAccountId =
+    body["chatAccountId"] ?? body["linkedChatAccountId"] ?? body["accountId"] ?? body["targetAccountId"];
+
+  try {
+    const result = await sendPinResetLinkFromDashboard({
+      restaurantId: user.restaurantId,
+      stayId,
+      actorUserId: user.id,
+      forbiddenOverrideAccountId,
+      req,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
+});
+
+router.post("/owner/hotel/stays/:stayId/pin/revoke-reset-link", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+  try {
+    const result = await revokeStayInvitation({
+      restaurantId: user.restaurantId,
+      stayId,
+      invitationType: "reset",
+      actorUserId: user.id,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
+});
+
+router.post("/owner/hotel/stays/:stayId/pin/revoke", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+  try {
+    const result = await revokePinFromDashboard({
+      restaurantId: user.restaurantId,
+      stayId,
+      actorUserId: user.id,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json({
+      ok: true,
+      stayId: result.stay.id,
+      pinStatus: result.stay.pinStatus,
+      pinVersion: result.stay.pinVersion,
+    });
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
+});
+
+router.get("/owner/hotel/stays/:stayId/pin/status", requireOwner, requireHotelBusiness, async (req: Request, res: Response) => {
+  const user = req.user!;
+  if (!user.restaurantId) {
+    res.status(404).json({ error: "No property found" });
+    return;
+  }
+  const stayId = parseInt(String(req.params.stayId));
+  if (isNaN(stayId)) {
+    res.status(400).json({ error: "Invalid stay ID" });
+    return;
+  }
+
+  const [stay] = await db
+    .select({
+      id: hotelStaySessions.id,
+      roomNumber: hotelStaySessions.roomNumberSnapshot,
+      floorName: hotelStaySessions.floorNameSnapshot,
+      status: hotelStaySessions.status,
+      pinStatus: hotelStaySessions.pinStatus,
+      pinVersion: hotelStaySessions.pinVersion,
+      linkedChatAccountId: hotelStaySessions.linkedChatAccountId,
+      pinSetAt: hotelStaySessions.pinSetAt,
+      pinLinkedAt: hotelStaySessions.pinLinkedAt,
+      pinResetRequestedAt: hotelStaySessions.pinResetRequestedAt,
+      pinResetCompletedAt: hotelStaySessions.pinResetCompletedAt,
+      lastPinActionAt: hotelStaySessions.lastPinActionAt,
+      customerPhone: hotelStaySessions.customerPhone,
+      guestName: hotelStaySessions.guestName,
+    })
+    .from(hotelStaySessions)
+    .where(and(eq(hotelStaySessions.id, stayId), eq(hotelStaySessions.restaurantId, user.restaurantId)))
+    .limit(1);
+
+  if (!stay) {
+    res.status(404).json({ error: "Stay not found" });
+    return;
+  }
+
+  const invites = await db
+    .select({
+      id: hotelStayInvitations.id,
+      invitationType: hotelStayInvitations.invitationType,
+      status: hotelStayInvitations.status,
+      deliveryChannel: hotelStayInvitations.deliveryChannel,
+      expiresAt: hotelStayInvitations.expiresAt,
+      consumedAt: hotelStayInvitations.consumedAt,
+      revokedAt: hotelStayInvitations.revokedAt,
+      createdAt: hotelStayInvitations.createdAt,
+    })
+    .from(hotelStayInvitations)
+    .where(eq(hotelStayInvitations.staySessionId, stay.id))
+    .orderBy(desc(hotelStayInvitations.createdAt))
+    .limit(10);
+
+  res.json({
+    stayId: stay.id,
+    roomNumber: stay.roomNumber,
+    floorName: stay.floorName,
+    guestName: stay.guestName ?? null,
+    customerPhoneMasked: maskPhone(stay.customerPhone),
+    status: stay.status,
+    pinStatus: stay.pinStatus,
+    pinVersion: stay.pinVersion,
+    messagingLinked: Boolean(stay.linkedChatAccountId),
+    pinSetAt: stay.pinSetAt?.toISOString() ?? null,
+    pinLinkedAt: stay.pinLinkedAt?.toISOString() ?? null,
+    pinResetRequestedAt: stay.pinResetRequestedAt?.toISOString() ?? null,
+    pinResetCompletedAt: stay.pinResetCompletedAt?.toISOString() ?? null,
+    lastPinActionAt: stay.lastPinActionAt?.toISOString() ?? null,
+    invitations: invites.map((inv) => ({
+      ...inv,
+      expiresAt: inv.expiresAt.toISOString(),
+      consumedAt: inv.consumedAt?.toISOString() ?? null,
+      revokedAt: inv.revokedAt?.toISOString() ?? null,
+      createdAt: inv.createdAt.toISOString(),
+    })),
   });
 });
 

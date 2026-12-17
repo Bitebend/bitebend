@@ -337,6 +337,13 @@
       "when": 1796545600000,
       "tag": "0047_hotel_spaces_menu_amenities",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1796632000000,
+      "tag": "0048_hotel_guest_pin_and_messaging",
+      "breakpoints": true
     }
   ]
 }

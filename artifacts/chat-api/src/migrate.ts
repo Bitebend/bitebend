@@ -20,6 +20,7 @@ const REQUIRED_TABLES = [
   "messaging_login_challenges",
   "chat_internal_request_nonces",
   "messaging_security_otp_deliveries",
+  "messaging_hotel_stay_threads",
 ];
 
 async function main() {

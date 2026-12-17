@@ -52,6 +52,8 @@ const REQUIRED_TABLES = [
   "restaurant_profile_pins",
   "profile_pin_otp_challenges",
   "owner_security_audit_logs",
+  // 0048_hotel_guest_pin_and_messaging
+  "hotel_stay_invitations",
 ] as const;
 
 const REQUIRED_COLUMNS: Array<{ table: string; column: string }> = [
@@ -117,12 +119,22 @@ const REQUIRED_COLUMNS: Array<{ table: string; column: string }> = [
   { table: "restaurant_profile_pins",      column: "pin_version" },
   { table: "profile_pin_otp_challenges",   column: "delivery_status" },
   { table: "owner_security_audit_logs",    column: "event_type" },
+  // 0048_hotel_guest_pin_and_messaging
+  { table: "hotel_stay_sessions",          column: "pin_status" },
+  { table: "hotel_stay_sessions",          column: "pin_hash" },
+  { table: "hotel_stay_sessions",          column: "pin_version" },
+  { table: "hotel_stay_sessions",          column: "linked_chat_account_id" },
+  { table: "hotel_stay_invitations",       column: "token_hash" },
 ];
 
 const REQUIRED_INDEXES: Array<{ indexName: string; tableName: string }> = [
   {
     indexName: "uq_otp_challenges_one_active_per_owner_rest",
     tableName: "profile_pin_otp_challenges",
+  },
+  {
+    indexName: "uq_hsi_one_open_per_stay_type",
+    tableName: "hotel_stay_invitations",
   },
 ];
 

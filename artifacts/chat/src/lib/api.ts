@@ -29,9 +29,47 @@ export interface BootstrapResponse {
   error?: string;
 }
 
+export interface HotelStayThreadMeta {
+  restaurantId: number;
+  staySessionId: number;
+  roomId: number;
+  roomNumber: string;
+  floorName: string | null;
+  hotelName: string;
+  hotelSlug: string | null;
+  pinStatus: string;
+  pinVersion: number;
+  stayStatus: string;
+}
+
+export interface HotelInvitePreview {
+  valid: boolean;
+  code?: string;
+  error?: string;
+  hotelName?: string;
+  roomNumber?: string;
+  floorName?: string | null;
+  guestName?: string;
+  expiresAt?: string;
+  pinStatus?: string;
+  alreadyLinkedToCaller?: boolean;
+}
+
+export interface HotelResetPreview {
+  valid: boolean;
+  code?: string;
+  error?: string;
+  hotelName?: string;
+  roomNumber?: string;
+  floorName?: string | null;
+  expiresAt?: string;
+  staySessionId?: number;
+  restaurantId?: number;
+}
+
 export interface ConversationItem {
   id: string;
-  kind: "direct" | "group" | "system_readonly";
+  kind: "direct" | "group" | "system_readonly" | "hotel_stay_official";
   title: string | null;
   keyEpoch: number;
   nextSeq: number;
@@ -45,6 +83,7 @@ export interface ConversationItem {
     displayName: string;
     role: string;
   }>;
+  hotelStay?: HotelStayThreadMeta | null;
   lastMessage: {
     id: string;
     senderAccountId: string;
@@ -351,4 +390,40 @@ export const chatApi = {
       }),
     sync: (since) => jsonFetch(`/api/chat/sync${since ? `?since=${encodeURIComponent(since)}` : ""}`),
   } satisfies ChatApiTransport,
+
+  getHotelInvitePreview: (token: string) =>
+    jsonFetch<HotelInvitePreview>(
+      `/api/chat/hotel/invites/preview?token=${encodeURIComponent(token)}`,
+    ),
+  claimAndActivateHotelPin: (body: { token: string; pin: string; confirmPin: string }) =>
+    jsonFetch<{ ok: boolean; conversationId: string; stay: HotelStayThreadMeta }>(
+      "/api/chat/hotel/invites/claim-and-activate",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  getHotelResetPreview: (token: string) =>
+    jsonFetch<HotelResetPreview>(
+      `/api/chat/hotel/resets/preview?token=${encodeURIComponent(token)}`,
+    ),
+  completeHotelPinReset: (body: { token: string; pin: string; confirmPin: string }) =>
+    jsonFetch<{ ok: boolean; conversationId: string; stay: HotelStayThreadMeta }>(
+      "/api/chat/hotel/resets/complete",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
+  changeHotelPin: (
+    stayId: number,
+    body: { restaurantId: number; currentPin: string; newPin: string; confirmPin: string },
+  ) =>
+    jsonFetch<{ ok: boolean; conversationId: string; stay: HotelStayThreadMeta }>(
+      `/api/chat/hotel/stays/${stayId}/pin/change`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
 };

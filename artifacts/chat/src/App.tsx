@@ -1,15 +1,100 @@
 import { useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { ChatCryptoSession } from "./crypto/e2eeClient";
-import { chatApi, type BootstrapResponse } from "./lib/api";
+import {
+  chatApi,
+  type BootstrapResponse,
+  type HotelInvitePreview,
+} from "./lib/api";
 import { ActivationFlow } from "./components/ActivationFlow";
 import { ChatWorkspace } from "./components/ChatWorkspace";
+
+export interface PendingHotelAction {
+  kind: "invite" | "reset";
+  token: string;
+}
+
+const PENDING_HOTEL_STORAGE_KEY = "bb_chat_pending_hotel_action";
+
+function capturePendingHotelActionFromLocation(): PendingHotelAction | null {
+  try {
+    const pathname = window.location.pathname.replace(/\/+$/, "");
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get("token")?.trim() ?? "";
+
+    if ((pathname === "/hotel-invite" || pathname === "/hotel-reset") && token.length >= 16) {
+      const action: PendingHotelAction = {
+        kind: pathname === "/hotel-invite" ? "invite" : "reset",
+        token,
+      };
+      sessionStorage.setItem(PENDING_HOTEL_STORAGE_KEY, JSON.stringify(action));
+      // Scrub sensitive raw token from address bar & history immediately
+      window.history.replaceState({}, "", "/");
+      return action;
+    }
+
+    const stored = sessionStorage.getItem(PENDING_HOTEL_STORAGE_KEY);
+    if (stored) {
+      const parsed = JSON.parse(stored) as Partial<PendingHotelAction>;
+      if (
+        (parsed.kind === "invite" || parsed.kind === "reset") &&
+        typeof parsed.token === "string" &&
+        parsed.token.length >= 16
+      ) {
+        return { kind: parsed.kind, token: parsed.token };
+      }
+    }
+  } catch {
+    // Ignore storage/URL parse failures
+  }
+  return null;
+}
 
 export function App() {
   const [loading, setLoading] = useState(true);
   const [bootstrap, setBootstrap] = useState<BootstrapResponse>({ state: "NO_HANDOFF" });
   const [cryptoSession, setCryptoSession] = useState<ChatCryptoSession | null>(null);
   const [keyEvictionReason, setKeyEvictionReason] = useState<string | null>(null);
+  const [pendingHotelAction, setPendingHotelAction] = useState<PendingHotelAction | null>(() =>
+    capturePendingHotelActionFromLocation(),
+  );
+  const [invitePreview, setInvitePreview] = useState<HotelInvitePreview | null>(null);
+
+  const clearPendingHotelAction = useCallback(() => {
+    try {
+      sessionStorage.removeItem(PENDING_HOTEL_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    setPendingHotelAction(null);
+    setInvitePreview(null);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingHotelAction || pendingHotelAction.kind !== "invite") {
+      setInvitePreview(null);
+      return;
+    }
+    let cancelled = false;
+    void chatApi
+      .getHotelInvitePreview(pendingHotelAction.token)
+      .then((res) => {
+        if (!cancelled) setInvitePreview(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          const e = err as { code?: string; message?: string };
+          setInvitePreview({
+            valid: false,
+            code: e.code,
+            error: e.message || "Activation link is invalid or expired.",
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingHotelAction]);
 
   const loadBootstrap = useCallback(async () => {
     setLoading(true);
@@ -84,6 +169,8 @@ export function App() {
         account={bootstrap.account}
         cryptoSession={cryptoSession}
         onLoggedOut={loadBootstrap}
+        pendingHotelAction={pendingHotelAction}
+        onClearPendingHotelAction={clearPendingHotelAction}
       />
     );
   }
@@ -92,6 +179,9 @@ export function App() {
     <ActivationFlow
       bootstrap={bootstrap}
       keyEvictionReason={keyEvictionReason}
+      pendingHotelAction={pendingHotelAction}
+      invitePreview={invitePreview}
+      onClearPendingHotelAction={clearPendingHotelAction}
       onAuthenticated={(acc, sess) => {
         setKeyEvictionReason(null);
         setCryptoSession(sess);

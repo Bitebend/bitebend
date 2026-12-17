@@ -13,6 +13,8 @@ import devicesRouter from "./routes/devices";
 import conversationsRouter from "./routes/conversations";
 import attachmentsRouter from "./routes/attachments";
 import internalSecurityRouter from "./routes/internalSecurity";
+import internalHotelChatRouter from "./routes/internalHotelChat";
+import hotelPinRouter from "./routes/hotelPin";
 import type { RawBodyRequest } from "./middlewares/internalAuth";
 
 export function createChatApp(): express.Express {
@@ -54,10 +56,12 @@ export function createChatApp(): express.Express {
   // Mount Messaging API endpoints cleanly
   app.use("/api", healthRouter);
   app.use("/api/internal/security", internalSecurityRouter);
+  app.use("/api/internal/hotel-chat", internalHotelChatRouter);
   app.use("/api/chat", sessionRouter);
   app.use("/api/chat", keysRouter);
   app.use("/api/chat", devicesRouter);
   app.use("/api/chat", conversationsRouter);
+  app.use("/api/chat", hotelPinRouter);
 
   // Serve built independent frontend (@workspace/chat/dist) when running standalone
   const candidates = [

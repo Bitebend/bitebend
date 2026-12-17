@@ -13,6 +13,9 @@ import {
   getHotelPhoneToken,
   saveHotelPhoneToken,
   clearHotelPhoneToken,
+  getHotelStayPinToken,
+  saveHotelStayPinToken,
+  clearHotelStayPinToken,
 } from "./menu/utils";
 import type {
   RestaurantData,
@@ -31,6 +34,7 @@ import type {
 import { LoadingView } from "./menu/LoadingView";
 import { ErrorView } from "./menu/ErrorView";
 import { LandingView } from "./menu/LandingView";
+import { AmenitiesView } from "./menu/AmenitiesView";
 import { OrderSuccessView } from "./menu/OrderSuccessView";
 import { CheckoutView } from "./menu/CheckoutView";
 import { CartView } from "./menu/CartView";
@@ -225,6 +229,17 @@ export default function MenuPage() {
   const [otpConfirming, setOtpConfirming] = useState(false);
   const [otpError, setOtpError] = useState("");
   const [roomAccessError, setRoomAccessError] = useState("");
+  const [hotelStayPinToken, setHotelStayPinToken] = useState("");
+  const [verifiedPinRoomId, setVerifiedPinRoomId] = useState<number | null>(null);
+  const [verifiedPinStayId, setVerifiedPinStayId] = useState<number | null>(null);
+  const [roomPinInput, setRoomPinInput] = useState("");
+  const [roomPinVerifying, setRoomPinVerifying] = useState(false);
+  const [roomPinError, setRoomPinError] = useState("");
+  const [roomPinForgotSubmitting, setRoomPinForgotSubmitting] = useState(false);
+  const [roomPinForgotNotice, setRoomPinForgotNotice] = useState("");
+  const [roomPinPrompted, setRoomPinPrompted] = useState(false);
+  const [roomPinResetPending, setRoomPinResetPending] = useState(false);
+  const [roomPinRevoked, setRoomPinRevoked] = useState(false);
   const [linkToHotelStay, setLinkToHotelStay] = useState(false);
   const [tableInputError, setTableInputError] = useState("");
   const [modeSwitchNotice, setModeSwitchNotice] = useState("");
@@ -422,6 +437,15 @@ export default function MenuPage() {
       setOtpChallengeId(null);
       setOtpMaskedPhone(null);
       setOtpError("");
+      setHotelStayPinToken("");
+      setVerifiedPinRoomId(null);
+      setVerifiedPinStayId(null);
+      setRoomPinInput("");
+      setRoomPinError("");
+      setRoomPinForgotNotice("");
+      setRoomPinPrompted(false);
+      setRoomPinResetPending(false);
+      setRoomPinRevoked(false);
       setLinkToHotelStay(false);
     }
 
@@ -434,6 +458,12 @@ export default function MenuPage() {
       setSelectedFloorId(null);
       setSelectedRoomId(null);
       setRoomAccessError("");
+      setRoomPinInput("");
+      setRoomPinError("");
+      setRoomPinForgotNotice("");
+      setRoomPinPrompted(false);
+      setRoomPinResetPending(false);
+      setRoomPinRevoked(false);
       setView("landing");
       setQrError("");
       setTableInputError("");
@@ -507,6 +537,8 @@ export default function MenuPage() {
         if (isHotelProperty) {
           const savedToken = getHotelPhoneToken(data.restaurant.id);
           if (savedToken) setHotelPhoneToken(savedToken);
+          const savedPinToken = getHotelStayPinToken(data.restaurant.id);
+          if (savedPinToken) setHotelStayPinToken(savedPinToken);
           if (loadedHotel?.otpRequired === true || savedToken) {
             void (async () => {
               try {
@@ -1262,6 +1294,204 @@ export default function MenuPage() {
     }
   };
 
+  const handleVerifyRoomPin = async (pinOverride?: string): Promise<string | null> => {
+    if (!restaurant || roomPinVerifying) return null;
+    const pinToCheck = (pinOverride ?? roomPinInput).trim();
+    if (!/^\d{4}$/.test(pinToCheck)) {
+      setRoomPinError("Please enter your 4-digit Room PIN.");
+      return null;
+    }
+    const targetRoomId =
+      orderType === "room_service"
+        ? selectedRoomObj?.id ?? selectedRoomId
+        : verifiedActiveStay?.roomId ?? null;
+    const activePhone =
+      isHotelOtpRequired && verifiedPhoneTenDigit ? verifiedPhoneTenDigit : customerPhone.trim();
+
+    if (!targetRoomId && !/^[6-9]\d{9}$/.test(activePhone)) {
+      setRoomPinError("Please enter your 10-digit mobile number or select your room first.");
+      return null;
+    }
+
+    setRoomPinVerifying(true);
+    setRoomPinError("");
+    setRoomAccessError("");
+    setPlaceError("");
+    try {
+      const res = await fetchWithTimeout(
+        `${BASE}/api/menu/${restaurant.id}/hotel/stays/verify-pin`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            roomId: targetRoomId ?? undefined,
+            customerPhone: activePhone || undefined,
+            pin: pinToCheck,
+          }),
+        },
+        TIMEOUTS.DEFAULT,
+      );
+      const data = await safeJson<{
+        ok?: boolean;
+        proofToken?: string;
+        stay?: {
+          id: number;
+          roomId: number;
+          pinStatus: string;
+        };
+        code?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok || !data.proofToken) {
+        if (data.code === "ROOM_PIN_RESET_PENDING") {
+          clearHotelStayPinToken(restaurant.id);
+          setHotelStayPinToken("");
+          setVerifiedPinRoomId(null);
+          setVerifiedPinStayId(null);
+          setRoomPinResetPending(true);
+          setRoomPinForgotNotice(
+            data.error ??
+              "Your Room PIN reset request has been submitted. Please ask the hotel to send you a secure reset link through Bitebend Messaging.",
+          );
+          if (targetRoomId) {
+            setHotelMeta((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    rooms: prev.rooms.map((r) =>
+                      r.id === targetRoomId
+                        ? { ...r, pinRequired: true, pinStatus: "reset_requested" }
+                        : r,
+                    ),
+                  }
+                : prev,
+            );
+          }
+        } else if (data.code === "ROOM_PIN_REVOKED") {
+          clearHotelStayPinToken(restaurant.id);
+          setHotelStayPinToken("");
+          setVerifiedPinRoomId(null);
+          setVerifiedPinStayId(null);
+          setRoomPinRevoked(true);
+          if (targetRoomId) {
+            setHotelMeta((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    rooms: prev.rooms.map((r) =>
+                      r.id === targetRoomId
+                        ? { ...r, pinRequired: true, pinStatus: "revoked" }
+                        : r,
+                    ),
+                  }
+                : prev,
+            );
+          }
+        } else if (data.code === "ROOM_PIN_INVALID" || data.code === "ROOM_PIN_LOCKED") {
+          clearHotelStayPinToken(restaurant.id);
+          setHotelStayPinToken("");
+        }
+        setRoomPinError(data.error ?? "Unable to verify Room PIN.");
+        return null;
+      }
+
+      saveHotelStayPinToken(restaurant.id, data.proofToken);
+      setHotelStayPinToken(data.proofToken);
+      setVerifiedPinRoomId(data.stay?.roomId ?? targetRoomId ?? null);
+      setVerifiedPinStayId(data.stay?.id ?? null);
+      setRoomPinInput("");
+      setRoomPinError("");
+      setRoomPinPrompted(false);
+      setRoomPinResetPending(false);
+      setRoomPinRevoked(false);
+      setRoomPinForgotNotice("");
+      return data.proofToken;
+    } catch {
+      setRoomPinError("Could not verify Room PIN. Please try again.");
+      return null;
+    } finally {
+      setRoomPinVerifying(false);
+    }
+  };
+
+  const handleForgotRoomPin = async () => {
+    if (!restaurant || roomPinForgotSubmitting) return;
+    const targetRoomId =
+      orderType === "room_service"
+        ? selectedRoomObj?.id ?? selectedRoomId
+        : verifiedActiveStay?.roomId ?? null;
+    const activePhone =
+      isHotelOtpRequired && verifiedPhoneTenDigit ? verifiedPhoneTenDigit : customerPhone.trim();
+
+    if (!targetRoomId && !/^[6-9]\d{9}$/.test(activePhone)) {
+      setRoomPinError("Please enter your 10-digit mobile number or select your room first.");
+      return;
+    }
+
+    setRoomPinForgotSubmitting(true);
+    setRoomPinError("");
+    setRoomAccessError("");
+    setPlaceError("");
+    try {
+      const res = await fetchWithTimeout(
+        `${BASE}/api/menu/${restaurant.id}/hotel/stays/forgot-pin`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            roomId: targetRoomId ?? undefined,
+            customerPhone: activePhone || undefined,
+          }),
+        },
+        TIMEOUTS.DEFAULT,
+      );
+      const data = await safeJson<{
+        ok?: boolean;
+        roomId?: number;
+        pinStatus?: string;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        setRoomPinError(data.error ?? "Unable to submit Room PIN reset request.");
+        return;
+      }
+      clearHotelStayPinToken(restaurant.id);
+      setHotelStayPinToken("");
+      setVerifiedPinRoomId(null);
+      setVerifiedPinStayId(null);
+      setRoomPinInput("");
+      setRoomPinPrompted(false);
+      setRoomPinResetPending(true);
+      setRoomPinRevoked(false);
+      const msg =
+        data.message ??
+        "Your Room PIN reset request has been submitted. Please ask the hotel to send you a secure reset link through Bitebend Messaging.";
+      setRoomPinForgotNotice(msg);
+      const resolvedRoomId = data.roomId ?? targetRoomId;
+      if (resolvedRoomId) {
+        setHotelMeta((prev) =>
+          prev
+            ? {
+                ...prev,
+                rooms: prev.rooms.map((r) =>
+                  r.id === resolvedRoomId
+                    ? { ...r, pinRequired: true, pinStatus: data.pinStatus ?? "reset_requested" }
+                    : r,
+                ),
+              }
+            : prev,
+        );
+      }
+    } catch {
+      setRoomPinError("Could not submit Room PIN reset request. Please try again.");
+    } finally {
+      setRoomPinForgotSubmitting(false);
+    }
+  };
+
   const handleContinueFromLanding = async () => {
     if (!orderType || checkingAvailability) return;
     if (orderType === "room_service") {
@@ -1284,6 +1514,19 @@ export default function MenuPage() {
         setRoomAccessError("Please enter a valid 10-digit Indian mobile number.");
         return;
       }
+
+      let activePinToken =
+        hotelStayPinToken || (restaurant ? getHotelStayPinToken(restaurant.id) : "");
+      if (
+        selectedRoomObj.pinRequired &&
+        roomPinInput.trim().length === 4 &&
+        (!activePinToken || verifiedPinRoomId !== selectedRoomObj.id)
+      ) {
+        const verifiedTok = await handleVerifyRoomPin(roomPinInput.trim());
+        if (!verifiedTok) return;
+        activePinToken = verifiedTok;
+      }
+
       setCheckingAvailability(true);
       setRoomAccessError("");
       try {
@@ -1292,6 +1535,7 @@ export default function MenuPage() {
           ? hotelPhoneToken || getHotelPhoneToken(restaurant.id)
           : "";
         if (token) headers["x-customer-phone-token"] = token;
+        if (activePinToken) headers["x-hotel-stay-pin-token"] = activePinToken;
 
         const accessRes = await fetchWithTimeout(
           `${BASE}/api/menu/${restaurant.id}/hotel/rooms/${selectedRoomObj.id}/check-access`,
@@ -1309,12 +1553,49 @@ export default function MenuPage() {
           allowed?: boolean;
           error?: string;
           code?: string;
+          pinRequired?: boolean;
+          pinStatus?: string;
         }>(accessRes);
         if (!accessRes.ok || !accessData.allowed) {
-          if (accessRes.status === 401 || accessData.code === "PHONE_VERIFICATION_REQUIRED") {
+          if (accessRes.status === 401 && accessData.code === "PHONE_VERIFICATION_REQUIRED") {
             clearHotelPhoneToken(restaurant.id);
             setHotelPhoneToken("");
             setVerifiedPhoneTenDigit(null);
+          }
+          if (
+            accessData.code === "ROOM_PIN_REQUIRED" ||
+            accessData.code === "ROOM_PIN_RESET_PENDING" ||
+            accessData.code === "ROOM_PIN_REVOKED"
+          ) {
+            clearHotelStayPinToken(restaurant.id);
+            setHotelStayPinToken("");
+            setVerifiedPinRoomId(null);
+            setVerifiedPinStayId(null);
+            if (accessData.code === "ROOM_PIN_REQUIRED") {
+              setRoomPinPrompted(true);
+            } else if (accessData.code === "ROOM_PIN_RESET_PENDING") {
+              setRoomPinResetPending(true);
+              setRoomPinForgotNotice(
+                accessData.error ??
+                  "Your Room PIN reset request has been submitted. Please ask the hotel to send you a secure reset link through Bitebend Messaging.",
+              );
+            } else if (accessData.code === "ROOM_PIN_REVOKED") {
+              setRoomPinRevoked(true);
+            }
+            if (accessData.pinStatus) {
+              setHotelMeta((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      rooms: prev.rooms.map((r) =>
+                        r.id === selectedRoomObj.id
+                          ? { ...r, pinRequired: true, pinStatus: accessData.pinStatus }
+                          : r,
+                      ),
+                    }
+                  : prev,
+              );
+            }
           }
           setRoomAccessError(
             accessData.error ?? "Unable to access this room with the provided mobile number.",
@@ -1426,7 +1707,7 @@ export default function MenuPage() {
     setView("menu");
   };
 
-  const doPlaceOrder = async (extraNotes?: string) => {
+  const doPlaceOrder = async (extraNotes?: string, pinTokenOverride?: string) => {
     const isRoomService = orderType === "room_service";
     const isDineIn = orderType === "dine_in";
     const tableNum = isDineIn ? resolvedQualifiedTableNumber : null;
@@ -1443,6 +1724,13 @@ export default function MenuPage() {
       const token = hotelPhoneToken || (restaurant ? getHotelPhoneToken(restaurant.id) : "");
       if (token) {
         headers["x-customer-phone-token"] = token;
+      }
+    }
+    if (isRoomService || shouldLinkStay) {
+      const pinToken =
+        pinTokenOverride || hotelStayPinToken || (restaurant ? getHotelStayPinToken(restaurant.id) : "");
+      if (pinToken) {
+        headers["x-hotel-stay-pin-token"] = pinToken;
       }
     }
 
@@ -1490,6 +1778,31 @@ export default function MenuPage() {
           setHotelPhoneToken("");
           setVerifiedPhoneTenDigit(null);
         }
+        if (
+          restaurant &&
+          (errBody.code === "ROOM_PIN_REQUIRED" ||
+            errBody.code === "ROOM_PIN_INVALID" ||
+            errBody.code === "ROOM_PIN_LOCKED" ||
+            errBody.code === "ROOM_PIN_RESET_PENDING" ||
+            errBody.code === "ROOM_PIN_REVOKED")
+        ) {
+          clearHotelStayPinToken(restaurant.id);
+          setHotelStayPinToken("");
+          setVerifiedPinRoomId(null);
+          setVerifiedPinStayId(null);
+          if (errBody.code === "ROOM_PIN_RESET_PENDING") {
+            setRoomPinResetPending(true);
+            setRoomPinForgotNotice(
+              errBody.error ??
+                "Your Room PIN reset request has been submitted. Please ask the hotel to send you a secure reset link through Bitebend Messaging.",
+            );
+          } else if (errBody.code === "ROOM_PIN_REVOKED") {
+            setRoomPinRevoked(true);
+          } else {
+            setRoomPinPrompted(true);
+            setRoomPinError(errBody.error ?? "Please verify your 4-digit Room PIN.");
+          }
+        }
         if (errBody.code === "STAY_SESSION_CONFLICT") {
           throw new Error(
             errBody.error ??
@@ -1520,10 +1833,20 @@ export default function MenuPage() {
       setPlaceError("Enter a valid 10-digit Indian mobile number");
       return;
     }
+
+    let verifiedPinTokOverride: string | undefined;
+    const isStayOrder =
+      orderType === "room_service" || (orderType === "dine_in" && linkToHotelStay);
+    if (isStayOrder && roomPinInput.trim().length === 4 && (!hotelStayPinToken || roomPinPrompted)) {
+      const tok = await handleVerifyRoomPin(roomPinInput.trim());
+      if (!tok) return;
+      verifiedPinTokOverride = tok;
+    }
+
     setPlacing(true);
     setPlaceError("");
     try {
-      const data = await doPlaceOrder();
+      const data = await doPlaceOrder(undefined, verifiedPinTokOverride);
       setOrderId(data.id);
       setOrderTotal(total);
       // Capture items before clearing cart — PaymentBillView needs them
@@ -1888,7 +2211,22 @@ export default function MenuPage() {
         selectedFloorId={selectedFloorId}
         setSelectedFloorId={setSelectedFloorId}
         selectedRoomId={selectedRoomId}
-        setSelectedRoomId={setSelectedRoomId}
+        setSelectedRoomId={(roomId) => {
+          setSelectedRoomId(roomId);
+          setRoomPinInput("");
+          setRoomPinError("");
+          setRoomPinForgotNotice("");
+          setRoomPinPrompted(false);
+          const rm = roomId !== null ? hotelMeta?.rooms.find((r) => r.id === roomId) : null;
+          setRoomPinResetPending(
+            Boolean(
+              rm?.pinStatus === "reset_requested" ||
+                rm?.pinStatus === "reset_link_sent" ||
+                rm?.pinStatus === "reset_pending",
+            ),
+          );
+          setRoomPinRevoked(rm?.pinStatus === "revoked");
+        }}
         roomGuestPhone={customerPhone}
         onRoomGuestPhoneChange={(phone) => {
           setCustomerPhone(phone);
@@ -1902,6 +2240,29 @@ export default function MenuPage() {
         otpConfirming={otpConfirming}
         otpError={otpError}
         roomAccessError={roomAccessError}
+        roomPinPrompted={roomPinPrompted}
+        roomPinVerified={
+          Boolean(hotelStayPinToken) &&
+          !roomPinResetPending &&
+          !roomPinRevoked &&
+          !roomPinPrompted &&
+          Boolean(selectedRoomObj) &&
+          (verifiedPinRoomId === null || verifiedPinRoomId === selectedRoomObj?.id)
+        }
+        roomPinResetPending={roomPinResetPending}
+        roomPinInput={roomPinInput}
+        onRoomPinInputChange={(v) => {
+          setRoomPinInput(v);
+          setRoomPinError("");
+        }}
+        roomPinVerifying={roomPinVerifying}
+        roomPinError={roomPinError}
+        roomPinForgotSubmitting={roomPinForgotSubmitting}
+        roomPinForgotNotice={roomPinForgotNotice}
+        onVerifyRoomPin={() => {
+          void handleVerifyRoomPin();
+        }}
+        onForgotRoomPin={handleForgotRoomPin}
         onRequestHotelOtp={handleRequestHotelOtp}
         onConfirmHotelOtp={handleConfirmHotelOtp}
         onResetHotelOtp={() => {
@@ -1911,9 +2272,48 @@ export default function MenuPage() {
         }}
         onClearRoomAccessError={() => setRoomAccessError("")}
         onContinue={() => void handleContinueFromLanding()}
+        onOpenAmenities={
+          isHotelProperty
+            ? () => {
+                if (selectedFloorId === null && (hotelMeta?.floors.length ?? 0) === 1) {
+                  setSelectedFloorId(hotelMeta!.floors[0].id);
+                }
+                setView("amenities");
+              }
+            : undefined
+        }
         canContinue={canContinueFromLanding}
         checkingAvailability={checkingAvailability}
         qrError={qrError}
+      />
+    );
+  }
+
+  if (view === "amenities") {
+    return (
+      <AmenitiesView
+        restaurant={restaurant}
+        hotel={hotelMeta}
+        selectedFloorId={selectedFloorId}
+        setSelectedFloorId={(fid) => {
+          setSelectedFloorId(fid);
+          setSelectedRoomId(null);
+        }}
+        selectedRoomId={selectedRoomId}
+        setSelectedRoomId={(rid) => {
+          setSelectedRoomId(rid);
+        }}
+        guestPhone={customerPhone}
+        onGuestPhoneChange={(phone) => {
+          setCustomerPhone(phone);
+          lsSet("ts_phone", phone);
+        }}
+        verifiedPhoneTenDigit={isHotelOtpRequired ? verifiedPhoneTenDigit : null}
+        hotelPhoneToken={hotelPhoneToken}
+        otpRequired={isHotelOtpRequired}
+        guestName={customerName}
+        onBackToLanding={() => setView("landing")}
+        onGoToFoodOrdering={() => setView("landing")}
       />
     );
   }
@@ -2026,6 +2426,33 @@ export default function MenuPage() {
   }
 
   if (view === "form") {
+    const activeStayRoomMeta = verifiedActiveStay
+      ? hotelMeta?.rooms.find((r) => r.id === verifiedActiveStay.roomId) ?? null
+      : null;
+    const checkoutRoomMeta =
+      orderType === "room_service" ? selectedRoomObj : activeStayRoomMeta;
+    const checkoutPinRequired =
+      (orderType === "room_service" && Boolean(selectedRoomObj?.pinRequired)) ||
+      (orderType === "dine_in" && linkToHotelStay && Boolean(activeStayRoomMeta?.pinRequired)) ||
+      roomPinPrompted;
+    const checkoutPinResetPending =
+      roomPinResetPending ||
+      checkoutRoomMeta?.pinStatus === "reset_requested" ||
+      checkoutRoomMeta?.pinStatus === "reset_link_sent" ||
+      checkoutRoomMeta?.pinStatus === "reset_pending";
+    const checkoutPinRevoked =
+      roomPinRevoked || checkoutRoomMeta?.pinStatus === "revoked";
+    const checkoutPinVerified =
+      Boolean(hotelStayPinToken) &&
+      !checkoutPinResetPending &&
+      !checkoutPinRevoked &&
+      !roomPinPrompted &&
+      (orderType === "room_service"
+        ? verifiedPinRoomId === null || verifiedPinRoomId === selectedRoomObj?.id
+        : verifiedPinStayId === null ||
+          !verifiedActiveStay ||
+          verifiedPinStayId === verifiedActiveStay.id);
+
     return (
       <CheckoutView
         restaurant={restaurant}
@@ -2039,7 +2466,17 @@ export default function MenuPage() {
         verifiedPhoneTenDigit={isHotelOtpRequired ? verifiedPhoneTenDigit : null}
         verifiedActiveStay={verifiedActiveStay}
         linkToHotelStay={linkToHotelStay}
-        onLinkToHotelStayChange={setLinkToHotelStay}
+        onLinkToHotelStayChange={(linked) => {
+          setLinkToHotelStay(linked);
+          setRoomPinError("");
+          setPlaceError("");
+          if (!linked) {
+            setRoomPinPrompted(false);
+            setRoomPinResetPending(false);
+            setRoomPinRevoked(false);
+            setRoomPinForgotNotice("");
+          }
+        }}
         onSwitchVerifiedPhone={() => {
           clearHotelPhoneToken(restaurant.id);
           setHotelPhoneToken("");
@@ -2049,6 +2486,24 @@ export default function MenuPage() {
           setOtpMaskedPhone(null);
           setView("landing");
         }}
+        roomPinRequired={checkoutPinRequired}
+        roomPinVerified={checkoutPinVerified}
+        roomPinResetPending={checkoutPinResetPending}
+        roomPinRevoked={checkoutPinRevoked}
+        roomPinInput={roomPinInput}
+        onRoomPinInputChange={(v) => {
+          setRoomPinInput(v);
+          setRoomPinError("");
+          setPlaceError("");
+        }}
+        roomPinVerifying={roomPinVerifying}
+        roomPinError={roomPinError}
+        roomPinForgotSubmitting={roomPinForgotSubmitting}
+        roomPinForgotNotice={roomPinForgotNotice}
+        onVerifyRoomPin={() => {
+          void handleVerifyRoomPin();
+        }}
+        onForgotRoomPin={handleForgotRoomPin}
         customerName={customerName}
         onCustomerNameChange={(name) => {
           setCustomerName(name);

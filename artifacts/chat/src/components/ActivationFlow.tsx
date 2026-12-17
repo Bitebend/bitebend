@@ -15,12 +15,16 @@ import {
 } from "lucide-react";
 import { ChatCryptoSession, randomDeviceId } from "../crypto/e2eeClient";
 import { readKnownDevices, removeKnownDevice } from "../crypto/storageHealth";
-import { chatApi, type BootstrapResponse } from "../lib/api";
+import { chatApi, type BootstrapResponse, type HotelInvitePreview } from "../lib/api";
+import type { PendingHotelAction } from "../App";
 import { DeviceLinkInitiator } from "./DeviceLinkInitiator";
 
 interface Props {
   bootstrap: BootstrapResponse;
   keyEvictionReason?: string | null;
+  pendingHotelAction?: PendingHotelAction | null;
+  invitePreview?: HotelInvitePreview | null;
+  onClearPendingHotelAction?: () => void;
   onAuthenticated: (
     account: NonNullable<BootstrapResponse["account"]>,
     session: ChatCryptoSession,
@@ -31,6 +35,9 @@ interface Props {
 export function ActivationFlow({
   bootstrap,
   keyEvictionReason,
+  pendingHotelAction,
+  invitePreview,
+  onClearPendingHotelAction,
   onAuthenticated,
   onRefreshBootstrap,
 }: Props) {
@@ -278,12 +285,22 @@ export function ActivationFlow({
             </div>
           </div>
 
+          {pendingHotelAction && (
+            <div className="rounded-xl border border-[#bfdbfe] bg-[#eff6ff] p-3 text-xs text-[#1e3a8a]">
+              Continue below to {pendingHotelAction.kind === "invite" ? "set your Hotel Room PIN" : "reset your Hotel Room PIN"}.
+            </div>
+          )}
+
           <button
             type="button"
             onClick={() => onAuthenticated(account, session)}
             className="w-full rounded-xl bg-[#059669] py-3 px-4 text-sm font-bold text-white hover:bg-[#047857] flex items-center justify-center gap-2"
           >
-            Open Encrypted Chats
+            {pendingHotelAction?.kind === "invite"
+              ? "Continue to Activate Room PIN"
+              : pendingHotelAction?.kind === "reset"
+                ? "Continue to Reset Room PIN"
+                : "Open Encrypted Chats"}
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
@@ -411,6 +428,52 @@ export function ActivationFlow({
             </p>
           </div>
         </div>
+
+        {pendingHotelAction && (
+          <div
+            className={`rounded-xl border p-3.5 space-y-1 text-xs ${
+              pendingHotelAction.kind === "invite" && invitePreview && !invitePreview.valid
+                ? "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]"
+                : "border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold">
+                {pendingHotelAction.kind === "invite"
+                  ? "Hotel Room PIN Activation Invite"
+                  : "Hotel Room PIN Reset Link"}
+              </span>
+              {onClearPendingHotelAction && (
+                <button
+                  type="button"
+                  onClick={onClearPendingHotelAction}
+                  className="text-[11px] font-semibold underline opacity-80 hover:opacity-100"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+            {pendingHotelAction.kind === "invite" && invitePreview ? (
+              invitePreview.valid ? (
+                <p className="leading-relaxed">
+                  <strong>{invitePreview.hotelName}</strong> · Room{" "}
+                  <strong>{invitePreview.roomNumber}</strong>
+                  {invitePreview.floorName ? ` (${invitePreview.floorName})` : ""}. Sign in or create
+                  your Bitebend account below to activate your 4-digit Room PIN.
+                </p>
+              ) : (
+                <p className="leading-relaxed">
+                  {invitePreview.error || "This Room PIN activation link is no longer valid."}
+                </p>
+              )
+            ) : (
+              <p className="leading-relaxed">
+                Sign in to your linked Bitebend account to complete your Hotel Room PIN{" "}
+                {pendingHotelAction.kind === "invite" ? "activation" : "reset"}.
+              </p>
+            )}
+          </div>
+        )}
 
         {isDraft && bootstrap.draft ? (
           <form onSubmit={handleCreateOrActivate} className="space-y-4">

@@ -31,6 +31,8 @@ export interface HotelRoomPublic {
   roomType: string | null;
   isOccupied: boolean;
   roomPhoneLock: boolean;
+  pinRequired?: boolean;
+  pinStatus?: string;
 }
 
 export interface HotelComplimentaryAmenityPublic {
@@ -114,6 +116,7 @@ export interface CartItem {
 export type OrderType = "dine_in" | "take_away" | "room_service";
 export type ViewState =
   | "landing"
+  | "amenities"
   | "menu"
   | "cart"
   | "form"

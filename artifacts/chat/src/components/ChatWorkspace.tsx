@@ -21,6 +21,8 @@ import {
   Copy,
   Check,
   Trash2,
+  Building2,
+  KeyRound,
 } from "lucide-react";
 import { ChatCryptoSession, type DecryptedMessageContent } from "../crypto/e2eeClient";
 import {
@@ -40,15 +42,44 @@ import {
   chatApi,
   type BootstrapResponse,
   type ConversationItem,
+  type HotelInvitePreview,
+  type HotelResetPreview,
   type ServerMessageItem,
 } from "../lib/api";
+import type { PendingHotelAction } from "../App";
 import { AttachmentMessageBubble } from "./AttachmentMessageBubble";
 import { DeviceManagerModal } from "./DeviceManagerModal";
+
+const HOTEL_PIN_EVENT_TYPE = "bb.hotel.pin_event";
+
+function formatHotelPinBadge(pinStatus?: string | null, stayStatus?: string | null): {
+  label: string;
+  tone: string;
+} {
+  if (stayStatus === "checked_out" || pinStatus === "expired") {
+    return { label: "Expired · Checked Out", tone: "bg-[#f1f5f9] text-[#475569] border-[#cbd5e1]" };
+  }
+  switch (pinStatus) {
+    case "linked":
+      return { label: "PIN Active", tone: "bg-[#ecfdf5] text-[#047857] border-[#a7f3d0]" };
+    case "reset_requested":
+      return { label: "Reset Requested", tone: "bg-[#fff7ed] text-[#c2410c] border-[#fed7aa]" };
+    case "reset_link_sent":
+    case "reset_pending":
+      return { label: "Reset Link Ready", tone: "bg-[#eff6ff] text-[#1d4ed8] border-[#bfdbfe]" };
+    case "revoked":
+      return { label: "PIN Revoked", tone: "bg-[#fef2f2] text-[#b91c1c] border-[#fecaca]" };
+    default:
+      return { label: "Official Hotel", tone: "bg-[#ecfdf5] text-[#047857] border-[#a7f3d0]" };
+  }
+}
 
 interface Props {
   account: NonNullable<BootstrapResponse["account"]>;
   cryptoSession: ChatCryptoSession;
   onLoggedOut: () => Promise<void>;
+  pendingHotelAction?: PendingHotelAction | null;
+  onClearPendingHotelAction?: () => void;
 }
 
 interface DecryptedTimelineRow {
@@ -56,7 +87,13 @@ interface DecryptedTimelineRow {
   content: DecryptedMessageContent;
 }
 
-export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
+export function ChatWorkspace({
+  account,
+  cryptoSession,
+  onLoggedOut,
+  pendingHotelAction,
+  onClearPendingHotelAction,
+}: Props) {
   const [conversations, setConversations] = useState<ConversationItem[]>([]);
   const [lastPreviewMap, setLastPreviewMap] = useState<Record<string, string>>({});
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -90,6 +127,25 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
   const [copiedOtpId, setCopiedOtpId] = useState<string | null>(null);
   const [otpNowMs, setOtpNowMs] = useState<number>(() => Date.now());
 
+  // Hotel Room PIN modal states
+  const [activeHotelTokenAction, setActiveHotelTokenAction] = useState<PendingHotelAction | null>(null);
+  const [hotelInviteMeta, setHotelInviteMeta] = useState<HotelInvitePreview | null>(null);
+  const [hotelResetMeta, setHotelResetMeta] = useState<HotelResetPreview | null>(null);
+  const [hotelTokenLoading, setHotelTokenLoading] = useState(false);
+  const [hotelPinInput, setHotelPinInput] = useState("");
+  const [hotelPinConfirm, setHotelPinConfirm] = useState("");
+  const [hotelPinError, setHotelPinError] = useState<string | null>(null);
+  const [hotelPinSubmitting, setHotelPinSubmitting] = useState(false);
+  const [hotelSuccessBanner, setHotelSuccessBanner] = useState<string | null>(null);
+
+  // Change Room PIN modal state
+  const [showChangePinModal, setShowChangePinModal] = useState(false);
+  const [currentRoomPin, setCurrentRoomPin] = useState("");
+  const [newRoomPin, setNewRoomPin] = useState("");
+  const [confirmNewRoomPin, setConfirmNewRoomPin] = useState("");
+  const [changePinError, setChangePinError] = useState<string | null>(null);
+  const [changePinSubmitting, setChangePinSubmitting] = useState(false);
+
   const activeConvIdRef = useRef<string | null>(null);
   activeConvIdRef.current = activeConvId;
   const maxSeqByConvRef = useRef<Map<string, number>>(new Map());
@@ -113,8 +169,25 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
     return highest;
   }, [timeline, otpVerifications]);
 
+  const highestResetLinkSeq = useMemo(() => {
+    let highest = 0;
+    for (const row of timeline) {
+      if (row.server.eventType !== HOTEL_PIN_EVENT_TYPE) continue;
+      const kind = typeof row.server.payloadJson?.["kind"] === "string" ? row.server.payloadJson["kind"] : "";
+      if (kind === "hotel_pin_reset_link" && row.server.serverSeq > highest) {
+        highest = row.server.serverSeq;
+      }
+    }
+    return highest;
+  }, [timeline]);
+
   const formatConversationTitle = (conv: ConversationItem): string => {
     if (conv.kind === "system_readonly") return "Bitebend Security";
+    if (conv.kind === "hotel_stay_official") {
+      return conv.hotelStay
+        ? `${conv.hotelStay.hotelName} · Room ${conv.hotelStay.roomNumber}`
+        : conv.title || "Hotel Concierge";
+    }
     if (conv.kind === "group") return conv.title || "Group Chat";
     const peer = conv.members.find((m) => m.accountId !== account.id) ?? conv.members[0];
     return peer ? `${peer.displayName} (@${peer.username})` : "Direct Chat";
@@ -126,7 +199,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
       const { conversations: list } = await chatApi.conversations();
       setConversations(list);
 
-      // Update keyEpochs & decrypt last preview messages (skipping system_readonly)
+      // Update keyEpochs & decrypt last preview messages (skipping system_readonly & hotel_stay_official)
       const previews: Record<string, string> = {};
       for (const conv of list) {
         if (conv.kind === "system_readonly") {
@@ -135,10 +208,21 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
             : "Official Bitebend security alerts";
           continue;
         }
+        if (conv.kind === "hotel_stay_official") {
+          const bodyText = conv.lastMessage?.payloadJson?.["body"];
+          previews[conv.id] =
+            typeof bodyText === "string" && bodyText.trim()
+              ? bodyText.trim()
+              : "Official hotel service channel";
+          continue;
+        }
         await cryptoSession.ensureRoomKeyEpoch(conv.id, conv.keyEpoch);
         if (conv.lastMessage) {
           if (conv.lastMessage.eventType === SYSTEM_SECURITY_EVENT_TYPE) {
             previews[conv.id] = "Security verification code";
+          } else if (conv.lastMessage.eventType === HOTEL_PIN_EVENT_TYPE) {
+            const bodyText = conv.lastMessage.payloadJson["body"];
+            previews[conv.id] = typeof bodyText === "string" ? bodyText : "Hotel PIN notification";
           } else {
             const dec = await cryptoSession.decryptRoomEvent(conv.id, conv.lastMessage);
             if (dec.decrypted) {
@@ -162,10 +246,14 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
     }
   }, [cryptoSession, onLoggedOut]);
 
+  const activeConvKindRef = useRef<string | null>(null);
+  activeConvKindRef.current = activeConversation?.kind ?? null;
+
   const loadConversationMessages = useCallback(
-    async (convId: string, deltaOnly = false) => {
-      const afterSeq = deltaOnly ? (maxSeqByConvRef.current.get(convId) ?? 0) : 0;
-      if (!deltaOnly) setLoadingThread(true);
+    async (convId: string, deltaOnly = false, silent = false) => {
+      const effectiveDelta = deltaOnly && activeConvKindRef.current !== "hotel_stay_official";
+      const afterSeq = effectiveDelta ? (maxSeqByConvRef.current.get(convId) ?? 0) : 0;
+      if (!effectiveDelta && !silent) setLoadingThread(true);
       try {
         const { messages } = await chatApi.fetchMessages(convId, afterSeq);
         const decoded: DecryptedTimelineRow[] = [];
@@ -181,6 +269,15 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                 body: "",
               },
             });
+          } else if (m.eventType === HOTEL_PIN_EVENT_TYPE) {
+            decoded.push({
+              server: m,
+              content: {
+                decrypted: true,
+                msgtype: HOTEL_PIN_EVENT_TYPE,
+                body: typeof m.payloadJson["body"] === "string" ? m.payloadJson["body"] : "",
+              },
+            });
           } else {
             const content = await cryptoSession.decryptRoomEvent(convId, m);
             decoded.push({ server: m, content });
@@ -188,7 +285,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
         }
         maxSeqByConvRef.current.set(convId, maxSeq);
 
-        if (deltaOnly) {
+        if (effectiveDelta) {
           if (decoded.length > 0) {
             setTimeline((prev) => {
               const seenIds = new Set(prev.map((x) => x.server.id));
@@ -206,7 +303,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
       } catch (err) {
         setErrorBanner((err as Error).message || "Unable to fetch messages");
       } finally {
-        if (!deltaOnly) setLoadingThread(false);
+        if (!effectiveDelta && !silent) setLoadingThread(false);
       }
     },
     [cryptoSession],
@@ -219,6 +316,71 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
       if (!h.persistentGranted) setPersistenceMissing(true);
     });
   }, [refreshConversationsAndSync]);
+
+  // Open pending Hotel PIN activation / reset modal automatically
+  useEffect(() => {
+    if (!pendingHotelAction) return;
+    setActiveHotelTokenAction(pendingHotelAction);
+  }, [pendingHotelAction]);
+
+  useEffect(() => {
+    if (!activeHotelTokenAction) {
+      setHotelInviteMeta(null);
+      setHotelResetMeta(null);
+      setHotelPinError(null);
+      setHotelPinInput("");
+      setHotelPinConfirm("");
+      return;
+    }
+
+    let cancelled = false;
+    setHotelTokenLoading(true);
+    setHotelPinError(null);
+
+    if (activeHotelTokenAction.kind === "invite") {
+      void chatApi
+        .getHotelInvitePreview(activeHotelTokenAction.token)
+        .then((res) => {
+          if (!cancelled) setHotelInviteMeta(res);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            const e = err as { code?: string; message?: string };
+            setHotelInviteMeta({
+              valid: false,
+              code: e.code,
+              error: e.message || "Activation invite link is invalid or expired.",
+            });
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setHotelTokenLoading(false);
+        });
+    } else {
+      void chatApi
+        .getHotelResetPreview(activeHotelTokenAction.token)
+        .then((res) => {
+          if (!cancelled) setHotelResetMeta(res);
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            const e = err as { code?: string; message?: string };
+            setHotelResetMeta({
+              valid: false,
+              code: e.code,
+              error: e.message || "PIN reset link is invalid or expired.",
+            });
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setHotelTokenLoading(false);
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeHotelTokenAction]);
 
   // Open thread messages when activeConvId changes
   useEffect(() => {
@@ -259,9 +421,14 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
     };
   }, [timeline, account.id, otpVerifications]);
 
-  // Live 1s countdown clock while viewing Bitebend Security OTP thread
+  // Live 1s countdown clock while viewing Bitebend Security OTP or Official Hotel PIN thread
   useEffect(() => {
-    if (activeConversation?.kind !== "system_readonly") return;
+    if (
+      activeConversation?.kind !== "system_readonly" &&
+      activeConversation?.kind !== "hotel_stay_official"
+    ) {
+      return;
+    }
     setOtpNowMs(Date.now());
     const interval = window.setInterval(() => {
       setOtpNowMs(Date.now());
@@ -307,7 +474,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
         setWsConnected(true);
         void refreshConversationsAndSync().then(() => {
           if (activeConvIdRef.current) {
-            void loadConversationMessages(activeConvIdRef.current, true);
+            void loadConversationMessages(activeConvIdRef.current, true, true);
           }
         });
       };
@@ -322,7 +489,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
           if (msg.type === "sync_hint") {
             void refreshConversationsAndSync().then(() => {
               if (activeConvIdRef.current) {
-                void loadConversationMessages(activeConvIdRef.current, true);
+                void loadConversationMessages(activeConvIdRef.current, true, true);
               }
             });
           }
@@ -348,7 +515,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
       if (closedByUnmount || wsOpen) return;
       void refreshConversationsAndSync().then(() => {
         if (activeConvIdRef.current) {
-          void loadConversationMessages(activeConvIdRef.current, true);
+          void loadConversationMessages(activeConvIdRef.current, true, true);
         }
       });
     }, 4000);
@@ -359,7 +526,7 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
       } else if (ev.type === "sync") {
         void refreshConversationsAndSync().then(() => {
           if (activeConvIdRef.current) {
-            void loadConversationMessages(activeConvIdRef.current, true);
+            void loadConversationMessages(activeConvIdRef.current, true, true);
           }
         });
       }
@@ -400,7 +567,12 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
     payloadObj: Record<string, unknown>,
     attachmentIds: string[] = [],
   ) => {
-    if (!activeConversation || activeConversation.kind === "system_readonly") return;
+    if (
+      !activeConversation ||
+      activeConversation.kind === "system_readonly" ||
+      activeConversation.kind === "hotel_stay_official"
+    )
+      return;
     setSending(true);
     setErrorBanner(null);
     try {
@@ -439,7 +611,14 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
   const handleSendText = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = messageText.trim();
-    if (!trimmed || sending || !activeConversation || activeConversation.kind === "system_readonly") return;
+    if (
+      !trimmed ||
+      sending ||
+      !activeConversation ||
+      activeConversation.kind === "system_readonly" ||
+      activeConversation.kind === "hotel_stay_official"
+    )
+      return;
     setMessageText("");
     await sendEncryptedPayload({
       msgtype: "m.text",
@@ -450,7 +629,13 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
   const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || !activeConversation || activeConversation.kind === "system_readonly") return;
+    if (
+      !file ||
+      !activeConversation ||
+      activeConversation.kind === "system_readonly" ||
+      activeConversation.kind === "hotel_stay_official"
+    )
+      return;
 
     if (file.size > MAX_ATTACHMENT_BYTES + 2 * 1024 * 1024) {
       setErrorBanner("Selected file exceeds the 15 MB encrypted attachment cap.");
@@ -687,11 +872,15 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                       className={`w-10 h-10 rounded-full font-extrabold text-sm flex items-center justify-center shrink-0 border ${
                         conv.kind === "system_readonly"
                           ? "bg-[#fff7ed] border-[#fed7aa] text-[#c2410c]"
-                          : "bg-[#ecfdf5] border-[#a7f3d0] text-[#047857]"
+                          : conv.kind === "hotel_stay_official"
+                            ? "bg-[#eff6ff] border-[#bfdbfe] text-[#1d4ed8]"
+                            : "bg-[#ecfdf5] border-[#a7f3d0] text-[#047857]"
                       }`}
                     >
                       {conv.kind === "system_readonly" ? (
                         <ShieldCheck className="w-5 h-5" />
+                      ) : conv.kind === "hotel_stay_official" ? (
+                        <Building2 className="w-5 h-5" />
                       ) : conv.kind === "group" ? (
                         <Users className="w-4 h-4" />
                       ) : (
@@ -707,6 +896,11 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                               Official
                             </span>
                           )}
+                          {conv.kind === "hotel_stay_official" && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#dbeafe] text-[#1e40af] shrink-0">
+                              Hotel Desk
+                            </span>
+                          )}
                         </span>
                         {conv.unreadCount > 0 && (
                           <span className="min-w-5 h-5 px-1.5 rounded-full bg-[#059669] text-white text-[10px] font-extrabold flex items-center justify-center shrink-0">
@@ -715,7 +909,14 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                         )}
                       </div>
                       <div className="text-xs text-[#6b7280] truncate mt-0.5">
-                        {lastPreviewMap[conv.id] || (conv.kind === "system_readonly" ? "Official Bitebend security alerts" : conv.kind === "group" ? `${conv.members.length} members` : "Encrypted chat ready")}
+                        {lastPreviewMap[conv.id] ||
+                          (conv.kind === "system_readonly"
+                            ? "Official Bitebend security alerts"
+                            : conv.kind === "hotel_stay_official"
+                              ? "Official hotel service channel"
+                              : conv.kind === "group"
+                                ? `${conv.members.length} members`
+                                : "Encrypted chat ready")}
                       </div>
                     </div>
                   </button>
@@ -758,11 +959,32 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                           Read-only
                         </span>
                       )}
+                      {activeConversation.kind === "hotel_stay_official" && (() => {
+                        const badge = formatHotelPinBadge(
+                          activeConversation.hotelStay?.pinStatus,
+                          activeConversation.hotelStay?.stayStatus,
+                        );
+                        return (
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded border shrink-0 ${badge.tone}`}>
+                            {badge.label}
+                          </span>
+                        );
+                      })()}
                     </div>
                     {activeConversation.kind === "system_readonly" ? (
                       <div className="text-[11px] text-[#b45309] flex items-center gap-1">
                         <ShieldCheck className="w-3 h-3 shrink-0" />
                         <span>Server-signed · Not E2EE · Verified system alerts</span>
+                      </div>
+                    ) : activeConversation.kind === "hotel_stay_official" ? (
+                      <div className="text-[11px] text-[#1d4ed8] flex items-center gap-1">
+                        <Building2 className="w-3 h-3 shrink-0" />
+                        <span>
+                          Official hotel service channel
+                          {activeConversation.hotelStay?.floorName
+                            ? ` · ${activeConversation.hotelStay.floorName}`
+                            : ""}
+                        </span>
                       </div>
                     ) : (
                       <div className="text-[11px] text-[#059669] flex items-center gap-1">
@@ -772,6 +994,26 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                     )}
                   </div>
                 </div>
+
+                {activeConversation.kind === "hotel_stay_official" &&
+                  activeConversation.hotelStay &&
+                  activeConversation.hotelStay.stayStatus === "active" &&
+                  activeConversation.hotelStay.pinStatus === "linked" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCurrentRoomPin("");
+                        setNewRoomPin("");
+                        setConfirmNewRoomPin("");
+                        setChangePinError(null);
+                        setShowChangePinModal(true);
+                      }}
+                      className="rounded-lg border border-[#a7f3d0] bg-[#ecfdf5] px-2.5 py-1.5 text-xs font-bold text-[#047857] hover:bg-[#d1fae5] flex items-center gap-1.5 shrink-0"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>Change Room PIN</span>
+                    </button>
+                  )}
 
                 {activeConversation.kind === "group" && (
                   <button
@@ -841,6 +1083,18 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                       </button>
                     </form>
                   )}
+                </div>
+              )}
+
+              {hotelSuccessBanner && (
+                <div className="bg-[#ecfdf5] border-b border-[#a7f3d0] px-4 py-2 text-xs text-[#065f46] flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-semibold">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[#059669]" />
+                    {hotelSuccessBanner}
+                  </span>
+                  <button type="button" onClick={() => setHotelSuccessBanner(null)} className="font-bold">
+                    Dismiss
+                  </button>
                 </div>
               )}
 
@@ -1012,6 +1266,118 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                       );
                     }
 
+                    if (row.server.eventType === HOTEL_PIN_EVENT_TYPE) {
+                      const p = row.server.payloadJson ?? {};
+                      const kind = typeof p["kind"] === "string" ? p["kind"] : "hotel_notice";
+                      const body =
+                        typeof p["body"] === "string"
+                          ? p["body"]
+                          : "Official Bitebend Hotel Concierge notification.";
+                      const resetUrl = typeof p["resetUrl"] === "string" ? p["resetUrl"] : null;
+                      const resetLinkStatus =
+                        typeof p["resetLinkStatus"] === "string" ? p["resetLinkStatus"] : null;
+                      const expiresAt = typeof p["expiresAt"] === "string" ? p["expiresAt"] : null;
+                      const isExpired = expiresAt ? Date.parse(expiresAt) <= otpNowMs : false;
+                      const isLatestResetCard = row.server.serverSeq >= highestResetLinkSeq;
+                      const stayAllowsReset =
+                        activeConversation.hotelStay?.stayStatus === "active" &&
+                        (activeConversation.hotelStay?.pinStatus === "reset_link_sent" ||
+                          activeConversation.hotelStay?.pinStatus === "reset_pending");
+                      const effectiveStatus =
+                        resetLinkStatus && resetLinkStatus !== "active"
+                          ? resetLinkStatus
+                          : !isLatestResetCard
+                            ? "superseded"
+                            : isExpired
+                              ? "expired"
+                              : activeConversation.hotelStay?.stayStatus !== "active"
+                                ? "checked_out"
+                                : activeConversation.hotelStay?.pinStatus === "linked"
+                                  ? "completed"
+                                  : activeConversation.hotelStay?.pinStatus === "reset_link_revoked" ||
+                                      activeConversation.hotelStay?.pinStatus === "revoked"
+                                    ? "revoked"
+                                    : resetUrl && stayAllowsReset
+                                      ? "active"
+                                      : "superseded";
+                      const canClickReset = effectiveStatus === "active" && Boolean(resetUrl);
+
+                      return (
+                        <div key={row.server.id} className="flex justify-start">
+                          <div className="max-w-md w-full rounded-2xl border border-[#bfdbfe] bg-white p-4 space-y-2.5 shadow-xs">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 text-xs font-extrabold text-[#1e3a8a]">
+                                <Building2 className="w-4 h-4 text-[#2563eb] shrink-0" />
+                                <span>Bitebend Hotel Concierge</span>
+                              </div>
+                              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#eff6ff] text-[#1d4ed8] border border-[#bfdbfe]">
+                                Room {String(p["roomNumber"] ?? activeConversation.hotelStay?.roomNumber ?? "")}
+                              </span>
+                            </div>
+
+                            <p className="text-xs text-[#374151] leading-relaxed">{body}</p>
+
+                            {kind === "hotel_pin_reset_link" && (
+                              <div className="pt-1">
+                                {canClickReset && resetUrl ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      try {
+                                        const parsed = new URL(resetUrl, window.location.origin);
+                                        const tok = parsed.searchParams.get("token")?.trim();
+                                        if (tok) {
+                                          setActiveHotelTokenAction({ kind: "reset", token: tok });
+                                        }
+                                      } catch {
+                                        setErrorBanner("Unable to parse reset link token.");
+                                      }
+                                    }}
+                                    className="w-full rounded-xl bg-[#2563eb] hover:bg-[#1d4ed8] text-white py-2.5 px-3 text-xs font-bold flex items-center justify-center gap-1.5"
+                                  >
+                                    <KeyRound className="w-3.5 h-3.5" />
+                                    Reset Room PIN
+                                  </button>
+                                ) : (
+                                  <div className="rounded-lg bg-[#f8fafc] border border-[#e2e8f0] px-3 py-2 text-[11px] text-[#64748b] flex items-center justify-between gap-2">
+                                    <span className="font-semibold text-[#475569]">
+                                      {effectiveStatus === "superseded"
+                                        ? "Superseded"
+                                        : effectiveStatus === "completed"
+                                          ? "Completed"
+                                          : effectiveStatus === "revoked"
+                                            ? "Revoked"
+                                            : effectiveStatus === "expired"
+                                              ? "Expired"
+                                              : "Checked Out"}
+                                    </span>
+                                    <span>
+                                      {effectiveStatus === "superseded"
+                                        ? "Replaced by a newer security action."
+                                        : effectiveStatus === "completed"
+                                          ? "Already used — your Room PIN has been updated."
+                                          : effectiveStatus === "revoked"
+                                            ? "Cancelled by hotel staff."
+                                            : effectiveStatus === "expired"
+                                              ? "This PIN reset link has expired."
+                                              : "Stay ended."}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-between text-[10px] text-[#6b7280] pt-0.5">
+                              <span>Official Hotel Service</span>
+                              <span>
+                                #{row.server.serverSeq} · {timeStr}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
                     return (
                       <div key={row.server.id} className={`flex ${isOwn ? "justify-end" : "justify-start"}`}>
                         <div
@@ -1071,13 +1437,42 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                 </div>
               )}
 
-              {/* Message Composer — strictly hidden for system_readonly Bitebend Security threads */}
+              {/* Message Composer — strictly hidden for system_readonly & hotel_stay_official threads */}
               {activeConversation.kind === "system_readonly" ? (
                 <div className="bg-[#faf9f6] border-t border-[#ede8e3] px-4 py-3 text-center text-xs text-[#6b7280] flex items-center justify-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-[#059669] shrink-0" />
                   <span>
                     Read-only Bitebend Security thread. Replies and uploads are disabled. Never share your OTP with anyone.
                   </span>
+                </div>
+              ) : activeConversation.kind === "hotel_stay_official" ? (
+                <div className="bg-[#faf9f6] border-t border-[#ede8e3] px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#4b5563]">
+                  <div className="flex items-center gap-2">
+                    <Building2 className="w-4 h-4 text-[#2563eb] shrink-0" />
+                    <span>
+                      {activeConversation.hotelStay?.stayStatus === "checked_out" ||
+                      activeConversation.hotelStay?.pinStatus === "expired"
+                        ? "This stay has checked out and the Room PIN is expired."
+                        : "Official hotel service channel. Use your Room PIN actions here; freeform replies are disabled."}
+                    </span>
+                  </div>
+                  {activeConversation.hotelStay?.stayStatus === "active" &&
+                    activeConversation.hotelStay?.pinStatus === "linked" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCurrentRoomPin("");
+                          setNewRoomPin("");
+                          setConfirmNewRoomPin("");
+                          setChangePinError(null);
+                          setShowChangePinModal(true);
+                        }}
+                        className="rounded-lg bg-[#059669] hover:bg-[#047857] text-white px-3 py-1.5 text-xs font-bold flex items-center gap-1.5 shrink-0"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        Change Room PIN
+                      </button>
+                    )}
                 </div>
               ) : (
                 <form
@@ -1286,6 +1681,329 @@ export function ChatWorkspace({ account, cryptoSession, onLoggedOut }: Props) {
                 Warning: erasing local keys removes decryption keys from this browser. Future logins on this browser will require re-linking from another active device.
               </p>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hotel Room PIN Activation / Reset Modal */}
+      {activeHotelTokenAction && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#ede8e3] bg-white p-5 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-[#ecfdf5] border border-[#a7f3d0] flex items-center justify-center shrink-0">
+                  <KeyRound className="w-5 h-5 text-[#059669]" />
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-[#1a0a00]">
+                    {activeHotelTokenAction.kind === "invite"
+                      ? "Activate Your Room PIN"
+                      : "Reset Your Room PIN"}
+                  </h3>
+                  <p className="text-xs text-[#6b7280]">
+                    {activeHotelTokenAction.kind === "invite"
+                      ? "Choose a private 4-digit Room PIN for Room Service and Stay Dine-in."
+                      : "Set a new 4-digit Room PIN for your current stay."}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={hotelPinSubmitting}
+                onClick={() => {
+                  setActiveHotelTokenAction(null);
+                  onClearPendingHotelAction?.();
+                }}
+                className="w-8 h-8 rounded-lg bg-[#f5f0eb] flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {hotelTokenLoading ? (
+              <div className="py-8 text-center text-xs text-[#6b7280]">
+                <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2 text-[#059669]" />
+                Verifying secure hotel link…
+              </div>
+            ) : (activeHotelTokenAction.kind === "invite" && hotelInviteMeta && !hotelInviteMeta.valid) ||
+              (activeHotelTokenAction.kind === "reset" && hotelResetMeta && !hotelResetMeta.valid) ? (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] p-3.5 text-xs text-[#991b1b] flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>
+                    {activeHotelTokenAction.kind === "invite"
+                      ? hotelInviteMeta?.error || "Activation invite link is invalid or expired."
+                      : hotelResetMeta?.error || "Reset link is invalid or expired."}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveHotelTokenAction(null);
+                    onClearPendingHotelAction?.();
+                  }}
+                  className="w-full rounded-xl bg-[#1a0a00] text-white py-2.5 text-xs font-bold"
+                >
+                  Close
+                </button>
+              </div>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setHotelPinError(null);
+                  if (!/^\d{4}$/.test(hotelPinInput)) {
+                    setHotelPinError("Enter a valid 4-digit numeric PIN.");
+                    return;
+                  }
+                  if (hotelPinInput !== hotelPinConfirm) {
+                    setHotelPinError("Both 4-digit PIN entries must match.");
+                    return;
+                  }
+                  setHotelPinSubmitting(true);
+                  try {
+                    const res =
+                      activeHotelTokenAction.kind === "invite"
+                        ? await chatApi.claimAndActivateHotelPin({
+                            token: activeHotelTokenAction.token,
+                            pin: hotelPinInput,
+                            confirmPin: hotelPinConfirm,
+                          })
+                        : await chatApi.completeHotelPinReset({
+                            token: activeHotelTokenAction.token,
+                            pin: hotelPinInput,
+                            confirmPin: hotelPinConfirm,
+                          });
+
+                    setActiveHotelTokenAction(null);
+                    onClearPendingHotelAction?.();
+                    setHotelSuccessBanner(
+                      activeHotelTokenAction.kind === "invite"
+                        ? `Room PIN activated for Room ${res.stay.roomNumber}.`
+                        : `Room PIN reset successfully for Room ${res.stay.roomNumber}.`,
+                    );
+                    await refreshConversationsAndSync();
+                    setActiveConvId(res.conversationId);
+                    await loadConversationMessages(res.conversationId, false);
+                  } catch (err) {
+                    setHotelPinError((err as Error).message || "Unable to save Room PIN.");
+                  } finally {
+                    setHotelPinSubmitting(false);
+                  }
+                }}
+                className="space-y-3.5"
+              >
+                <div className="rounded-xl border border-[#a7f3d0] bg-[#ecfdf5] p-3 text-xs text-[#065f46] space-y-0.5">
+                  <div className="font-bold">
+                    {activeHotelTokenAction.kind === "invite"
+                      ? hotelInviteMeta?.hotelName
+                      : hotelResetMeta?.hotelName}
+                  </div>
+                  <div>
+                    Room{" "}
+                    <strong>
+                      {activeHotelTokenAction.kind === "invite"
+                        ? hotelInviteMeta?.roomNumber
+                        : hotelResetMeta?.roomNumber}
+                    </strong>
+                    {(activeHotelTokenAction.kind === "invite"
+                      ? hotelInviteMeta?.floorName
+                      : hotelResetMeta?.floorName)
+                      ? ` · ${
+                          activeHotelTokenAction.kind === "invite"
+                            ? hotelInviteMeta?.floorName
+                            : hotelResetMeta?.floorName
+                        }`
+                      : ""}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#1a0a00] mb-1">
+                    {activeHotelTokenAction.kind === "invite"
+                      ? "Create 4-Digit Room PIN"
+                      : "New 4-Digit Room PIN"}
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    autoComplete="off"
+                    value={hotelPinInput}
+                    onChange={(e) => setHotelPinInput(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                    placeholder="••••"
+                    className="w-full rounded-xl border border-[#ede8e3] bg-[#faf9f6] px-3.5 py-2.5 text-center font-mono text-lg tracking-[0.4em] text-[#1a0a00] focus:border-[#059669] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-[#1a0a00] mb-1">
+                    Confirm 4-Digit Room PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    autoComplete="off"
+                    value={hotelPinConfirm}
+                    onChange={(e) =>
+                      setHotelPinConfirm(e.target.value.replace(/\D/g, "").slice(0, 4))
+                    }
+                    placeholder="••••"
+                    className="w-full rounded-xl border border-[#ede8e3] bg-[#faf9f6] px-3.5 py-2.5 text-center font-mono text-lg tracking-[0.4em] text-[#1a0a00] focus:border-[#059669] focus:outline-none"
+                  />
+                </div>
+
+                {hotelPinError && (
+                  <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#991b1b] flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{hotelPinError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={hotelPinSubmitting}
+                  className="w-full rounded-xl bg-[#059669] hover:bg-[#047857] text-white py-3 text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2"
+                >
+                  {hotelPinSubmitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4" />
+                  )}
+                  {activeHotelTokenAction.kind === "invite" ? "Activate Room PIN" : "Save New Room PIN"}
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Change Room PIN Modal (inside active hotel thread) */}
+      {showChangePinModal && activeConversation?.hotelStay && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[#ede8e3] bg-white p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-[#059669]" />
+                <h3 className="text-base font-extrabold text-[#1a0a00]">Change Room PIN</h3>
+              </div>
+              <button
+                type="button"
+                disabled={changePinSubmitting}
+                onClick={() => setShowChangePinModal(false)}
+                className="w-8 h-8 rounded-lg bg-[#f5f0eb] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs text-[#6b7280]">
+              {activeConversation.hotelStay.hotelName} · Room{" "}
+              <strong>{activeConversation.hotelStay.roomNumber}</strong>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const stay = activeConversation.hotelStay;
+                if (!stay) return;
+                setChangePinError(null);
+                if (!/^\d{4}$/.test(currentRoomPin) || !/^\d{4}$/.test(newRoomPin)) {
+                  setChangePinError("Enter your current 4-digit PIN and a valid 4-digit new PIN.");
+                  return;
+                }
+                if (newRoomPin !== confirmNewRoomPin) {
+                  setChangePinError("New Room PIN entries do not match.");
+                  return;
+                }
+                setChangePinSubmitting(true);
+                try {
+                  await chatApi.changeHotelPin(stay.staySessionId, {
+                    restaurantId: stay.restaurantId,
+                    currentPin: currentRoomPin,
+                    newPin: newRoomPin,
+                    confirmPin: confirmNewRoomPin,
+                  });
+                  setShowChangePinModal(false);
+                  setHotelSuccessBanner(`Room PIN updated for Room ${stay.roomNumber}.`);
+                  await refreshConversationsAndSync();
+                  await loadConversationMessages(activeConversation.id, true);
+                } catch (err) {
+                  setChangePinError((err as Error).message || "Unable to change Room PIN.");
+                } finally {
+                  setChangePinSubmitting(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-semibold text-[#1a0a00] mb-1">
+                  Current 4-Digit Room PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  autoComplete="off"
+                  value={currentRoomPin}
+                  onChange={(e) => setCurrentRoomPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full rounded-xl border border-[#ede8e3] bg-[#faf9f6] px-3.5 py-2 text-center font-mono text-base tracking-[0.4em] focus:border-[#059669] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#1a0a00] mb-1">
+                  New 4-Digit Room PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  autoComplete="off"
+                  value={newRoomPin}
+                  onChange={(e) => setNewRoomPin(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full rounded-xl border border-[#ede8e3] bg-[#faf9f6] px-3.5 py-2 text-center font-mono text-base tracking-[0.4em] focus:border-[#059669] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#1a0a00] mb-1">
+                  Confirm New 4-Digit Room PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  autoComplete="off"
+                  value={confirmNewRoomPin}
+                  onChange={(e) =>
+                    setConfirmNewRoomPin(e.target.value.replace(/\D/g, "").slice(0, 4))
+                  }
+                  placeholder="••••"
+                  className="w-full rounded-xl border border-[#ede8e3] bg-[#faf9f6] px-3.5 py-2 text-center font-mono text-base tracking-[0.4em] focus:border-[#059669] focus:outline-none"
+                />
+              </div>
+
+              {changePinError && (
+                <div className="rounded-xl border border-[#fecaca] bg-[#fef2f2] p-3 text-xs text-[#991b1b]">
+                  {changePinError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={changePinSubmitting}
+                className="w-full rounded-xl bg-[#059669] hover:bg-[#047857] text-white py-2.5 text-sm font-bold disabled:opacity-50 flex items-center justify-center gap-2"
+              >
+                {changePinSubmitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <KeyRound className="w-4 h-4" />
+                )}
+                Update Room PIN
+              </button>
+            </form>
           </div>
         </div>
       )}

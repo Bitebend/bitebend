@@ -66,10 +66,13 @@ router.post(
       .from(messagingConversations)
       .where(eq(messagingConversations.id, conversationId))
       .limit(1);
-    if (!convMeta || convMeta.kind === "system_readonly") {
+    if (!convMeta || convMeta.kind === "system_readonly" || convMeta.kind === "hotel_stay_official") {
       res.status(403).json({
-        error: "Attachments cannot be uploaded to a read-only system conversation",
-        code: "SYSTEM_CONVERSATION_READONLY",
+        error:
+          convMeta?.kind === "hotel_stay_official"
+            ? "Official hotel service channels do not accept file uploads"
+            : "Attachments cannot be uploaded to a read-only system conversation",
+        code: convMeta?.kind === "hotel_stay_official" ? "HOTEL_THREAD_READONLY" : "SYSTEM_CONVERSATION_READONLY",
       });
       return;
     }

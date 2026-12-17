@@ -25,6 +25,10 @@ import {
   normalizePhone,
 } from "./profilePinCrypto";
 import { getWhatsAppBridgeConfig } from "./whatsappConfig";
+import {
+  invalidateStayPinOnCheckoutTx,
+  notifyChatStayEventNonBlocking,
+} from "./hotelGuestPinService";
 
 export type BusinessType = "restaurant" | "hotel";
 export type HotelOrderHandlingMode = "combined" | "separate";
@@ -2419,7 +2423,7 @@ export async function confirmHotelCheckoutSettlement(params: {
       }
     }
 
-    // 4. Check out the Hotel Stay Session & lift room phone lock
+    // 4. Check out the Hotel Stay Session, lift room phone lock, & invalidate Room PIN + invitations
     const [updatedStay] = await tx
       .update(hotelStaySessions)
       .set({
@@ -2431,6 +2435,18 @@ export async function confirmHotelCheckoutSettlement(params: {
       })
       .where(eq(hotelStaySessions.id, stay.id))
       .returning();
+
+    const invalidatedPinInfo = await invalidateStayPinOnCheckoutTx(tx, {
+      restaurantId: params.restaurantId,
+      staySessionId: stay.id,
+      actorUserId: params.actorUserId,
+    });
+
+    const [restMeta] = await tx
+      .select({ name: restaurants.name, slug: restaurants.slug })
+      .from(restaurants)
+      .where(eq(restaurants.id, params.restaurantId))
+      .limit(1);
 
     const settledOrderIds = itemSnapshots.map((snap) => snap.order.id);
 
@@ -2452,6 +2468,7 @@ export async function confirmHotelCheckoutSettlement(params: {
         settledAmount: totalOutstandingAmount,
         previouslyPaidAmount,
         roomNumber: stay.roomNumberSnapshot,
+        pinInvalidatedOnCheckout: Boolean(invalidatedPinInfo),
       },
     });
 
@@ -2476,10 +2493,48 @@ export async function confirmHotelCheckoutSettlement(params: {
         customerPhone: updatedStay.customerPhone,
         roomPhoneLock: updatedStay.roomPhoneLock,
         status: updatedStay.status,
+        pinStatus: "expired",
         notes: updatedStay.notes ?? null,
         checkedInAt: updatedStay.checkedInAt.toISOString(),
         checkedOutAt: updatedStay.checkedOutAt?.toISOString() ?? null,
       },
+      _chatCheckoutNotify: invalidatedPinInfo?.linkedChatAccountId
+        ? {
+            guestAccountId: invalidatedPinInfo.linkedChatAccountId,
+            hotelName: restMeta?.name ?? "Hotel",
+            hotelSlug: restMeta?.slug ?? null,
+            pinVersion: invalidatedPinInfo.pinVersion,
+          }
+        : null,
     };
+  }).then((txRes) => {
+    if (
+      txRes &&
+      typeof txRes === "object" &&
+      "ok" in txRes &&
+      txRes.ok &&
+      "_chatCheckoutNotify" in txRes &&
+      txRes._chatCheckoutNotify
+    ) {
+      const n = txRes._chatCheckoutNotify;
+      void notifyChatStayEventNonBlocking({
+        restaurantId: params.restaurantId,
+        staySessionId: txRes.stay.id,
+        guestAccountId: n.guestAccountId,
+        hotelName: n.hotelName,
+        hotelSlug: n.hotelSlug,
+        roomId: txRes.stay.roomId,
+        roomNumber: txRes.stay.roomNumber,
+        floorName: txRes.stay.floorName,
+        pinStatus: "expired",
+        pinVersion: n.pinVersion,
+        stayStatus: "checked_out",
+        eventKind: "checked_out",
+        messageText: `You have checked out from Room ${txRes.stay.roomNumber}. Your Room PIN has been automatically expired and revoked.`,
+      });
+      const { _chatCheckoutNotify: _, ...clean } = txRes;
+      return clean;
+    }
+    return txRes;
   });
 }

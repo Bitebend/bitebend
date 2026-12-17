@@ -383,3 +383,35 @@ export const messagingSecurityOtpDeliveries = pgTable(
   ],
 );
 
+export const messagingHotelStayThreads = pgTable(
+  "messaging_hotel_stay_threads",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    conversationId: uuid("conversation_id")
+      .notNull()
+      .references(() => messagingConversations.id, { onDelete: "cascade" }),
+    restaurantId: integer("restaurant_id").notNull(),
+    staySessionId: integer("stay_session_id").notNull(),
+    roomId: integer("room_id").notNull(),
+    roomNumber: text("room_number").notNull(),
+    floorName: text("floor_name"),
+    hotelName: text("hotel_name").notNull(),
+    hotelSlug: text("hotel_slug"),
+    guestAccountId: uuid("guest_account_id")
+      .notNull()
+      .references(() => messagingAccounts.id, { onDelete: "cascade" }),
+    pinStatus: text("pin_status").notNull().default("linked"),
+    pinVersion: integer("pin_version").notNull().default(1),
+    stayStatus: text("stay_status").notNull().default("active"),
+    lastEventAt: timestamp("last_event_at", { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_mhs_threads_rest_stay").on(t.restaurantId, t.staySessionId),
+    uniqueIndex("uq_mhs_threads_conv").on(t.conversationId),
+    index("idx_mhs_threads_guest_account").on(t.guestAccountId),
+  ],
+);
+
+

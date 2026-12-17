@@ -8,11 +8,93 @@ import {
   messagingConversations,
   messagingDeviceListChanges,
   messagingDevices,
+  messagingHotelStayThreads,
   messagingMessages,
 } from "../db";
 import { toMatrixUserId } from "../lib/crypto";
+import { decryptResetUrlForChatRecipient, HOTEL_PIN_EVENT_TYPE } from "../lib/hotelChatCrypto";
 import { type AuthedChatRequest, requireChatAuth } from "../middlewares/chatAuth";
 import { notifyAccount } from "../ws";
+
+export type HotelResetLinkStatus =
+  | "active"
+  | "superseded"
+  | "completed"
+  | "revoked"
+  | "expired"
+  | "checked_out";
+
+export interface HotelThreadResetContext {
+  stayStatus: string;
+  pinStatus: string;
+  latestResetLinkSeq: number;
+  latestInvalidationSeq?: number;
+}
+
+export function evaluateHotelResetLinkState(params: {
+  serverSeq: number;
+  expiresAt?: string | null;
+  context?: HotelThreadResetContext | null;
+  nowMs?: number;
+}): HotelResetLinkStatus {
+  const { serverSeq, expiresAt, context, nowMs = Date.now() } = params;
+  if (!context) return "superseded";
+  if (context.stayStatus !== "active") return "checked_out";
+  if (context.latestResetLinkSeq > serverSeq) return "superseded";
+  if (context.latestInvalidationSeq && context.latestInvalidationSeq > serverSeq) {
+    return "revoked";
+  }
+  if (context.pinStatus === "linked") return "completed";
+  if (
+    context.pinStatus === "reset_link_revoked" ||
+    context.pinStatus === "revoked" ||
+    context.pinStatus === "reset_requested"
+  ) {
+    return "revoked";
+  }
+  const expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
+  if (context.pinStatus === "reset_link_expired" || (Number.isFinite(expiresMs) && expiresMs <= nowMs)) {
+    return "expired";
+  }
+  if (context.pinStatus === "reset_link_sent" || context.pinStatus === "reset_pending") {
+    return "active";
+  }
+  return "superseded";
+}
+
+function sanitizeMessagePayload(
+  eventType: string,
+  rawPayload: Record<string, unknown>,
+  allowDecryptResetUrl: boolean,
+  options?: {
+    serverSeq: number;
+    hotelContext?: HotelThreadResetContext | null;
+  },
+): Record<string, unknown> {
+  if (eventType !== HOTEL_PIN_EVENT_TYPE) {
+    return rawPayload;
+  }
+  const { sealedResetUrl, resetUrl: _legacyPlainResetUrl, ...rest } = rawPayload;
+  const kind = typeof rest["kind"] === "string" ? rest["kind"] : "";
+  if (kind !== "hotel_pin_reset_link") {
+    return rest;
+  }
+
+  const expiresAt = typeof rest["expiresAt"] === "string" ? rest["expiresAt"] : null;
+  const resetLinkStatus = evaluateHotelResetLinkState({
+    serverSeq: options?.serverSeq ?? 0,
+    expiresAt,
+    context: options?.hotelContext ?? null,
+  });
+
+  if (resetLinkStatus === "active" && allowDecryptResetUrl && typeof sealedResetUrl === "string") {
+    const decrypted = decryptResetUrlForChatRecipient(sealedResetUrl);
+    if (decrypted) {
+      return { ...rest, resetLinkStatus, resetUrl: decrypted };
+    }
+  }
+  return { ...rest, resetLinkStatus };
+}
 
 const router = Router();
 const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -128,10 +210,54 @@ router.get("/conversations", requireChatAuth, async (req: Request, res: Response
 
   const membershipByConv = new Map(myMemberships.map((m) => [m.conversationId, m]));
 
+  const hotelThreadRows = await chatDb
+    .select()
+    .from(messagingHotelStayThreads)
+    .where(inArray(messagingHotelStayThreads.conversationId, convIds));
+  const hotelThreadByConv = new Map(hotelThreadRows.map((t) => [t.conversationId, t]));
+
+  const hotelContextByConv = new Map<string, HotelThreadResetContext>();
+  for (const ht of hotelThreadRows) {
+    const seqRows = await chatDb
+      .select({
+        serverSeq: messagingMessages.serverSeq,
+        eventType: messagingMessages.eventType,
+        payloadJson: messagingMessages.payloadJson,
+      })
+      .from(messagingMessages)
+      .where(
+        and(
+          eq(messagingMessages.conversationId, ht.conversationId),
+          eq(messagingMessages.eventType, HOTEL_PIN_EVENT_TYPE),
+        ),
+      );
+    let latestResetLinkSeq = 0;
+    let latestInvalidationSeq = 0;
+    for (const r of seqRows) {
+      const kind = typeof r.payloadJson?.["kind"] === "string" ? r.payloadJson["kind"] : "";
+      if (kind === "hotel_pin_reset_link" && r.serverSeq > latestResetLinkSeq) {
+        latestResetLinkSeq = r.serverSeq;
+      } else if (
+        (kind === "reset_revoked" || kind === "pin_revoked" || kind === "checked_out") &&
+        r.serverSeq > latestInvalidationSeq
+      ) {
+        latestInvalidationSeq = r.serverSeq;
+      }
+    }
+    hotelContextByConv.set(ht.conversationId, {
+      stayStatus: ht.stayStatus,
+      pinStatus: ht.pinStatus,
+      latestResetLinkSeq,
+      latestInvalidationSeq,
+    });
+  }
+
   const conversations = convRows
     .map((conv) => {
       const m = membershipByConv.get(conv.id);
       const last = lastMessageMap.get(conv.id);
+      const hotelThread = hotelThreadByConv.get(conv.id);
+      const hotelCtx = hotelContextByConv.get(conv.id) ?? null;
       return {
         id: conv.id,
         kind: conv.kind,
@@ -142,6 +268,20 @@ router.get("/conversations", requireChatAuth, async (req: Request, res: Response
         unreadCount: Math.max(0, conv.nextSeq - (m?.lastReadSeq ?? 0)),
         myRole: m?.role ?? "member",
         members: membersByConv.get(conv.id) ?? [],
+        hotelStay: hotelThread
+          ? {
+              restaurantId: hotelThread.restaurantId,
+              staySessionId: hotelThread.staySessionId,
+              roomId: hotelThread.roomId,
+              roomNumber: hotelThread.roomNumber,
+              floorName: hotelThread.floorName,
+              hotelName: hotelThread.hotelName,
+              hotelSlug: hotelThread.hotelSlug,
+              pinStatus: hotelThread.pinStatus,
+              pinVersion: hotelThread.pinVersion,
+              stayStatus: hotelThread.stayStatus,
+            }
+          : null,
         lastMessage: last
           ? {
               id: last.id,
@@ -150,7 +290,12 @@ router.get("/conversations", requireChatAuth, async (req: Request, res: Response
               serverSeq: last.serverSeq,
               eventType: last.eventType,
               keyEpoch: last.keyEpoch,
-              payloadJson: last.payloadJson,
+              payloadJson: sanitizeMessagePayload(
+                last.eventType,
+                last.payloadJson,
+                m?.role === "member",
+                { serverSeq: last.serverSeq, hotelContext: hotelCtx },
+              ),
               createdAt: last.createdAt.toISOString(),
             }
           : null,
@@ -379,8 +524,11 @@ router.delete("/conversations/:id/members/:accountId", requireChatAuth, async (r
     .from(messagingConversations)
     .where(eq(messagingConversations.id, conversationId))
     .limit(1);
-  if (!convCheck || convCheck.kind === "system_readonly") {
-    res.status(403).json({ error: "Cannot modify members of a read-only system conversation", code: "SYSTEM_CONVERSATION_READONLY" });
+  if (!convCheck || convCheck.kind === "system_readonly" || convCheck.kind === "hotel_stay_official") {
+    res.status(403).json({
+      error: "Cannot modify members of a read-only official channel",
+      code: convCheck?.kind === "hotel_stay_official" ? "HOTEL_THREAD_READONLY" : "SYSTEM_CONVERSATION_READONLY",
+    });
     return;
   }
 
@@ -475,9 +623,56 @@ router.get("/conversations/:id/messages", requireChatAuth, async (req: Request, 
     .orderBy(asc(messagingMessages.serverSeq))
     .limit(limit);
 
+  const [hotelThread] = await chatDb
+    .select()
+    .from(messagingHotelStayThreads)
+    .where(eq(messagingHotelStayThreads.conversationId, conversationId))
+    .limit(1);
+
+  let hotelContext: HotelThreadResetContext | null = null;
+  if (hotelThread) {
+    const allPinEvents = await chatDb
+      .select({
+        serverSeq: messagingMessages.serverSeq,
+        payloadJson: messagingMessages.payloadJson,
+      })
+      .from(messagingMessages)
+      .where(
+        and(
+          eq(messagingMessages.conversationId, conversationId),
+          eq(messagingMessages.eventType, HOTEL_PIN_EVENT_TYPE),
+        ),
+      );
+    let latestResetLinkSeq = 0;
+    let latestInvalidationSeq = 0;
+    for (const ev of allPinEvents) {
+      const kind = typeof ev.payloadJson?.["kind"] === "string" ? ev.payloadJson["kind"] : "";
+      if (kind === "hotel_pin_reset_link" && ev.serverSeq > latestResetLinkSeq) {
+        latestResetLinkSeq = ev.serverSeq;
+      } else if (
+        (kind === "reset_revoked" || kind === "pin_revoked" || kind === "checked_out") &&
+        ev.serverSeq > latestInvalidationSeq
+      ) {
+        latestInvalidationSeq = ev.serverSeq;
+      }
+    }
+    hotelContext = {
+      stayStatus: hotelThread.stayStatus,
+      pinStatus: hotelThread.pinStatus,
+      latestResetLinkSeq,
+      latestInvalidationSeq,
+    };
+  }
+
   res.json({
     messages: rows.map((r) => ({
       ...r,
+      payloadJson: sanitizeMessagePayload(
+        r.eventType,
+        r.payloadJson,
+        membership.role === "member",
+        { serverSeq: r.serverSeq, hotelContext },
+      ),
       senderMatrixUserId: toMatrixUserId(r.senderAccountId),
       createdAt: r.createdAt.toISOString(),
     })),
@@ -504,10 +699,13 @@ router.post("/conversations/:id/messages", requireChatAuth, async (req: Request,
     .where(eq(messagingConversations.id, conversationId))
     .limit(1);
 
-  if (!convMeta || convMeta.kind === "system_readonly") {
+  if (!convMeta || convMeta.kind === "system_readonly" || convMeta.kind === "hotel_stay_official") {
     res.status(403).json({
-      error: "This Bitebend Security channel is read-only",
-      code: "SYSTEM_CONVERSATION_READONLY",
+      error:
+        convMeta?.kind === "hotel_stay_official"
+          ? "Official hotel service channels are read-only; use Room PIN controls instead."
+          : "This Bitebend Security channel is read-only",
+      code: convMeta?.kind === "hotel_stay_official" ? "HOTEL_THREAD_READONLY" : "SYSTEM_CONVERSATION_READONLY",
     });
     return;
   }

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { Gift, Plus, Minus, CheckCircle2, Clock, RefreshCw, Loader2, Sparkles } from "lucide-react";
 import { resolveImageUrl } from "@/lib/image";
 import { fetchWithTimeout, safeJson, TIMEOUTS } from "@/lib/net";
@@ -22,6 +22,7 @@ interface Props {
   hotelPhoneToken?: string;
   otpRequired?: boolean;
   defaultGuestName?: string;
+  hidePhoneInput?: boolean;
 }
 
 const STATUS_STYLE: Record<
@@ -46,56 +47,95 @@ export function ComplimentaryAmenitiesSection({
   hotelPhoneToken,
   otpRequired = false,
   defaultGuestName = "",
+  hidePhoneInput = false,
 }: Props) {
   const [quantities, setQuantities] = useState<Record<number, number>>({});
   const [notesByAmenity, setNotesByAmenity] = useState<Record<number, string>>({});
-  const [submittingId, setSubmittingId] = useState<number | null>(null);
+  const [submittingIds, setSubmittingIds] = useState<Set<number>>(() => new Set());
+  const submittingIdsRef = useRef<Set<number>>(new Set());
   const [feedback, setFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [requests, setRequests] = useState<HotelAmenityRequestRecord[]>([]);
   const [loadingRequests, setLoadingRequests] = useState(false);
+  const [requestsError, setRequestsError] = useState<string | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<number, boolean>>({});
 
   const effectivePhone = otpRequired
     ? (verifiedPhoneTenDigit ?? "").trim()
     : guestPhone.trim();
 
-  const fetchRequests = useCallback(async () => {
-    if (!roomId) return;
-    if (otpRequired && !hotelPhoneToken) return;
-    if (!otpRequired && !/^[6-9]\d{9}$/.test(effectivePhone)) return;
+  const fetchRequests = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!roomId) {
+        setRequests([]);
+        setRequestsError(null);
+        return;
+      }
+      if (otpRequired && !hotelPhoneToken) {
+        setRequests([]);
+        setRequestsError(null);
+        return;
+      }
+      if (!otpRequired && !/^[6-9]\d{9}$/.test(effectivePhone)) {
+        setRequests([]);
+        setRequestsError(null);
+        return;
+      }
 
-    setLoadingRequests(true);
-    try {
-      const headers: Record<string, string> = {};
-      if (hotelPhoneToken) {
-        headers["x-customer-phone-token"] = hotelPhoneToken;
+      const silent = opts?.silent === true;
+      if (!silent) setLoadingRequests(true);
+      try {
+        const headers: Record<string, string> = {};
+        if (hotelPhoneToken) {
+          headers["x-customer-phone-token"] = hotelPhoneToken;
+        }
+        const qs = new URLSearchParams({ roomId: String(roomId) });
+        if (!otpRequired && effectivePhone) {
+          qs.set("phone", effectivePhone);
+        }
+        const res = await fetchWithTimeout(
+          `${BASE}/api/menu/${restaurantId}/hotel/amenity-requests?${qs.toString()}`,
+          { credentials: "include", headers },
+          TIMEOUTS.SHORT,
+        );
+        const data = await safeJson<{ requests?: HotelAmenityRequestRecord[]; error?: string }>(res);
+        if (!res.ok) {
+          setRequests([]);
+          setRequestsError(data.error ?? "Unable to load room service request history.");
+          return;
+        }
+        setRequestsError(null);
+        if (Array.isArray(data.requests)) {
+          setRequests(data.requests);
+        }
+      } catch {
+        if (!silent) {
+          setRequestsError("Could not refresh request status. Please try again.");
+        }
+      } finally {
+        if (!silent) setLoadingRequests(false);
       }
-      const qs = new URLSearchParams({ roomId: String(roomId) });
-      if (!otpRequired && effectivePhone) {
-        qs.set("phone", effectivePhone);
-      }
-      const res = await fetchWithTimeout(
-        `${BASE}/api/menu/${restaurantId}/hotel/amenity-requests?${qs.toString()}`,
-        { credentials: "include", headers },
-        TIMEOUTS.SHORT,
-      );
-      if (!res.ok) return;
-      const data = await safeJson<{ requests?: HotelAmenityRequestRecord[] }>(res);
-      if (Array.isArray(data.requests)) {
-        setRequests(data.requests);
-      }
-    } catch {
-      /* non-fatal background sync */
-    } finally {
-      setLoadingRequests(false);
-    }
-  }, [restaurantId, roomId, otpRequired, hotelPhoneToken, effectivePhone]);
+    },
+    [restaurantId, roomId, otpRequired, hotelPhoneToken, effectivePhone],
+  );
 
   useEffect(() => {
     void fetchRequests();
   }, [fetchRequests]);
 
+  useEffect(() => {
+    if (!roomId) return;
+    if (otpRequired && !hotelPhoneToken) return;
+    if (!otpRequired && !/^[6-9]\d{9}$/.test(effectivePhone)) return;
+    const timer = window.setInterval(() => {
+      void fetchRequests({ silent: true });
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [roomId, otpRequired, hotelPhoneToken, effectivePhone, fetchRequests]);
+
   const handleSubmitAmenity = async (amenity: HotelComplimentaryAmenityPublic) => {
+    if (submittingIdsRef.current.has(amenity.id)) {
+      return;
+    }
     if (!roomId) {
       setFeedback({ type: "err", text: "Please select a checked-in room first." });
       return;
@@ -111,7 +151,8 @@ export function ComplimentaryAmenitiesSection({
     const qty = Math.min(amenity.maxQuantity, Math.max(1, quantities[amenity.id] ?? 1));
     const note = (notesByAmenity[amenity.id] ?? "").trim();
 
-    setSubmittingId(amenity.id);
+    submittingIdsRef.current.add(amenity.id);
+    setSubmittingIds(new Set(submittingIdsRef.current));
     setFeedback(null);
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -146,19 +187,21 @@ export function ComplimentaryAmenitiesSection({
 
       setNotesByAmenity((prev) => ({ ...prev, [amenity.id]: "" }));
       setQuantities((prev) => ({ ...prev, [amenity.id]: 1 }));
+      setRequestsError(null);
+      setRequests((prev) => [data, ...prev.filter((r) => r.id !== data.id)]);
       setFeedback({
         type: "ok",
         text: `Requested ${qty}× ${amenity.name} for Room ${roomNumber ?? ""} (Complimentary · ₹0).`,
       });
-      setRequests((prev) => [data, ...prev.filter((r) => r.id !== data.id)]);
     } catch {
       setFeedback({ type: "err", text: "Network error. Please try again." });
     } finally {
-      setSubmittingId(null);
+      submittingIdsRef.current.delete(amenity.id);
+      setSubmittingIds(new Set(submittingIdsRef.current));
     }
   };
 
-  if (amenities.length === 0 && requests.length === 0) {
+  if (amenities.length === 0 && requests.length === 0 && !requestsError) {
     return null;
   }
 
@@ -235,7 +278,7 @@ export function ComplimentaryAmenitiesSection({
       </div>
 
       {/* Inline phone fallback if OTP is disabled and phone is not filled */}
-      {!otpRequired && !/^[6-9]\d{9}$/.test(effectivePhone) && (
+      {!hidePhoneInput && !otpRequired && !/^[6-9]\d{9}$/.test(effectivePhone) && (
         <div
           style={{
             backgroundColor: "#fff",
@@ -297,12 +340,13 @@ export function ComplimentaryAmenitiesSection({
         <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
           {amenities.map((amenity) => {
             const qty = Math.min(amenity.maxQuantity, Math.max(1, quantities[amenity.id] ?? 1));
-            const isSubmitting = submittingId === amenity.id;
+            const isSubmitting = submittingIds.has(amenity.id);
             const imgSrc = amenity.imageUrl && !brokenImages[amenity.id] ? resolveImageUrl(amenity.imageUrl) : null;
 
             return (
               <div
                 key={amenity.id}
+                data-testid={`amenity-card-${amenity.id}`}
                 style={{
                   backgroundColor: "#ffffff",
                   border: "1px solid #ede8e3",
@@ -494,12 +538,30 @@ export function ComplimentaryAmenitiesSection({
                     }}
                   >
                     {isSubmitting && <Loader2 style={{ width: "13px", height: "13px" }} />}
-                    <span>Request Service</span>
+                    <span>{isSubmitting ? "Submitting…" : "Request Service"}</span>
                   </button>
                 </div>
               </div>
             );
           })}
+        </div>
+      )}
+
+      {requestsError && (
+        <div
+          role="alert"
+          style={{
+            marginTop: "14px",
+            backgroundColor: "#fef2f2",
+            border: "1px solid #fecaca",
+            color: "#dc2626",
+            borderRadius: "12px",
+            padding: "10px 12px",
+            fontSize: "12px",
+            fontWeight: 600,
+          }}
+        >
+          {requestsError}
         </div>
       )}
 

@@ -9,13 +9,15 @@ import type {
   HotelAmenityRequest,
   HotelComplimentaryAmenity,
   HotelOverviewResponse,
-  HotelFloor,
-  HotelRoom,
   HotelStayRecord,
   HotelStayDetailResponse,
   HotelRevenueAnalytics,
   StayCheckoutSummaryResponse,
   ConfirmHotelCheckoutResponse,
+  HotelActiveSessionsResponse,
+  HotelActivationInviteResponse,
+  HotelPinResetDispatchResponse,
+  HotelPinStatusResponse,
 } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,7 +32,6 @@ import {
 } from "@/components/ui/dialog";
 import {
   BedDouble,
-  Building2,
   Plus,
   Trash2,
   Loader2,
@@ -56,11 +57,21 @@ import {
   ClipboardList,
   ImagePlus,
   ImageOff,
+  KeyRound,
+  Search,
+  History,
+  ExternalLink,
+  MessageSquare,
+  ShieldCheck,
+  ShieldAlert,
+  Send,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { QRCodeCanvas } from "qrcode.react";
 
-type HotelTab = "stays" | "rooms" | "amenities" | "requests" | "analytics" | "settings";
+type HotelTab = "stays" | "history" | "amenities" | "requests" | "analytics" | "settings";
 type AnalyticsRange = "today" | "yesterday" | "7days" | "30days" | "all" | "custom";
 
 function formatCurrency(val: number | null | undefined) {
@@ -75,6 +86,41 @@ function formatDateTime(iso: string | null | undefined) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function formatPinStatusBadge(pinStatus?: string | null): { label: string; className: string } {
+  switch (pinStatus) {
+    case "linked":
+      return { label: "PIN Active", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    case "invitation_pending":
+      return { label: "Invitation Pending", className: "bg-sky-50 text-sky-700 border-sky-200" };
+    case "reset_requested":
+      return { label: "Reset Requested", className: "bg-amber-50 text-amber-800 border-amber-200" };
+    case "reset_link_sent":
+    case "reset_pending":
+      return { label: "Reset Link Sent", className: "bg-indigo-50 text-indigo-700 border-indigo-200" };
+    case "reset_link_revoked":
+      return { label: "Reset Link Revoked", className: "bg-orange-50 text-orange-800 border-orange-200" };
+    case "revoked":
+      return { label: "PIN Revoked", className: "bg-red-50 text-red-700 border-red-200" };
+    case "expired":
+      return { label: "PIN Expired", className: "bg-slate-100 text-slate-600 border-slate-200" };
+    default:
+      return { label: "Not Linked", className: "bg-slate-100 text-slate-700 border-slate-200" };
+  }
+}
+
+function formatChannelLabel(channel?: string | null): string {
+  switch (channel) {
+    case "whatsapp_bridge":
+      return "WhatsApp Bridge";
+    case "whatsapp_share":
+      return "WhatsApp Share Link";
+    case "bitebend_messaging":
+      return "Bitebend Messaging";
+    default:
+      return channel ?? "—";
+  }
 }
 
 function formatActionLabel(action: string): string {
@@ -99,6 +145,24 @@ function formatActionLabel(action: string): string {
       return "Checkout Payment Recorded (Pending)";
     case "checkout_payment_failed":
       return "Checkout Payment Failed";
+    case "pin_activation_invite_created":
+      return "Room PIN Activation Link Prepared";
+    case "pin_activation_invite_revoked":
+      return "Room PIN Activation Link Revoked";
+    case "room_pin_activated":
+      return "Room PIN Activated";
+    case "room_pin_forgot_requested":
+      return "Forgot Room PIN Requested";
+    case "room_pin_reset_link_sent":
+      return "Room PIN Reset Link Sent";
+    case "room_pin_reset_completed":
+      return "Room PIN Reset Completed";
+    case "room_pin_changed":
+      return "Room PIN Changed by Guest";
+    case "room_pin_revoked":
+      return "Room PIN Revoked";
+    case "room_pin_expired_checkout":
+      return "Room PIN Expired at Checkout";
     default:
       return action.replace(/_/g, " ");
   }
@@ -118,27 +182,28 @@ export default function HotelManagement() {
   // Hotel settings saving
   const [savingSettings, setSavingSettings] = useState(false);
 
-  // Floor modal state
-  const [floorDialogOpen, setFloorDialogOpen] = useState(false);
-  const [editingFloor, setEditingFloor] = useState<HotelFloor | null>(null);
-  const [floorName, setFloorName] = useState("");
-  const [floorNumber, setFloorNumber] = useState("1");
-  const [savingFloor, setSavingFloor] = useState(false);
-
-  // Room modal state
-  const [roomDialogOpen, setRoomDialogOpen] = useState(false);
-  const [editingRoom, setEditingRoom] = useState<HotelRoom | null>(null);
-  const [roomFloorId, setRoomFloorId] = useState<string>("");
-  const [roomNumber, setRoomNumber] = useState("");
-  const [roomType, setRoomType] = useState("");
-  const [savingRoom, setSavingRoom] = useState(false);
-
-  // Stays filters
-  const [stayStatusFilter, setStayStatusFilter] = useState<"active" | "checked_out" | "all">("active");
+  // Active Room Sessions filters & pagination
+  const [staySearchQ, setStaySearchQ] = useState("");
   const [stayFloorFilter, setStayFloorFilter] = useState<string>("all");
   const [stayPaymentFilter, setStayPaymentFilter] = useState<"all" | "paid" | "pending">("all");
-  const [staysList, setStaysList] = useState<HotelStayRecord[]>([]);
+  const [stayPinFilter, setStayPinFilter] = useState<string>("all");
+  const [activePage, setActivePage] = useState(1);
+  const [activeSessionsRes, setActiveSessionsRes] = useState<HotelActiveSessionsResponse | null>(null);
   const [staysLoading, setStaysLoading] = useState(false);
+
+  // Stay History filters & pagination
+  const [historySearchQ, setHistorySearchQ] = useState("");
+  const [historyFloorFilter, setHistoryFloorFilter] = useState<string>("all");
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyRes, setHistoryRes] = useState<HotelActiveSessionsResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  // PIN lifecycle actions & modals
+  const [pinActionBusyKey, setPinActionBusyKey] = useState<string | null>(null);
+  const [inviteShareModal, setInviteShareModal] = useState<HotelActivationInviteResponse | null>(null);
+  const [copiedInviteField, setCopiedInviteField] = useState<"url" | "msg" | null>(null);
+  const [pinStatusModalData, setPinStatusModalData] = useState<HotelPinStatusResponse | null>(null);
+  const [pinStatusLoading, setPinStatusLoading] = useState(false);
 
   // Check-in dialog
   const [checkInOpen, setCheckInOpen] = useState(false);
@@ -207,7 +272,8 @@ export default function HotelManagement() {
   const [amenityRequests, setAmenityRequests] = useState<HotelAmenityRequest[]>([]);
   const [amenityRequestsLoading, setAmenityRequestsLoading] = useState(false);
   const [requestStatusFilter, setRequestStatusFilter] = useState<AmenityRequestStatus | "all">("all");
-  const [updatingRequestId, setUpdatingRequestId] = useState<number | null>(null);
+  const [updatingRequestIds, setUpdatingRequestIds] = useState<Set<number>>(() => new Set());
+  const updatingRequestIdsRef = useRef<Set<number>>(new Set());
 
   const loadOverview = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -227,17 +293,41 @@ export default function HotelManagement() {
     setStaysLoading(true);
     try {
       const params = new URLSearchParams();
-      params.set("status", stayStatusFilter);
+      params.set("page", String(activePage));
+      params.set("pageSize", "12");
       if (stayFloorFilter !== "all") params.set("floorId", stayFloorFilter);
       if (stayPaymentFilter !== "all") params.set("paymentStatus", stayPaymentFilter);
-      const data = await apiFetch<HotelStayRecord[]>(`/owner/hotel/stays?${params.toString()}`);
-      setStaysList(data);
+      if (stayPinFilter !== "all") params.set("pinStatus", stayPinFilter);
+      if (staySearchQ.trim()) params.set("q", staySearchQ.trim());
+      const data = await apiFetch<HotelActiveSessionsResponse>(
+        `/owner/hotel/active-sessions?${params.toString()}`,
+      );
+      setActiveSessionsRes(data);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to load guest stays");
+      toast.error(err instanceof Error ? err.message : "Failed to load active room sessions");
     } finally {
       setStaysLoading(false);
     }
-  }, [stayStatusFilter, stayFloorFilter, stayPaymentFilter]);
+  }, [activePage, stayFloorFilter, stayPaymentFilter, stayPinFilter, staySearchQ]);
+
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true);
+    try {
+      const params = new URLSearchParams();
+      params.set("page", String(historyPage));
+      params.set("pageSize", "12");
+      if (historyFloorFilter !== "all") params.set("floorId", historyFloorFilter);
+      if (historySearchQ.trim()) params.set("q", historySearchQ.trim());
+      const data = await apiFetch<HotelActiveSessionsResponse>(
+        `/owner/hotel/stays/history?${params.toString()}`,
+      );
+      setHistoryRes(data);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load stay history");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [historyPage, historyFloorFilter, historySearchQ]);
 
   const loadAmenities = useCallback(async () => {
     setAmenitiesLoading(true);
@@ -251,8 +341,8 @@ export default function HotelManagement() {
     }
   }, []);
 
-  const loadAmenityRequests = useCallback(async () => {
-    setAmenityRequestsLoading(true);
+  const loadAmenityRequests = useCallback(async (silent = false) => {
+    if (!silent) setAmenityRequestsLoading(true);
     try {
       const params = new URLSearchParams();
       if (requestStatusFilter !== "all") params.set("status", requestStatusFilter);
@@ -263,7 +353,7 @@ export default function HotelManagement() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to load room amenity requests");
     } finally {
-      setAmenityRequestsLoading(false);
+      if (!silent) setAmenityRequestsLoading(false);
     }
   }, [requestStatusFilter]);
 
@@ -301,17 +391,29 @@ export default function HotelManagement() {
   }, [isHotelOwner, overview?.businessType, loadStays, loadAmenities, loadAmenityRequests]);
 
   useEffect(() => {
+    if (isHotelOwner && overview?.businessType === "hotel" && activeTab === "history") {
+      void loadHistory();
+    }
+  }, [isHotelOwner, overview?.businessType, activeTab, loadHistory]);
+
+  useEffect(() => {
     if (isHotelOwner && activeTab === "analytics" && analyticsRange !== "custom") {
       void loadAnalytics(analyticsRange);
     }
   }, [isHotelOwner, activeTab, analyticsRange, loadAnalytics]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([loadOverview(true), loadStays(), loadAmenities(), loadAmenityRequests()]);
+    await Promise.all([
+      loadOverview(true),
+      loadStays(),
+      loadHistory(),
+      loadAmenities(),
+      loadAmenityRequests(),
+    ]);
     if (activeTab === "analytics" && analyticsRange !== "custom") {
       await loadAnalytics(analyticsRange);
     }
-  }, [loadOverview, loadStays, loadAmenities, loadAmenityRequests, activeTab, analyticsRange, loadAnalytics]);
+  }, [loadOverview, loadStays, loadHistory, loadAmenities, loadAmenityRequests, activeTab, analyticsRange, loadAnalytics]);
 
   const openStayDetail = async (stayId: number) => {
     setDetailStayId(stayId);
@@ -360,157 +462,96 @@ export default function HotelManagement() {
     setTimeout(() => setCopiedQr(false), 2000);
   };
 
-  // Floors CRUD
-  const openCreateFloor = () => {
-    setEditingFloor(null);
-    setFloorName("");
-    setFloorNumber(String((overview?.floors.length ?? 0) + 1));
-    setFloorDialogOpen(true);
-  };
-
-  const openEditFloor = (floor: HotelFloor) => {
-    setEditingFloor(floor);
-    setFloorName(floor.name);
-    setFloorNumber(String(floor.floorNumber));
-    setFloorDialogOpen(true);
-  };
-
-  const handleSaveFloor = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!floorName.trim()) return;
-    setSavingFloor(true);
+  // Guest Room PIN Lifecycle Actions (never returns raw PINs; separated WhatsApp activation vs Messaging reset)
+  const handleSendActivationInvite = async (stayId: number) => {
+    setPinActionBusyKey(`invite:${stayId}`);
     try {
-      if (editingFloor) {
-        await apiFetch(`/owner/hotel/floors/${editingFloor.id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            name: floorName.trim(),
-            floorNumber: parseInt(floorNumber, 10) || 0,
-          }),
-        });
-        toast.success("Floor updated");
-      } else {
-        await apiFetch("/owner/hotel/floors", {
-          method: "POST",
-          body: JSON.stringify({
-            name: floorName.trim(),
-            floorNumber: parseInt(floorNumber, 10) || 0,
-          }),
-        });
-        toast.success("Floor added");
-      }
-      setFloorDialogOpen(false);
-      await loadOverview(true);
+      const res = await apiFetch<HotelActivationInviteResponse>(
+        `/owner/hotel/stays/${stayId}/pin/activation-invite`,
+        { method: "POST" },
+      );
+      setInviteShareModal(res);
+      toast.success(
+        res.deliveredViaBridge
+          ? `Activation link sent via WhatsApp Bridge for Room ${res.roomNumber}`
+          : `WhatsApp activation link prepared for Room ${res.roomNumber}`,
+      );
+      await loadStays();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save floor");
+      toast.error(err instanceof Error ? err.message : "Failed to prepare activation invite");
     } finally {
-      setSavingFloor(false);
+      setPinActionBusyKey(null);
     }
   };
 
-  const handleToggleFloorActive = async (floor: HotelFloor) => {
+  const handleRevokeActivationInvite = async (stayId: number) => {
+    setPinActionBusyKey(`revoke-invite:${stayId}`);
     try {
-      await apiFetch(`/owner/hotel/floors/${floor.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ isActive: !floor.isActive }),
-      });
-      toast.success(floor.isActive ? "Floor marked inactive" : "Floor activated");
-      await loadOverview(true);
+      await apiFetch(`/owner/hotel/stays/${stayId}/pin/revoke-invite`, { method: "POST" });
+      toast.success("Activation invite revoked");
+      await loadStays();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to update floor");
-    }
-  };
-
-  const handleDeleteFloor = async (floor: HotelFloor) => {
-    if (!confirm(`Delete floor "${floor.name}"?`)) return;
-    try {
-      await apiFetch(`/owner/hotel/floors/${floor.id}`, { method: "DELETE" });
-      toast.success("Floor deleted");
-      await loadOverview(true);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Cannot delete floor");
-    }
-  };
-
-  // Rooms CRUD
-  const openCreateRoom = (defaultFloorId?: number) => {
-    setEditingRoom(null);
-    setRoomFloorId(
-      defaultFloorId
-        ? String(defaultFloorId)
-        : overview?.floors[0]
-          ? String(overview.floors[0].id)
-          : "",
-    );
-    setRoomNumber("");
-    setRoomType("");
-    setRoomDialogOpen(true);
-  };
-
-  const openEditRoom = (room: HotelRoom) => {
-    setEditingRoom(room);
-    setRoomFloorId(String(room.floorId));
-    setRoomNumber(room.roomNumber);
-    setRoomType(room.roomType ?? "");
-    setRoomDialogOpen(true);
-  };
-
-  const handleSaveRoom = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!roomFloorId || !roomNumber.trim()) return;
-    setSavingRoom(true);
-    try {
-      if (editingRoom) {
-        await apiFetch(`/owner/hotel/rooms/${editingRoom.id}`, {
-          method: "PATCH",
-          body: JSON.stringify({
-            floorId: parseInt(roomFloorId, 10),
-            roomNumber: roomNumber.trim(),
-            roomType: roomType.trim() || null,
-          }),
-        });
-        toast.success("Room updated");
-      } else {
-        await apiFetch("/owner/hotel/rooms", {
-          method: "POST",
-          body: JSON.stringify({
-            floorId: parseInt(roomFloorId, 10),
-            roomNumber: roomNumber.trim(),
-            roomType: roomType.trim() || null,
-          }),
-        });
-        toast.success("Room added");
-      }
-      setRoomDialogOpen(false);
-      await loadOverview(true);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to save room");
+      toast.error(err instanceof Error ? err.message : "Failed to revoke activation invite");
     } finally {
-      setSavingRoom(false);
+      setPinActionBusyKey(null);
     }
   };
 
-  const handleToggleRoomActive = async (room: HotelRoom) => {
+  const handleSendResetLink = async (stayId: number) => {
+    setPinActionBusyKey(`send-reset:${stayId}`);
     try {
-      await apiFetch(`/owner/hotel/rooms/${room.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ isActive: !room.isActive }),
-      });
-      toast.success(room.isActive ? "Room deactivated" : "Room activated");
-      await loadOverview(true);
+      const res = await apiFetch<HotelPinResetDispatchResponse>(
+        `/owner/hotel/stays/${stayId}/pin/send-reset-link`,
+        { method: "POST" },
+      );
+      toast.success("Secure PIN reset link sent to guest's linked Bitebend Messaging account");
+      if (res.pinStatus) {
+        await loadStays();
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to update room");
+      toast.error(err instanceof Error ? err.message : "Failed to send PIN reset link");
+    } finally {
+      setPinActionBusyKey(null);
     }
   };
 
-  const handleDeleteRoom = async (room: HotelRoom) => {
-    if (!confirm(`Delete Room ${room.roomNumber}?`)) return;
+  const handleRevokeResetLink = async (stayId: number) => {
+    setPinActionBusyKey(`revoke-reset:${stayId}`);
     try {
-      await apiFetch(`/owner/hotel/rooms/${room.id}`, { method: "DELETE" });
-      toast.success("Room deleted");
-      await loadOverview(true);
+      await apiFetch(`/owner/hotel/stays/${stayId}/pin/revoke-reset-link`, { method: "POST" });
+      toast.success("PIN reset link revoked");
+      await loadStays();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Cannot delete room");
+      toast.error(err instanceof Error ? err.message : "Failed to revoke PIN reset link");
+    } finally {
+      setPinActionBusyKey(null);
+    }
+  };
+
+  const handleRevokePin = async (stay: HotelStayRecord) => {
+    if (!confirm(`Revoke the active Room PIN for Room ${stay.roomNumber}?`)) return;
+    setPinActionBusyKey(`revoke-pin:${stay.id}`);
+    try {
+      await apiFetch(`/owner/hotel/stays/${stay.id}/pin/revoke`, { method: "POST" });
+      toast.success(`Room PIN revoked for Room ${stay.roomNumber}`);
+      await loadStays();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to revoke Room PIN");
+    } finally {
+      setPinActionBusyKey(null);
+    }
+  };
+
+  const handleOpenPinStatus = async (stayId: number) => {
+    setPinStatusLoading(true);
+    setPinStatusModalData(null);
+    try {
+      const data = await apiFetch<HotelPinStatusResponse>(`/owner/hotel/stays/${stayId}/pin/status`);
+      setPinStatusModalData(data);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load PIN status");
+    } finally {
+      setPinStatusLoading(false);
     }
   };
 
@@ -823,18 +864,26 @@ export default function HotelManagement() {
   };
 
   const handleUpdateRequestStatus = async (reqId: number, status: AmenityRequestStatus) => {
-    setUpdatingRequestId(reqId);
+    if (updatingRequestIdsRef.current.has(reqId)) return;
+    updatingRequestIdsRef.current.add(reqId);
+    setUpdatingRequestIds(new Set(updatingRequestIdsRef.current));
     try {
-      await apiFetch(`/owner/hotel/amenity-requests/${reqId}/status`, {
+      const updated = await apiFetch<HotelAmenityRequest>(`/owner/hotel/amenity-requests/${reqId}/status`, {
         method: "PATCH",
         body: JSON.stringify({ status }),
       });
+      setAmenityRequests((prev) =>
+        prev
+          .map((item) => (item.id === reqId ? { ...item, ...updated, status: updated?.status ?? status } : item))
+          .filter((item) => requestStatusFilter === "all" || item.status === requestStatusFilter),
+      );
       toast.success(`Request marked ${status}`);
-      await loadAmenityRequests();
+      await loadAmenityRequests(true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Failed to update request status");
     } finally {
-      setUpdatingRequestId(null);
+      updatingRequestIdsRef.current.delete(reqId);
+      setUpdatingRequestIds(new Set(updatingRequestIdsRef.current));
     }
   };
 
@@ -939,17 +988,22 @@ export default function HotelManagement() {
             {/* Quick Summary KPI Row */}
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
               <div className="bg-card border border-border rounded-xl p-4">
-                <p className="text-xs text-muted-foreground font-medium">Total Rooms</p>
-                <p className="text-2xl font-bold mt-1">{overview.rooms.length}</p>
+                <p className="text-xs text-muted-foreground font-medium">Active Room Sessions</p>
+                <p className="text-2xl font-bold mt-1 text-sky-700">
+                  {activeSessionsRes?.summaryCounts?.totalActive ?? overview.activeStays.length}
+                </p>
                 <p className="text-[11px] text-muted-foreground mt-0.5">
-                  Across {overview.floors.length} {overview.floors.length === 1 ? "floor" : "floors"}
+                  {availableRoomsForCheckIn.length} of {overview.rooms.length} room{overview.rooms.length === 1 ? "" : "s"} vacant
                 </p>
               </div>
               <div className="bg-card border border-border rounded-xl p-4">
-                <p className="text-xs text-muted-foreground font-medium">Active Guest Stays</p>
-                <p className="text-2xl font-bold mt-1 text-sky-700">{overview.activeStays.length}</p>
+                <p className="text-xs text-muted-foreground font-medium">Room PIN Active</p>
+                <p className="text-2xl font-bold mt-1 text-emerald-700">
+                  {activeSessionsRes?.summaryCounts?.pinLinkedCount ?? 0}
+                </p>
                 <p className="text-[11px] text-muted-foreground mt-0.5">
-                  {availableRoomsForCheckIn.length} room{availableRoomsForCheckIn.length === 1 ? "" : "s"} vacant
+                  {activeSessionsRes?.summaryCounts?.invitationPendingCount ?? 0} invite pending ·{" "}
+                  {activeSessionsRes?.summaryCounts?.resetPendingCount ?? 0} reset pending
                 </p>
               </div>
               <div className="bg-card border border-border rounded-xl p-4">
@@ -968,16 +1022,25 @@ export default function HotelManagement() {
                     overview.activeStays.reduce((sum, s) => sum + (s.summary?.pendingTotal ?? 0), 0),
                   )}
                 </p>
-                <p className="text-[11px] text-muted-foreground mt-0.5">Across active stays</p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">
+                  {activeSessionsRes?.summaryCounts?.unsettledStaysCount ?? 0} stay(s) with balance due
+                </p>
               </div>
             </div>
 
-            {/* Section Tabs */}
+            {/* Section Tabs (Floors & Rooms inventory lives in Spaces & QR) */}
             <div className="flex flex-wrap gap-1.5 bg-muted p-1 rounded-xl w-fit">
               {(
                 [
-                  { key: "stays", label: "Guest Stays", icon: BedDouble },
-                  { key: "rooms", label: "Floors & Rooms", icon: Building2 },
+                  {
+                    key: "stays",
+                    label: (() => {
+                      const count = activeSessionsRes?.summaryCounts?.totalActive ?? overview.activeStays.length;
+                      return count > 0 ? `Active Room Sessions (${count})` : "Active Room Sessions";
+                    })(),
+                    icon: BedDouble,
+                  },
+                  { key: "history", label: "Stay History", icon: History },
                   { key: "amenities", label: "Complimentary Amenities", icon: Sparkles },
                   {
                     key: "requests",
@@ -1009,167 +1072,324 @@ export default function HotelManagement() {
               ))}
             </div>
 
-            {/* ── TAB 1: GUEST STAYS ───────────────────────────────────────────── */}
-            {activeTab === "stays" && (
-              <div className="space-y-4">
-                {/* Filter bar */}
-                <div className="bg-card border border-border rounded-xl p-3 flex flex-wrap items-center gap-2">
-                  <div className="flex gap-1 bg-muted p-0.5 rounded-lg">
-                    {(
-                      [
-                        { key: "active", label: "Active" },
-                        { key: "checked_out", label: "Checked Out" },
-                        { key: "all", label: "All" },
-                      ] as const
-                    ).map((s) => (
-                      <button
-                        key={s.key}
-                        onClick={() => setStayStatusFilter(s.key)}
-                        className={cn(
-                          "text-xs px-2.5 py-1 rounded-md font-medium transition-all",
-                          stayStatusFilter === s.key
-                            ? "bg-background text-foreground shadow-sm"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {s.label}
-                      </button>
-                    ))}
+            {/* ── TAB 1: ACTIVE ROOM SESSIONS ─────────────────────────────────── */}
+            {activeTab === "stays" && (() => {
+              const items = activeSessionsRes?.items ?? [];
+              const totalPages = activeSessionsRes?.totalPages ?? 1;
+              const currentPage = activeSessionsRes?.page ?? 1;
+              const totalCount = activeSessionsRes?.totalCount ?? items.length;
+              return (
+                <div className="space-y-4">
+                  {/* Search & Filter bar */}
+                  <div className="bg-card border border-border rounded-xl p-3 flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[200px]">
+                      <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <Input
+                        value={staySearchQ}
+                        onChange={(e) => {
+                          setStaySearchQ(e.target.value);
+                          setActivePage(1);
+                        }}
+                        placeholder="Search room #, floor, guest name, or mobile…"
+                        className="h-8 pl-8 text-xs"
+                      />
+                    </div>
+
+                    <select
+                      value={stayFloorFilter}
+                      onChange={(e) => {
+                        setStayFloorFilter(e.target.value);
+                        setActivePage(1);
+                      }}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All Floors</option>
+                      {overview.floors.map((f) => (
+                        <option key={f.id} value={String(f.id)}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+
+                    <select
+                      value={stayPinFilter}
+                      onChange={(e) => {
+                        setStayPinFilter(e.target.value);
+                        setActivePage(1);
+                      }}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All PIN States</option>
+                      <option value="not_linked">Not Linked</option>
+                      <option value="invitation_pending">Invitation Pending</option>
+                      <option value="linked">PIN Active</option>
+                      <option value="reset_any">Reset Requested / Sent</option>
+                      <option value="revoked">PIN Revoked</option>
+                    </select>
+
+                    <select
+                      value={stayPaymentFilter}
+                      onChange={(e) => {
+                        setStayPaymentFilter(e.target.value as "all" | "paid" | "pending");
+                        setActivePage(1);
+                      }}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All Payments</option>
+                      <option value="pending">Pending Dues</option>
+                      <option value="paid">Fully Paid</option>
+                    </select>
                   </div>
 
-                  <select
-                    value={stayFloorFilter}
-                    onChange={(e) => setStayFloorFilter(e.target.value)}
-                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="all">All Floors</option>
-                    {overview.floors.map((f) => (
-                      <option key={f.id} value={String(f.id)}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
+                  {staysLoading ? (
+                    <div className="py-12 flex justify-center">
+                      <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+                    </div>
+                  ) : items.length === 0 ? (
+                    <div className="bg-card border border-dashed border-border rounded-xl py-14 text-center text-muted-foreground">
+                      <BedDouble className="w-10 h-10 mx-auto mb-2 opacity-30" />
+                      <p className="font-medium text-foreground text-sm">No active room sessions matching filters</p>
+                      <p className="text-xs mt-1">
+                        {overview.rooms.length === 0
+                          ? "Manage your floors and rooms in Spaces & QR, then check in your first guest."
+                          : "Use Check In Guest above to register an active room stay."}
+                      </p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        {items.map((stay) => {
+                          const summary = stay.summary;
+                          const hasPending =
+                            (summary?.pendingTotal ?? 0) > 0 || (summary?.openFoodSessionsCount ?? 0) > 0;
+                          const pinBadge = formatPinStatusBadge(stay.pinStatus);
+                          const isMessagingLinked = Boolean(stay.messagingLinked);
+                          const canSendActivation =
+                            !isMessagingLinked && stay.pinStatus !== "linked";
+                          const hasOpenActivation =
+                            stay.latestActivationInvite &&
+                            (stay.latestActivationInvite.status === "pending" ||
+                              stay.latestActivationInvite.status === "sent");
+                          const canSendReset =
+                            isMessagingLinked &&
+                            (stay.pinStatus === "linked" ||
+                              stay.pinStatus === "reset_requested" ||
+                              stay.pinStatus === "reset_link_sent" ||
+                              stay.pinStatus === "reset_pending" ||
+                              stay.pinStatus === "reset_link_revoked" ||
+                              stay.pinStatus === "revoked");
+                          const hasOpenReset =
+                            stay.latestResetInvite &&
+                            (stay.latestResetInvite.status === "pending" ||
+                              stay.latestResetInvite.status === "sent");
+                          const canRevokePin =
+                            stay.pinStatus === "linked" ||
+                            stay.pinStatus === "reset_link_sent" ||
+                            stay.pinStatus === "reset_pending";
 
-                  <select
-                    value={stayPaymentFilter}
-                    onChange={(e) => setStayPaymentFilter(e.target.value as "all" | "paid" | "pending")}
-                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
-                  >
-                    <option value="all">All Payments</option>
-                    <option value="pending">Pending Dues</option>
-                    <option value="paid">Fully Paid</option>
-                  </select>
-                </div>
-
-                {staysLoading ? (
-                  <div className="py-12 flex justify-center">
-                    <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
-                  </div>
-                ) : staysList.length === 0 ? (
-                  <div className="bg-card border border-dashed border-border rounded-xl py-14 text-center text-muted-foreground">
-                    <BedDouble className="w-10 h-10 mx-auto mb-2 opacity-30" />
-                    <p className="font-medium text-foreground text-sm">No stays matching filters</p>
-                    <p className="text-xs mt-1">
-                      {overview.rooms.length === 0
-                        ? "Create floors and rooms first, then check in your first guest."
-                        : "Use Check In Guest above to register an active room stay."}
-                    </p>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    {staysList.map((stay) => {
-                      const summary = stay.summary;
-                      const isActive = stay.status === "active";
-                      const hasPending = (summary?.pendingTotal ?? 0) > 0 || (summary?.openFoodSessionsCount ?? 0) > 0;
-                      return (
-                        <div
-                          key={stay.id}
-                          className={cn(
-                            "bg-card border rounded-xl p-4 space-y-3",
-                            isActive ? "border-sky-200" : "border-border opacity-85",
-                          )}
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="flex items-center gap-2 flex-wrap">
-                                <span className="font-bold text-base">
-                                  {stay.floorName} · Room {stay.roomNumber}
-                                </span>
-                                <span
-                                  className={cn(
-                                    "text-[11px] font-semibold px-2 py-0.5 rounded-full border",
-                                    isActive
-                                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                                      : "bg-slate-100 text-slate-600 border-slate-200",
-                                  )}
-                                >
-                                  {isActive ? "Checked In" : "Checked Out"}
-                                </span>
-                                {isActive && (
-                                  <span
-                                    className={cn(
-                                      "text-[11px] font-medium px-2 py-0.5 rounded-full border inline-flex items-center gap-1",
-                                      stay.roomPhoneLock
-                                        ? "bg-amber-50 text-amber-800 border-amber-200"
-                                        : "bg-slate-50 text-slate-600 border-slate-200",
-                                    )}
-                                  >
-                                    {stay.roomPhoneLock ? (
-                                      <>
-                                        <Lock className="w-3 h-3" /> Phone Locked
-                                      </>
-                                    ) : (
-                                      <>
-                                        <Unlock className="w-3 h-3" /> Unlocked
-                                      </>
-                                    )}
-                                  </span>
-                                )}
-                              </div>
-                              <p className="text-xs text-muted-foreground mt-1">
-                                {stay.guestName ? `${stay.guestName} · ` : ""}
-                                <span className="font-mono">+{stay.customerPhone}</span>
-                                {" · In "}
-                                {formatDateTime(stay.checkedInAt)}
-                                {stay.checkedOutAt ? ` · Out ${formatDateTime(stay.checkedOutAt)}` : ""}
-                              </p>
-                            </div>
-                          </div>
-
-                          {/* Financial summary strip */}
-                          {summary && (
-                            <div className="grid grid-cols-3 gap-2 bg-muted/40 rounded-lg p-2.5 text-xs">
-                              <div>
-                                <p className="text-[11px] text-muted-foreground">Combined Total</p>
-                                <p className="font-bold text-sm">{formatCurrency(summary.combinedTotal)}</p>
-                              </div>
-                              <div>
-                                <p className="text-[11px] text-muted-foreground">Paid</p>
-                                <p className="font-bold text-sm text-emerald-700">{formatCurrency(summary.paidTotal)}</p>
-                              </div>
-                              <div>
-                                <p className="text-[11px] text-muted-foreground">Pending</p>
-                                <p className={cn("font-bold text-sm", summary.pendingTotal > 0 ? "text-amber-700" : "text-muted-foreground")}>
-                                  {formatCurrency(summary.pendingTotal)}
-                                </p>
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Actions */}
-                          <div className="flex flex-wrap gap-2 pt-1">
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 text-xs"
-                              onClick={() => void openStayDetail(stay.id)}
+                          return (
+                            <div
+                              key={stay.id}
+                              className="bg-card border border-sky-200 rounded-xl p-4 space-y-3"
                             >
-                              <Eye className="w-3.5 h-3.5 mr-1" />
-                              Inspect Orders
-                            </Button>
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-bold text-base">
+                                      {stay.floorName} · Room {stay.roomNumber}
+                                    </span>
+                                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full border bg-emerald-50 text-emerald-700 border-emerald-200">
+                                      Checked In
+                                    </span>
+                                    <span
+                                      className={cn(
+                                        "text-[11px] font-semibold px-2 py-0.5 rounded-full border inline-flex items-center gap-1",
+                                        pinBadge.className,
+                                      )}
+                                    >
+                                      <KeyRound className="w-3 h-3" />
+                                      {pinBadge.label}
+                                    </span>
+                                    <span
+                                      className={cn(
+                                        "text-[11px] font-medium px-2 py-0.5 rounded-full border inline-flex items-center gap-1",
+                                        isMessagingLinked
+                                          ? "bg-blue-50 text-blue-700 border-blue-200"
+                                          : "bg-slate-50 text-slate-600 border-slate-200",
+                                      )}
+                                    >
+                                      <MessageSquare className="w-3 h-3" />
+                                      {isMessagingLinked ? "Messaging Linked" : "Unlinked"}
+                                    </span>
+                                    <span
+                                      className={cn(
+                                        "text-[11px] font-medium px-2 py-0.5 rounded-full border inline-flex items-center gap-1",
+                                        stay.roomPhoneLock
+                                          ? "bg-amber-50 text-amber-800 border-amber-200"
+                                          : "bg-slate-50 text-slate-600 border-slate-200",
+                                      )}
+                                    >
+                                      {stay.roomPhoneLock ? (
+                                        <>
+                                          <Lock className="w-3 h-3" /> Phone Locked
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Unlock className="w-3 h-3" /> Unlocked
+                                        </>
+                                      )}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-muted-foreground mt-1">
+                                    {stay.guestName ? `${stay.guestName} · ` : ""}
+                                    <span className="font-mono">
+                                      {stay.customerPhoneMasked ?? stay.customerPhone}
+                                    </span>
+                                    {" · In "}
+                                    {formatDateTime(stay.checkedInAt)}
+                                  </p>
+                                  {(stay.lastPinActionAt ||
+                                    stay.latestActivationInvite ||
+                                    stay.latestResetInvite) && (
+                                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                                      {stay.latestResetInvite &&
+                                      (stay.pinStatus === "reset_link_sent" ||
+                                        stay.pinStatus === "reset_pending")
+                                        ? `Reset invite: ${stay.latestResetInvite.status} via ${formatChannelLabel(stay.latestResetInvite.deliveryChannel)}`
+                                        : stay.latestActivationInvite
+                                          ? `Activation invite: ${stay.latestActivationInvite.status} via ${formatChannelLabel(stay.latestActivationInvite.deliveryChannel)}`
+                                          : null}
+                                      {stay.lastPinActionAt
+                                        ? ` · Updated ${formatDateTime(stay.lastPinActionAt)}`
+                                        : ""}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
 
-                            {isActive && (
-                              <>
+                              {/* Financial summary strip */}
+                              {summary && (
+                                <div className="grid grid-cols-3 gap-2 bg-muted/40 rounded-lg p-2.5 text-xs">
+                                  <div>
+                                    <p className="text-[11px] text-muted-foreground">Combined Total</p>
+                                    <p className="font-bold text-sm">{formatCurrency(summary.combinedTotal)}</p>
+                                  </div>
+                                  <div>
+                                    <p className="text-[11px] text-muted-foreground">Paid</p>
+                                    <p className="font-bold text-sm text-emerald-700">
+                                      {formatCurrency(summary.paidTotal)}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-[11px] text-muted-foreground">Pending</p>
+                                    <p
+                                      className={cn(
+                                        "font-bold text-sm",
+                                        summary.pendingTotal > 0 ? "text-amber-700" : "text-muted-foreground",
+                                      )}
+                                    >
+                                      {formatCurrency(summary.pendingTotal)}
+                                    </p>
+                                  </div>
+                                </div>
+                              )}
+
+                              {/* PIN Lifecycle Actions */}
+                              <div className="flex flex-wrap items-center gap-1.5 bg-slate-50/70 border border-border rounded-lg p-2">
+                                {canSendActivation && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 text-xs border-emerald-200 text-emerald-700 hover:bg-emerald-50"
+                                    disabled={pinActionBusyKey === `invite:${stay.id}`}
+                                    onClick={() => void handleSendActivationInvite(stay.id)}
+                                  >
+                                    {pinActionBusyKey === `invite:${stay.id}` ? (
+                                      <Loader2 className="w-3 h-3 animate-spin mr-1" />
+                                    ) : (
+                                      <Send className="w-3 h-3 mr-1" />
+                                    )}
+                                    {stay.pinStatus === "invitation_pending"
+                                      ? "Resend Activation Link (WhatsApp)"
+                                      : "Send PIN Activation Link (WhatsApp)"}
+                                  </Button>
+                                )}
+
+                                {hasOpenActivation && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 text-xs text-destructive hover:text-destructive"
+                                    disabled={pinActionBusyKey === `revoke-invite:${stay.id}`}
+                                    onClick={() => void handleRevokeActivationInvite(stay.id)}
+                                  >
+                                    Revoke Activation Link
+                                  </Button>
+                                )}
+
+                                {canSendReset && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 text-xs border-blue-200 text-blue-700 hover:bg-blue-50"
+                                    disabled={pinActionBusyKey === `send-reset:${stay.id}`}
+                                    onClick={() => void handleSendResetLink(stay.id)}
+                                  >
+                                    {pinActionBusyKey === `send-reset:${stay.id}` ? (
+                                      <Loader2 className="w-3 h-3 animate-spin mr-1" />
+                                    ) : (
+                                      <KeyRound className="w-3 h-3 mr-1" />
+                                    )}
+                                    Send PIN Reset Link (Messaging)
+                                  </Button>
+                                )}
+
+                                {hasOpenReset && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 text-xs text-destructive hover:text-destructive"
+                                    disabled={pinActionBusyKey === `revoke-reset:${stay.id}`}
+                                    onClick={() => void handleRevokeResetLink(stay.id)}
+                                  >
+                                    Revoke Reset Link
+                                  </Button>
+                                )}
+
+                                {canRevokePin && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    className="h-7 text-xs text-destructive hover:text-destructive"
+                                    disabled={pinActionBusyKey === `revoke-pin:${stay.id}`}
+                                    onClick={() => void handleRevokePin(stay)}
+                                  >
+                                    Revoke PIN
+                                  </Button>
+                                )}
+
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 text-xs ml-auto"
+                                  onClick={() => void handleOpenPinStatus(stay.id)}
+                                >
+                                  PIN Status
+                                </Button>
+                              </div>
+
+                              {/* Stay Actions */}
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 text-xs"
+                                  onClick={() => void openStayDetail(stay.id)}
+                                >
+                                  <Eye className="w-3.5 h-3.5 mr-1" />
+                                  Inspect Orders
+                                </Button>
+
                                 <Button
                                   size="sm"
                                   variant="outline"
@@ -1210,200 +1430,211 @@ export default function HotelManagement() {
                                   <LogOut className="w-3.5 h-3.5 mr-1" />
                                   {hasPending ? "Settle & Check Out" : "Check Out"}
                                 </Button>
-                              </>
-                            )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {totalPages > 1 && (
+                        <div className="flex items-center justify-between bg-card border border-border rounded-xl px-4 py-2.5 text-xs">
+                          <span className="text-muted-foreground">
+                            Page {currentPage} of {totalPages} · {totalCount} active room session(s)
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={currentPage <= 1}
+                              onClick={() => setActivePage((p) => Math.max(1, p - 1))}
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5 mr-1" /> Prev
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={currentPage >= totalPages}
+                              onClick={() => setActivePage((p) => Math.min(totalPages, p + 1))}
+                            >
+                              Next <ChevronRight className="w-3.5 h-3.5 ml-1" />
+                            </Button>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* ── TAB 2: FLOORS & ROOMS ────────────────────────────────────────── */}
-            {activeTab === "rooms" && (
-              <div className="space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs text-muted-foreground">
-                    Rooms use your single Common Hotel QR code. No per-room QR codes are generated.
-                  </p>
-                  <div className="flex gap-2">
-                    <Button size="sm" variant="outline" onClick={openCreateFloor}>
-                      <Plus className="w-3.5 h-3.5 mr-1" /> Add Floor
-                    </Button>
-                    <Button
-                      size="sm"
-                      className="bg-orange-500 hover:bg-orange-600 text-white"
-                      onClick={() => openCreateRoom()}
-                      disabled={overview.floors.length === 0}
-                    >
-                      <Plus className="w-3.5 h-3.5 mr-1" /> Add Room
-                    </Button>
-                  </div>
+                      )}
+                    </>
+                  )}
                 </div>
+              );
+            })()}
 
-                {overview.floors.length === 0 ? (
-                  <div className="bg-card border border-dashed border-border rounded-xl py-14 text-center text-muted-foreground">
-                    <Building2 className="w-10 h-10 mx-auto mb-2 opacity-30" />
-                    <p className="font-medium text-foreground text-sm">No hotel floors added yet</p>
-                    <p className="text-xs mt-1">Start by adding a floor (e.g. Ground Floor, Floor 1).</p>
-                    <Button size="sm" className="mt-4 bg-orange-500 hover:bg-orange-600 text-white" onClick={openCreateFloor}>
-                      <Plus className="w-3.5 h-3.5 mr-1" /> Add First Floor
-                    </Button>
+            {/* ── TAB 2: STAY HISTORY ──────────────────────────────────────────── */}
+            {activeTab === "history" && (() => {
+              const items = historyRes?.items ?? [];
+              const totalPages = historyRes?.totalPages ?? 1;
+              const currentPage = historyRes?.page ?? 1;
+              const totalCount = historyRes?.totalCount ?? items.length;
+              return (
+                <div className="space-y-4">
+                  <div className="bg-card border border-border rounded-xl p-3 flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 min-w-[200px]">
+                      <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <Input
+                        value={historySearchQ}
+                        onChange={(e) => {
+                          setHistorySearchQ(e.target.value);
+                          setHistoryPage(1);
+                        }}
+                        placeholder="Search past stays by room, guest, or mobile…"
+                        className="h-8 pl-8 text-xs"
+                      />
+                    </div>
+                    <select
+                      value={historyFloorFilter}
+                      onChange={(e) => {
+                        setHistoryFloorFilter(e.target.value);
+                        setHistoryPage(1);
+                      }}
+                      className="h-8 rounded-md border border-input bg-background px-2.5 text-xs"
+                    >
+                      <option value="all">All Floors</option>
+                      {overview.floors.map((f) => (
+                        <option key={f.id} value={String(f.id)}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                ) : (
-                  <div className="space-y-4">
-                    {overview.floors.map((floor) => {
-                      const floorRooms = overview.rooms.filter((r) => r.floorId === floor.id);
-                      return (
-                        <div key={floor.id} className="bg-card border border-border rounded-xl overflow-hidden">
-                          <div className="px-4 py-3 bg-muted/30 border-b border-border flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <Building2 className="w-4 h-4 text-sky-600" />
-                              <span className="font-bold text-sm">{floor.name}</span>
-                              <span className="text-xs text-muted-foreground">
-                                (#{floor.floorNumber} · {floorRooms.length} rooms)
-                              </span>
-                              {!floor.isActive && (
-                                <span className="text-[11px] bg-slate-100 text-slate-600 px-2 py-0.5 rounded-full">
-                                  Inactive
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => openCreateRoom(floor.id)}>
-                                <Plus className="w-3 h-3 mr-1" /> Add Room
-                              </Button>
-                              <Button size="sm" variant="ghost" className="h-7 w-7 p-0" onClick={() => openEditFloor(floor)}>
-                                <Pencil className="w-3.5 h-3.5" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 text-xs"
-                                onClick={() => void handleToggleFloorActive(floor)}
-                              >
-                                {floor.isActive ? "Deactivate" : "Activate"}
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-7 w-7 p-0 text-destructive hover:text-destructive"
-                                onClick={() => void handleDeleteFloor(floor)}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </Button>
-                            </div>
-                          </div>
 
-                          {floorRooms.length === 0 ? (
-                            <div className="p-6 text-center text-xs text-muted-foreground">
-                              No rooms on this floor yet.
-                            </div>
-                          ) : (
-                            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                              {floorRooms.map((room) => (
-                                <div
-                                  key={room.id}
-                                  className={cn(
-                                    "border rounded-xl p-3.5 flex flex-col justify-between gap-2",
-                                    room.isOccupied
-                                      ? "border-sky-300 bg-sky-50/40"
-                                      : !room.isActive
-                                        ? "border-border bg-muted/30 opacity-70"
-                                        : "border-border bg-card",
-                                  )}
-                                >
-                                  <div className="flex items-start justify-between gap-2">
-                                    <div>
-                                      <p className="font-bold text-sm">Room {room.roomNumber}</p>
-                                      {room.roomType && (
-                                        <p className="text-[11px] text-muted-foreground">{room.roomType}</p>
-                                      )}
-                                    </div>
+                  {historyLoading ? (
+                    <div className="py-12 flex justify-center">
+                      <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+                    </div>
+                  ) : items.length === 0 ? (
+                    <div className="bg-card border border-dashed border-border rounded-xl py-14 text-center text-muted-foreground">
+                      <History className="w-10 h-10 mx-auto mb-2 opacity-30" />
+                      <p className="font-medium text-foreground text-sm">No checked-out stays found</p>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                        {items.map((stay) => {
+                          const summary = stay.summary;
+                          const pinBadge = formatPinStatusBadge(stay.pinStatus ?? "expired");
+                          return (
+                            <div
+                              key={stay.id}
+                              className="bg-card border border-border rounded-xl p-4 space-y-3 opacity-90"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-bold text-base">
+                                      {stay.floorName} · Room {stay.roomNumber}
+                                    </span>
+                                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full border bg-slate-100 text-slate-600 border-slate-200">
+                                      Checked Out
+                                    </span>
                                     <span
                                       className={cn(
                                         "text-[11px] font-semibold px-2 py-0.5 rounded-full border",
-                                        room.isOccupied
-                                          ? "bg-sky-100 text-sky-800 border-sky-200"
-                                          : room.isActive
-                                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                                            : "bg-slate-100 text-slate-600 border-slate-200",
+                                        pinBadge.className,
                                       )}
                                     >
-                                      {room.isOccupied ? "Occupied" : room.isActive ? "Vacant" : "Inactive"}
+                                      {pinBadge.label}
                                     </span>
                                   </div>
+                                  <p className="text-xs text-muted-foreground mt-1">
+                                    {stay.guestName ? `${stay.guestName} · ` : ""}
+                                    <span className="font-mono">
+                                      {stay.customerPhoneMasked ?? stay.customerPhone}
+                                    </span>
+                                    {" · In "}
+                                    {formatDateTime(stay.checkedInAt)}
+                                    {" · Out "}
+                                    {formatDateTime(stay.checkedOutAt)}
+                                  </p>
+                                </div>
+                              </div>
 
-                                  {room.activeStay && (
-                                    <div className="text-xs bg-white/80 border border-sky-200 rounded-lg px-2.5 py-2 space-y-0.5">
-                                      <p className="font-medium truncate">
-                                        {room.activeStay.guestName || "Guest"} · +{room.activeStay.customerPhone}
-                                      </p>
-                                      <p className="text-[11px] text-muted-foreground">
-                                        Pending: {formatCurrency(room.activeStay.summary?.pendingTotal ?? 0)} ·{" "}
-                                        {room.activeStay.roomPhoneLock ? "Phone Locked" : "Unlocked"}
-                                      </p>
-                                    </div>
-                                  )}
-
-                                  <div className="flex items-center justify-between gap-1 pt-1">
-                                    {!room.isOccupied && room.isActive ? (
-                                      <Button
-                                        size="sm"
-                                        variant="outline"
-                                        className="h-7 text-xs text-sky-700 border-sky-200 hover:bg-sky-50"
-                                        onClick={() => openCheckInModal(room.id)}
-                                      >
-                                        <LogIn className="w-3 h-3 mr-1" /> Check In
-                                      </Button>
-                                    ) : room.activeStay ? (
-                                      <Button
-                                        size="sm"
-                                        variant="outline"
-                                        className="h-7 text-xs"
-                                        onClick={() => void openStayDetail(room.activeStay!.id)}
-                                      >
-                                        View Stay
-                                      </Button>
-                                    ) : (
-                                      <span />
-                                    )}
-
-                                    <div className="flex items-center gap-1">
-                                      <Button size="sm" variant="ghost" className="h-7 w-7 p-0" onClick={() => openEditRoom(room)}>
-                                        <Pencil className="w-3.5 h-3.5" />
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        className="h-7 text-[11px] px-2"
-                                        onClick={() => void handleToggleRoomActive(room)}
-                                      >
-                                        {room.isActive ? "Off" : "On"}
-                                      </Button>
-                                      <Button
-                                        size="sm"
-                                        variant="ghost"
-                                        className="h-7 w-7 p-0 text-destructive hover:text-destructive"
-                                        onClick={() => void handleDeleteRoom(room)}
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </Button>
-                                    </div>
+                              {summary && (
+                                <div className="grid grid-cols-3 gap-2 bg-muted/40 rounded-lg p-2.5 text-xs">
+                                  <div>
+                                    <p className="text-[11px] text-muted-foreground">Combined Total</p>
+                                    <p className="font-bold text-sm">{formatCurrency(summary.combinedTotal)}</p>
+                                  </div>
+                                  <div>
+                                    <p className="text-[11px] text-muted-foreground">Paid</p>
+                                    <p className="font-bold text-sm text-emerald-700">
+                                      {formatCurrency(summary.paidTotal)}
+                                    </p>
+                                  </div>
+                                  <div>
+                                    <p className="text-[11px] text-muted-foreground">Pending</p>
+                                    <p className="font-bold text-sm text-muted-foreground">
+                                      {formatCurrency(summary.pendingTotal)}
+                                    </p>
                                   </div>
                                 </div>
-                              ))}
+                              )}
+
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-8 text-xs"
+                                  onClick={() => void openStayDetail(stay.id)}
+                                >
+                                  <Eye className="w-3.5 h-3.5 mr-1" />
+                                  Inspect Orders
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-8 text-xs ml-auto"
+                                  onClick={() => void handleOpenPinStatus(stay.id)}
+                                >
+                                  PIN Audit
+                                </Button>
+                              </div>
                             </div>
-                          )}
+                          );
+                        })}
+                      </div>
+
+                      {totalPages > 1 && (
+                        <div className="flex items-center justify-between bg-card border border-border rounded-xl px-4 py-2.5 text-xs">
+                          <span className="text-muted-foreground">
+                            Page {currentPage} of {totalPages} · {totalCount} historical stay(s)
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={currentPage <= 1}
+                              onClick={() => setHistoryPage((p) => Math.max(1, p - 1))}
+                            >
+                              <ChevronLeft className="w-3.5 h-3.5 mr-1" /> Prev
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2.5 text-xs"
+                              disabled={currentPage >= totalPages}
+                              onClick={() => setHistoryPage((p) => Math.min(totalPages, p + 1))}
+                            >
+                              Next <ChevronRight className="w-3.5 h-3.5 ml-1" />
+                            </Button>
+                          </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* ── TAB: COMPLIMENTARY AMENITIES ────────────────────────────────── */}
             {activeTab === "amenities" && (
@@ -1566,6 +1797,7 @@ export default function HotelManagement() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     {amenityRequests.map((reqItem) => {
                       const isFinal = reqItem.status === "delivered" || reqItem.status === "cancelled";
+                      const isUpdating = updatingRequestIds.has(reqItem.id);
                       return (
                         <div key={reqItem.id} className="bg-card border border-border rounded-xl p-4 space-y-3">
                           <div className="flex items-start justify-between gap-2">
@@ -1619,25 +1851,27 @@ export default function HotelManagement() {
                                   size="sm"
                                   variant="outline"
                                   className="h-7 text-xs border-sky-200 text-sky-700 hover:bg-sky-50"
-                                  disabled={updatingRequestId === reqItem.id}
+                                  disabled={isUpdating}
                                   onClick={() => void handleUpdateRequestStatus(reqItem.id, "processing")}
                                 >
+                                  {isUpdating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
                                   Start Processing
                                 </Button>
                               )}
                               <Button
                                 size="sm"
                                 className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
-                                disabled={updatingRequestId === reqItem.id}
+                                disabled={isUpdating}
                                 onClick={() => void handleUpdateRequestStatus(reqItem.id, "delivered")}
                               >
+                                {isUpdating && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
                                 Mark Delivered
                               </Button>
                               <Button
                                 size="sm"
                                 variant="ghost"
                                 className="h-7 text-xs text-destructive hover:text-destructive ml-auto"
-                                disabled={updatingRequestId === reqItem.id}
+                                disabled={isUpdating}
                                 onClick={() => void handleUpdateRequestStatus(reqItem.id, "cancelled")}
                               >
                                 Cancel
@@ -1884,92 +2118,232 @@ export default function HotelManagement() {
         )}
       </div>
 
-      {/* ── Floor Modal ──────────────────────────────────────────────────── */}
-      <Dialog open={floorDialogOpen} onOpenChange={setFloorDialogOpen}>
-        <DialogContent className="sm:max-w-[400px]">
+      {/* ── Activation Invite WhatsApp Share Modal ───────────────────────── */}
+      <Dialog
+        open={Boolean(inviteShareModal)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setInviteShareModal(null);
+            setCopiedInviteField(null);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-[520px]">
           <DialogHeader>
-            <DialogTitle>{editingFloor ? "Edit Floor" : "Add Floor"}</DialogTitle>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyRound className="w-5 h-5 text-emerald-600" />
+              Room PIN Activation Invite — Room {inviteShareModal?.roomNumber}
+            </DialogTitle>
           </DialogHeader>
-          <form onSubmit={handleSaveFloor} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label>Floor Name</Label>
-              <Input
-                placeholder="e.g. First Floor, Executive Wing"
-                value={floorName}
-                onChange={(e) => setFloorName(e.target.value)}
-                required
-              />
+
+          {inviteShareModal && (
+            <div className="space-y-4 text-xs">
+              <div
+                className={cn(
+                  "rounded-xl border p-3.5 flex items-start gap-2.5",
+                  inviteShareModal.deliveredViaBridge
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-900"
+                    : "bg-amber-50 border-amber-200 text-amber-900",
+                )}
+              >
+                {inviteShareModal.deliveredViaBridge ? (
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-1">
+                  <p className="font-bold">
+                    {inviteShareModal.deliveredViaBridge
+                      ? "Delivered automatically via connected WhatsApp Bridge"
+                      : "Prepared for manual WhatsApp share — NOT automatically delivered"}
+                  </p>
+                  <p className="opacity-90 leading-relaxed">
+                    {inviteShareModal.deliveredViaBridge
+                      ? `Sent to ${inviteShareModal.maskedPhone}. You can also copy or re-share the link below if needed.`
+                      : `WhatsApp Bridge is not active for auto-send. Click "Open WhatsApp Share" below or copy the message to send to ${inviteShareModal.maskedPhone}.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs">Activation Link (Single-Use · No PIN Inside)</Label>
+                  <span className="text-[11px] text-muted-foreground">
+                    Expires {formatDateTime(inviteShareModal.expiresAt)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 bg-muted px-3 py-2 rounded-lg border border-border font-mono truncate">
+                    {inviteShareModal.inviteUrl}
+                  </code>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(inviteShareModal.inviteUrl);
+                      setCopiedInviteField("url");
+                      setTimeout(() => setCopiedInviteField(null), 2000);
+                    }}
+                  >
+                    {copiedInviteField === "url" ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                  </Button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs">WhatsApp Message Preview</Label>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(inviteShareModal.whatsappMessage);
+                      setCopiedInviteField("msg");
+                      setTimeout(() => setCopiedInviteField(null), 2000);
+                    }}
+                  >
+                    {copiedInviteField === "msg" ? "Copied Message" : "Copy Message"}
+                  </Button>
+                </div>
+                <pre className="whitespace-pre-wrap rounded-xl border border-border bg-muted/40 p-3 font-sans text-xs text-foreground leading-relaxed">
+                  {inviteShareModal.whatsappMessage}
+                </pre>
+                <p className="text-[11px] text-muted-foreground">
+                  Security note: Hotel staff never choose or see the guest&apos;s PIN. The guest sets their own 4-digit PIN inside Bitebend Messaging.
+                </p>
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label>Floor Number (Order)</Label>
-              <Input
-                type="number"
-                value={floorNumber}
-                onChange={(e) => setFloorNumber(e.target.value)}
-              />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setFloorDialogOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={savingFloor} className="bg-orange-500 hover:bg-orange-600 text-white">
-                {savingFloor && <Loader2 className="w-4 h-4 animate-spin mr-1.5" />}
-                Save Floor
-              </Button>
-            </DialogFooter>
-          </form>
+          )}
+
+          <DialogFooter className="gap-2 flex-wrap">
+            <Button variant="outline" onClick={() => setInviteShareModal(null)}>
+              Close
+            </Button>
+            {inviteShareModal && (
+              <a
+                href={inviteShareModal.whatsappShareUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-semibold"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open WhatsApp Share
+              </a>
+            )}
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* ── Room Modal ───────────────────────────────────────────────────── */}
-      <Dialog open={roomDialogOpen} onOpenChange={setRoomDialogOpen}>
-        <DialogContent className="sm:max-w-[420px]">
+      {/* ── Room PIN Status & Audit Modal ────────────────────────────────── */}
+      <Dialog
+        open={pinStatusLoading || Boolean(pinStatusModalData)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setPinStatusModalData(null);
+            setPinStatusLoading(false);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-[540px] max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>{editingRoom ? "Edit Room" : "Add Room"}</DialogTitle>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyRound className="w-5 h-5 text-sky-600" />
+              Room PIN Security Status
+              {pinStatusModalData ? ` — Room ${pinStatusModalData.roomNumber}` : ""}
+            </DialogTitle>
           </DialogHeader>
-          <form onSubmit={handleSaveRoom} className="space-y-4">
-            <div className="space-y-1.5">
-              <Label>Floor</Label>
-              <select
-                value={roomFloorId}
-                onChange={(e) => setRoomFloorId(e.target.value)}
-                required
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-              >
-                {overview?.floors.map((f) => (
-                  <option key={f.id} value={String(f.id)}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
+
+          {pinStatusLoading || !pinStatusModalData ? (
+            <div className="py-10 flex justify-center">
+              <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
             </div>
-            <div className="space-y-1.5">
-              <Label>Room Number</Label>
-              <Input
-                placeholder="e.g. 101, 204, A-12"
-                value={roomNumber}
-                onChange={(e) => setRoomNumber(e.target.value)}
-                required
-              />
+          ) : (
+            <div className="space-y-4 text-xs">
+              <div className="bg-muted/40 border border-border rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">PIN Status</span>
+                  <span
+                    className={cn(
+                      "px-2 py-0.5 rounded-full border font-semibold",
+                      formatPinStatusBadge(pinStatusModalData.pinStatus).className,
+                    )}
+                  >
+                    {formatPinStatusBadge(pinStatusModalData.pinStatus).label}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Bitebend Messaging Account</span>
+                  <span className="font-semibold">
+                    {pinStatusModalData.messagingLinked ? "Linked (Private)" : "Not Linked"}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">PIN Security Version</span>
+                  <span className="font-mono font-semibold">v{pinStatusModalData.pinVersion}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">First Linked</span>
+                  <span>{formatDateTime(pinStatusModalData.pinLinkedAt)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Last PIN Updated</span>
+                  <span>{formatDateTime(pinStatusModalData.pinSetAt)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Last Reset Requested</span>
+                  <span>{formatDateTime(pinStatusModalData.pinResetRequestedAt)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">Last PIN Action</span>
+                  <span>{formatDateTime(pinStatusModalData.lastPinActionAt)}</span>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <p className="font-semibold uppercase tracking-wide text-muted-foreground">
+                  Invitation &amp; Reset Audit Trail ({pinStatusModalData.invitations.length})
+                </p>
+                {pinStatusModalData.invitations.length === 0 ? (
+                  <p className="text-muted-foreground italic">No activation or reset links issued for this stay.</p>
+                ) : (
+                  <div className="divide-y divide-border border border-border rounded-xl max-h-56 overflow-y-auto">
+                    {pinStatusModalData.invitations.map((inv) => (
+                      <div key={inv.id} className="p-2.5 flex items-center justify-between gap-2">
+                        <div>
+                          <p className="font-semibold capitalize">
+                            {inv.invitationType} Link ·{" "}
+                            <span className="text-sky-700">{inv.status}</span>
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">
+                            Channel: {formatChannelLabel(inv.deliveryChannel)} · Created{" "}
+                            {formatDateTime(inv.createdAt)}
+                          </p>
+                        </div>
+                        <div className="text-right text-[11px] text-muted-foreground shrink-0">
+                          {inv.consumedAt ? (
+                            <span className="text-emerald-700 font-medium">
+                              Used {formatDateTime(inv.consumedAt)}
+                            </span>
+                          ) : inv.revokedAt ? (
+                            <span className="text-red-700 font-medium">
+                              Revoked {formatDateTime(inv.revokedAt)}
+                            </span>
+                          ) : (
+                            <span>Exp {formatDateTime(inv.expiresAt)}</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
-            <div className="space-y-1.5">
-              <Label>Room Type (Optional)</Label>
-              <Input
-                placeholder="e.g. Deluxe, Suite, Standard"
-                value={roomType}
-                onChange={(e) => setRoomType(e.target.value)}
-              />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setRoomDialogOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={savingRoom} className="bg-orange-500 hover:bg-orange-600 text-white">
-                {savingRoom && <Loader2 className="w-4 h-4 animate-spin mr-1.5" />}
-                Save Room
-              </Button>
-            </DialogFooter>
-          </form>
+          )}
         </DialogContent>
       </Dialog>
 

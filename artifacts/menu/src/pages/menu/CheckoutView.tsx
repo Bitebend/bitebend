@@ -9,6 +9,8 @@ import {
   CheckCircle2,
   BedDouble,
   ShieldCheck,
+  KeyRound,
+  Lock,
 } from "lucide-react";
 import type { RestaurantData, CartItem, OrderType, HotelVerifiedStay } from "./types";
 
@@ -26,6 +28,18 @@ interface Props {
   linkToHotelStay?: boolean;
   onLinkToHotelStayChange?: (linked: boolean) => void;
   onSwitchVerifiedPhone?: () => void;
+  roomPinRequired?: boolean;
+  roomPinVerified?: boolean;
+  roomPinResetPending?: boolean;
+  roomPinRevoked?: boolean;
+  roomPinInput?: string;
+  onRoomPinInputChange?: (pin: string) => void;
+  roomPinVerifying?: boolean;
+  roomPinError?: string;
+  roomPinForgotSubmitting?: boolean;
+  roomPinForgotNotice?: string;
+  onVerifyRoomPin?: () => Promise<void> | void;
+  onForgotRoomPin?: () => Promise<void> | void;
   customerName: string;
   onCustomerNameChange: (name: string) => void;
   customerPhone: string;
@@ -102,6 +116,18 @@ export function CheckoutView({
   linkToHotelStay = false,
   onLinkToHotelStayChange,
   onSwitchVerifiedPhone,
+  roomPinRequired = false,
+  roomPinVerified = false,
+  roomPinResetPending = false,
+  roomPinRevoked = false,
+  roomPinInput = "",
+  onRoomPinInputChange,
+  roomPinVerifying = false,
+  roomPinError = "",
+  roomPinForgotSubmitting = false,
+  roomPinForgotNotice = "",
+  onVerifyRoomPin,
+  onForgotRoomPin,
   customerName,
   onCustomerNameChange,
   customerPhone,
@@ -362,6 +388,147 @@ export function CheckoutView({
                     </div>
                   </div>
                 </label>
+              )}
+
+            {(orderType === "room_service" || (orderType === "dine_in" && linkToHotelStay)) &&
+              restaurant.businessType === "hotel" &&
+              (roomPinRequired || roomPinResetPending || roomPinRevoked || roomPinVerified || Boolean(roomPinForgotNotice)) && (
+                <div
+                  style={{
+                    borderRadius: "10px",
+                    border: `1px solid ${
+                      roomPinVerified && !roomPinResetPending && !roomPinRevoked
+                        ? "#bbf7d0"
+                        : roomPinResetPending
+                          ? "#fde68a"
+                          : "#fed7aa"
+                    }`,
+                    backgroundColor:
+                      roomPinVerified && !roomPinResetPending && !roomPinRevoked
+                        ? "#f0fdf4"
+                        : roomPinResetPending
+                          ? "#fffbeb"
+                          : "#fff7ed",
+                    padding: "10px 12px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "8px",
+                  }}
+                >
+                  {roomPinResetPending ? (
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
+                      <KeyRound style={{ width: "15px", height: "15px", color: "#b45309", flexShrink: 0, marginTop: "1px" }} />
+                      <div style={{ fontSize: "12px", color: "#92400e", lineHeight: 1.45 }}>
+                        <div style={{ fontWeight: 700 }}>Room PIN Reset Pending</div>
+                        <div>
+                          {roomPinForgotNotice ||
+                            "Your Room PIN reset request has been submitted. Please ask the hotel to send you a secure reset link through Bitebend Messaging."}
+                        </div>
+                      </div>
+                    </div>
+                  ) : roomPinRevoked ? (
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
+                      <Lock style={{ width: "15px", height: "15px", color: C.red, flexShrink: 0, marginTop: "1px" }} />
+                      <div style={{ fontSize: "12px", color: "#991b1b", lineHeight: 1.45 }}>
+                        <div style={{ fontWeight: 700 }}>Room PIN Revoked</div>
+                        <div>Your Room PIN was revoked by hotel staff. Please contact reception.</div>
+                      </div>
+                    </div>
+                  ) : roomPinVerified ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                      <ShieldCheck style={{ width: "15px", height: "15px", color: C.green, flexShrink: 0 }} />
+                      <span style={{ fontSize: "12px", fontWeight: 700, color: "#15803d" }}>
+                        Room PIN verified for your hotel stay
+                      </span>
+                    </div>
+                  ) : (
+                    <>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", fontWeight: 700, color: C.ink }}>
+                          <KeyRound style={{ width: "14px", height: "14px", color: C.orange }} />
+                          Verify 4-Digit Room PIN *
+                        </span>
+                        <button
+                          type="button"
+                          disabled={roomPinForgotSubmitting}
+                          onClick={() => void onForgotRoomPin?.()}
+                          style={{
+                            fontSize: "11px",
+                            fontWeight: 700,
+                            color: C.orange,
+                            background: "none",
+                            border: "none",
+                            padding: 0,
+                            cursor: roomPinForgotSubmitting ? "not-allowed" : "pointer",
+                            textDecoration: "underline",
+                          }}
+                        >
+                          {roomPinForgotSubmitting ? "Submitting…" : "Forgot PIN?"}
+                        </button>
+                      </div>
+                      <p style={{ fontSize: "11px", color: "#7c2d12", margin: 0, lineHeight: 1.4 }}>
+                        Enter your 4-digit Room PIN activated via Bitebend Messaging to authorize this stay order.
+                      </p>
+                      <div style={{ display: "flex", gap: "8px" }}>
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          autoComplete="one-time-code"
+                          maxLength={4}
+                          placeholder="••••"
+                          value={roomPinInput}
+                          onChange={(e) => {
+                            const v = e.target.value.replace(/\D/g, "").slice(0, 4);
+                            onRoomPinInputChange?.(v);
+                          }}
+                          style={{
+                            flex: 1,
+                            height: "38px",
+                            padding: "0 12px",
+                            borderRadius: "10px",
+                            border: `1.5px solid ${C.inputBorder}`,
+                            backgroundColor: "#fff",
+                            fontSize: "16px",
+                            fontWeight: 700,
+                            letterSpacing: "0.28em",
+                            textAlign: "center",
+                            color: C.ink,
+                            outline: "none",
+                            boxSizing: "border-box",
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={roomPinVerifying || roomPinInput.length !== 4}
+                          onClick={() => void onVerifyRoomPin?.()}
+                          style={{
+                            height: "38px",
+                            padding: "0 14px",
+                            borderRadius: "10px",
+                            border: "none",
+                            backgroundColor: roomPinInput.length === 4 ? C.orange : "#d1c9bf",
+                            color: "#fff",
+                            fontSize: "12px",
+                            fontWeight: 700,
+                            cursor: roomPinInput.length === 4 && !roomPinVerifying ? "pointer" : "not-allowed",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: "6px",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {roomPinVerifying && <Loader2 style={{ width: "13px", height: "13px" }} />}
+                          Verify PIN
+                        </button>
+                      </div>
+                      {roomPinError && (
+                        <p role="alert" style={{ fontSize: "11px", color: C.red, margin: 0, fontWeight: 600 }}>
+                          {roomPinError}
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
               )}
 
             <div>

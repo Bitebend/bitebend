@@ -732,6 +732,16 @@ export interface HotelStaySummary {
   canCheckoutCleanly: boolean;
 }
 
+export interface HotelStayInvitationMeta {
+  id: number;
+  status: "pending" | "sent" | "consumed" | "revoked" | "expired";
+  deliveryChannel: "whatsapp_share" | "whatsapp_bridge" | "bitebend_messaging";
+  expiresAt: string;
+  consumedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
 export interface HotelStayRecord {
   id: number;
   roomId: number;
@@ -740,12 +750,83 @@ export interface HotelStayRecord {
   floorName: string;
   guestName: string | null;
   customerPhone: string;
+  customerPhoneMasked?: string;
   roomPhoneLock: boolean;
   status: "active" | "checked_out";
+  pinStatus?: string;
+  pinVersion?: number;
+  messagingLinked?: boolean;
+  pinSetAt?: string | null;
+  pinLinkedAt?: string | null;
+  pinResetRequestedAt?: string | null;
+  pinResetCompletedAt?: string | null;
+  lastPinActionAt?: string | null;
+  latestActivationInvite?: HotelStayInvitationMeta | null;
+  latestResetInvite?: HotelStayInvitationMeta | null;
   notes: string | null;
   checkedInAt: string;
   checkedOutAt: string | null;
   summary: HotelStaySummary | null;
+}
+
+export interface HotelActiveSessionsSummaryCounts {
+  totalActive: number;
+  pinLinkedCount: number;
+  invitationPendingCount: number;
+  resetPendingCount: number;
+  unsettledStaysCount: number;
+}
+
+export interface HotelActiveSessionsResponse {
+  items: HotelStayRecord[];
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+  summaryCounts?: HotelActiveSessionsSummaryCounts;
+}
+
+export interface HotelActivationInviteResponse {
+  ok: true;
+  inviteId: number;
+  stayId: number;
+  roomNumber: string;
+  floorName: string;
+  guestName: string | null;
+  maskedPhone: string;
+  inviteUrl: string;
+  whatsappMessage: string;
+  whatsappShareUrl: string;
+  deliveredViaBridge: boolean;
+  deliveryChannel: "whatsapp_bridge" | "whatsapp_share";
+  pinStatus: string;
+  expiresAt: string;
+}
+
+export interface HotelPinResetDispatchResponse {
+  ok: true;
+  inviteId: number;
+  stayId: number;
+  deliveryChannel: "bitebend_messaging";
+  pinStatus: "reset_link_sent";
+  conversationId: string | null;
+  expiresAt: string;
+}
+
+export interface HotelPinStatusResponse {
+  stayId: number;
+  roomNumber: string;
+  floorName: string;
+  stayStatus: "active" | "checked_out";
+  pinStatus: string;
+  pinVersion: number;
+  messagingLinked: boolean;
+  pinSetAt: string | null;
+  pinLinkedAt: string | null;
+  pinResetRequestedAt: string | null;
+  pinResetCompletedAt: string | null;
+  lastPinActionAt: string | null;
+  invitations: Array<HotelStayInvitationMeta & { invitationType: "activation" | "reset" }>;
 }
 
 export interface HotelRoom {

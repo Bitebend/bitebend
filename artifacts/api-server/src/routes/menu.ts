@@ -77,6 +77,18 @@ import {
   type OrderMode,
 } from "../lib/hotelService";
 import { maskPhone } from "../lib/profilePinCrypto";
+import { respondSecurityContention } from "../lib/securityTx";
+import {
+  clearHotelStayPinProofCookie,
+  extractHotelStayPinProof,
+  setHotelStayPinProofCookie,
+} from "../lib/hotelGuestPinCrypto";
+import {
+  PIN_PENDING_RESET_STATUSES,
+  requestForgotPinReset,
+  requiresPinAuthorizationForStay,
+  verifyMenuStayPin,
+} from "../lib/hotelGuestPinService";
 
 const router = Router();
 
@@ -340,6 +352,8 @@ const getPublicMenu: RequestHandler = async (req, res) => {
       roomType: string | null;
       isOccupied: boolean;
       roomPhoneLock: boolean;
+      pinRequired: boolean;
+      pinStatus: string;
     }>;
     complimentaryAmenities: Array<{
       id: number;
@@ -376,6 +390,7 @@ const getPublicMenu: RequestHandler = async (req, res) => {
         .select({
           roomId: hotelStaySessions.roomId,
           roomPhoneLock: hotelStaySessions.roomPhoneLock,
+          pinStatus: hotelStaySessions.pinStatus,
         })
         .from(hotelStaySessions)
         .where(
@@ -424,6 +439,8 @@ const getPublicMenu: RequestHandler = async (req, res) => {
             roomType: r.roomType ?? null,
             isOccupied: Boolean(stay),
             roomPhoneLock: stay ? stay.roomPhoneLock : false,
+            pinRequired: stay ? requiresPinAuthorizationForStay(stay.pinStatus) : false,
+            pinStatus: stay?.pinStatus ?? "not_linked",
           };
         }),
       complimentaryAmenities: amenityRows.map((a) => ({
@@ -1338,6 +1355,8 @@ const placeOrder: RequestHandler = async (req, res) => {
   } | null = null;
   const orderTableNumber = resolvedOrderMode === "dine_in" ? trimmedTableNumber : null;
 
+  const stayPinProof = extractHotelStayPinProof(req, restaurantId);
+
   try {
     const txResult = await db.transaction(async (tx) => {
       let resolvedSessionId: number;
@@ -1399,6 +1418,34 @@ const placeOrder: RequestHandler = async (req, res) => {
             "ROOM_LOCKED_PHONE_MISMATCH",
             "This room is locked to the checked-in guest phone number.",
           );
+        }
+
+        if (requiresPinAuthorizationForStay(activeStay.pinStatus)) {
+          if (PIN_PENDING_RESET_STATUSES.has(activeStay.pinStatus)) {
+            throw new HotelOrderValidationError(
+              403,
+              "ROOM_PIN_RESET_PENDING",
+              "Your Room PIN reset request is currently pending. Please complete your reset via Bitebend Messaging before placing Room Service orders.",
+            );
+          }
+          if (activeStay.pinStatus === "revoked") {
+            throw new HotelOrderValidationError(
+              403,
+              "ROOM_PIN_REVOKED",
+              "Your Room PIN has been revoked. Please contact hotel reception.",
+            );
+          }
+          const proofValid =
+            stayPinProof !== null &&
+            stayPinProof.sid === activeStay.id &&
+            stayPinProof.pv === activeStay.pinVersion;
+          if (!proofValid) {
+            throw new HotelOrderValidationError(
+              401,
+              "ROOM_PIN_REQUIRED",
+              "Please enter and verify your 4-digit Room PIN before placing a Room Service order.",
+            );
+          }
         }
 
         txStay = {
@@ -1465,6 +1512,34 @@ const placeOrder: RequestHandler = async (req, res) => {
             "ROOM_LOCKED_PHONE_MISMATCH",
             "This room is locked to the checked-in guest phone number.",
           );
+        }
+
+        if (requiresPinAuthorizationForStay(s.pinStatus)) {
+          if (PIN_PENDING_RESET_STATUSES.has(s.pinStatus)) {
+            throw new HotelOrderValidationError(
+              403,
+              "ROOM_PIN_RESET_PENDING",
+              "Your Room PIN reset request is currently pending. Please complete your reset via Bitebend Messaging before linking a Dine-in order to your stay.",
+            );
+          }
+          if (s.pinStatus === "revoked") {
+            throw new HotelOrderValidationError(
+              403,
+              "ROOM_PIN_REVOKED",
+              "Your Room PIN has been revoked. Please contact hotel reception.",
+            );
+          }
+          const proofValid =
+            stayPinProof !== null &&
+            stayPinProof.sid === s.id &&
+            stayPinProof.pv === s.pinVersion;
+          if (!proofValid) {
+            throw new HotelOrderValidationError(
+              401,
+              "ROOM_PIN_REQUIRED",
+              "Please verify your 4-digit Room PIN before linking a Dine-in order to your hotel stay.",
+            );
+          }
         }
 
         txStay = {
@@ -2634,6 +2709,8 @@ const checkHotelRoomAccess: RequestHandler = async (req, res) => {
       floorName: hotelStaySessions.floorNameSnapshot,
       customerPhone: hotelStaySessions.customerPhone,
       roomPhoneLock: hotelStaySessions.roomPhoneLock,
+      pinStatus: hotelStaySessions.pinStatus,
+      pinVersion: hotelStaySessions.pinVersion,
     })
     .from(hotelStaySessions)
     .where(
@@ -2661,6 +2738,41 @@ const checkHotelRoomAccess: RequestHandler = async (req, res) => {
     return;
   }
 
+  if (requiresPinAuthorizationForStay(activeStay.pinStatus)) {
+    if (PIN_PENDING_RESET_STATUSES.has(activeStay.pinStatus)) {
+      res.status(403).json({
+        error: "Your Room PIN reset is currently pending. Please complete it via Bitebend Messaging before ordering.",
+        code: "ROOM_PIN_RESET_PENDING",
+        pinRequired: true,
+        pinStatus: activeStay.pinStatus,
+      });
+      return;
+    }
+    if (activeStay.pinStatus === "revoked") {
+      res.status(403).json({
+        error: "Your Room PIN was revoked by hotel staff. Please contact reception.",
+        code: "ROOM_PIN_REVOKED",
+        pinRequired: true,
+        pinStatus: activeStay.pinStatus,
+      });
+      return;
+    }
+    const pinProof = extractHotelStayPinProof(req, restaurant.id);
+    const proofValid =
+      pinProof !== null &&
+      pinProof.sid === activeStay.id &&
+      pinProof.pv === activeStay.pinVersion;
+    if (!proofValid) {
+      res.status(401).json({
+        error: "Please enter and verify your 4-digit Room PIN for this room.",
+        code: "ROOM_PIN_REQUIRED",
+        pinRequired: true,
+        pinStatus: activeStay.pinStatus,
+      });
+      return;
+    }
+  }
+
   res.json({
     allowed: true,
     stay: {
@@ -2670,8 +2782,94 @@ const checkHotelRoomAccess: RequestHandler = async (req, res) => {
       roomNumber: activeStay.roomNumber,
       floorName: activeStay.floorName,
       roomPhoneLock: activeStay.roomPhoneLock,
+      pinStatus: activeStay.pinStatus,
+      pinRequired: requiresPinAuthorizationForStay(activeStay.pinStatus),
     },
   });
+};
+
+const verifyHotelStayPinRoute: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant || restaurant.businessType !== "hotel") {
+    res.status(404).json({ error: "Hotel property not found" });
+    return;
+  }
+  const body = (req.body ?? {}) as { roomId?: unknown; customerPhone?: unknown; phone?: unknown; pin?: unknown };
+  const parsedRoomId =
+    body.roomId !== undefined && body.roomId !== null && body.roomId !== ""
+      ? parseInt(String(body.roomId))
+      : null;
+  const rawPhone =
+    typeof body.customerPhone === "string"
+      ? body.customerPhone
+      : typeof body.phone === "string"
+        ? body.phone
+        : null;
+  const pin = typeof body.pin === "string" ? body.pin.trim() : "";
+
+  try {
+    const result = await verifyMenuStayPin({
+      restaurantId: restaurant.id,
+      roomId: parsedRoomId && !isNaN(parsedRoomId) ? parsedRoomId : null,
+      customerPhone: rawPhone,
+      pin,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({
+        error: result.error,
+        code: result.code,
+        ...("attemptsRemaining" in result ? { attemptsRemaining: result.attemptsRemaining } : {}),
+        ...("retryAfterSeconds" in result ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+      });
+      return;
+    }
+    setHotelStayPinProofCookie(req, res, result.proofToken);
+    res.json({
+      ok: true,
+      proofToken: result.proofToken,
+      expiresAt: new Date(result.expiresAt).toISOString(),
+      stay: result.stay,
+    });
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
+};
+
+const forgotHotelStayPinRoute: RequestHandler = async (req, res) => {
+  const restaurant = await resolveRestaurantByParam(req, String(req.params.restaurantId));
+  if (!restaurant || restaurant.businessType !== "hotel") {
+    res.status(404).json({ error: "Hotel property not found" });
+    return;
+  }
+  const body = (req.body ?? {}) as { roomId?: unknown; customerPhone?: unknown; phone?: unknown };
+  const parsedRoomId =
+    body.roomId !== undefined && body.roomId !== null && body.roomId !== ""
+      ? parseInt(String(body.roomId))
+      : null;
+  const rawPhone =
+    typeof body.customerPhone === "string"
+      ? body.customerPhone
+      : typeof body.phone === "string"
+        ? body.phone
+        : null;
+
+  try {
+    const result = await requestForgotPinReset({
+      restaurantId: restaurant.id,
+      roomId: parsedRoomId && !isNaN(parsedRoomId) ? parsedRoomId : null,
+      customerPhone: rawPhone,
+    });
+    clearHotelStayPinProofCookie(res);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, code: result.code });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    if (respondSecurityContention(res, err)) return;
+    throw err;
+  }
 };
 
 // ── Complimentary Hotel Amenity Requests (strictly isolated from billing) ───────
@@ -3009,6 +3207,8 @@ router.post("/menu/:restaurantId/hotel/verify-phone/request-otp", requestHotelPh
 router.post("/menu/:restaurantId/hotel/verify-phone/confirm", confirmHotelPhoneOtp);
 router.get("/menu/:restaurantId/hotel/active-stay", getVerifiedActiveStay);
 router.post("/menu/:restaurantId/hotel/rooms/:roomId/check-access", checkHotelRoomAccess);
+router.post("/menu/:restaurantId/hotel/stays/verify-pin", verifyHotelStayPinRoute);
+router.post("/menu/:restaurantId/hotel/stays/forgot-pin", forgotHotelStayPinRoute);
 router.get("/menu/:restaurantId/hotel/amenity-requests", listHotelAmenityRequests);
 router.post("/menu/:restaurantId/hotel/amenity-requests", createHotelAmenityRequest);
 router.get("/menu/:restaurantId/payment-qr", getPaymentQr);

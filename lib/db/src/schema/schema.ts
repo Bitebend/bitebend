@@ -1127,6 +1127,36 @@ export const hotelStaySessions = pgTable(
     status: text("status", { enum: ["active", "checked_out"] })
       .notNull()
       .default("active"),
+    pinStatus: text("pin_status", {
+      enum: [
+        "not_linked",
+        "invitation_pending",
+        "linked",
+        "reset_requested",
+        "reset_link_sent",
+        "reset_pending",
+        "reset_completed",
+        "reset_link_expired",
+        "reset_link_revoked",
+        "expired",
+        "revoked",
+      ],
+    })
+      .notNull()
+      .default("not_linked"),
+    pinHash: text("pin_hash"),
+    pinPepperVersion: integer("pin_pepper_version").notNull().default(1),
+    pinVersion: integer("pin_version").notNull().default(1),
+    pinSetAt: timestamp("pin_set_at", { withTimezone: true }),
+    pinFailedAttempts: integer("pin_failed_attempts").notNull().default(0),
+    pinLockoutLevel: integer("pin_lockout_level").notNull().default(0),
+    pinLockedUntil: timestamp("pin_locked_until", { withTimezone: true }),
+    pinLastFailedAt: timestamp("pin_last_failed_at", { withTimezone: true }),
+    linkedChatAccountId: text("linked_chat_account_id"),
+    pinLinkedAt: timestamp("pin_linked_at", { withTimezone: true }),
+    pinResetRequestedAt: timestamp("pin_reset_requested_at", { withTimezone: true }),
+    pinResetCompletedAt: timestamp("pin_reset_completed_at", { withTimezone: true }),
+    lastPinActionAt: timestamp("last_pin_action_at", { withTimezone: true }),
     notes: text("notes"),
     checkedInBy: integer("checked_in_by").references(() => users.id, { onDelete: "set null" }),
     checkedOutBy: integer("checked_out_by").references(() => users.id, { onDelete: "set null" }),
@@ -1141,6 +1171,8 @@ export const hotelStaySessions = pgTable(
       .on(t.roomId)
       .where(sql`${t.status} = 'active'`),
     index("idx_hotel_stays_restaurant_status").on(t.restaurantId, t.status),
+    index("idx_hotel_stays_rest_status_pin").on(t.restaurantId, t.status, t.pinStatus),
+    index("idx_hotel_stays_linked_chat").on(t.linkedChatAccountId),
     index("idx_hotel_stays_restaurant_phone_status").on(t.restaurantId, t.customerPhone, t.status),
     foreignKey({
       columns: [t.restaurantId, t.roomId],
@@ -1150,6 +1182,10 @@ export const hotelStaySessions = pgTable(
     check(
       "hotel_stay_sessions_status_check",
       sql`${t.status} IN ('active', 'checked_out')`,
+    ),
+    check(
+      "chk_hotel_stays_pin_status",
+      sql`${t.pinStatus} IN ('not_linked', 'invitation_pending', 'linked', 'reset_requested', 'reset_link_sent', 'reset_pending', 'reset_completed', 'reset_link_expired', 'reset_link_revoked', 'expired', 'revoked')`,
     ),
   ],
 );
@@ -1465,6 +1501,66 @@ export const hotelAmenityRequests = pgTable(
     check(
       "chk_har_status",
       sql`${t.status} IN ('pending', 'processing', 'delivered', 'cancelled')`,
+    ),
+  ],
+);
+
+// ── Hotel Guest PIN Invitations & Resets (migration 0048) ─────────────────────
+// Only SHA-256 tokenHash is stored — raw activation/reset tokens are NEVER persisted.
+export const hotelStayInvitations = pgTable(
+  "hotel_stay_invitations",
+  {
+    id: serial("id").primaryKey(),
+    restaurantId: integer("restaurant_id")
+      .notNull()
+      .references(() => restaurants.id, { onDelete: "cascade" }),
+    staySessionId: integer("stay_session_id")
+      .notNull()
+      .references(() => hotelStaySessions.id, { onDelete: "cascade" }),
+    roomId: integer("room_id")
+      .notNull()
+      .references(() => hotelRooms.id, { onDelete: "restrict" }),
+    invitationType: text("invitation_type", { enum: ["activation", "reset"] }).notNull(),
+    tokenHash: text("token_hash").notNull(),
+    customerPhone: text("customer_phone").notNull(),
+    intendedChatAccountId: text("intended_chat_account_id"),
+    claimedByChatAccountId: text("claimed_by_chat_account_id"),
+    expectedPinVersion: integer("expected_pin_version"),
+    status: text("status", {
+      enum: ["pending", "sent", "consumed", "expired", "revoked"],
+    })
+      .notNull()
+      .default("pending"),
+    deliveryChannel: text("delivery_channel", {
+      enum: ["whatsapp_share", "whatsapp_bridge", "bitebend_messaging"],
+    }).notNull(),
+    createdByUserId: integer("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    revokedByUserId: integer("revoked_by_user_id").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("uq_hsi_token_hash").on(t.tokenHash),
+    uniqueIndex("uq_hsi_one_open_per_stay_type")
+      .on(t.staySessionId, t.invitationType)
+      .where(sql`${t.status} IN ('pending', 'sent')`),
+    index("idx_hsi_rest_stay_type").on(t.restaurantId, t.staySessionId, t.invitationType, t.createdAt),
+    foreignKey({
+      columns: [t.restaurantId, t.staySessionId],
+      foreignColumns: [hotelStaySessions.restaurantId, hotelStaySessions.id],
+      name: "fk_hsi_rest_stay",
+    }).onDelete("cascade"),
+    check("chk_hsi_type", sql`${t.invitationType} IN ('activation', 'reset')`),
+    check(
+      "chk_hsi_status",
+      sql`${t.status} IN ('pending', 'sent', 'consumed', 'expired', 'revoked')`,
+    ),
+    check(
+      "chk_hsi_channel",
+      sql`${t.deliveryChannel} IN ('whatsapp_share', 'whatsapp_bridge', 'bitebend_messaging')`,
     ),
   ],
 );

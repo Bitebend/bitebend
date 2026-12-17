@@ -117,6 +117,18 @@ export const requireChatAuth: RequestHandler = async (req: Request, res: Respons
   }
 };
 
+export const optionalChatAuth: RequestHandler = async (req: Request, _res: Response, next: NextFunction) => {
+  try {
+    const resolved = await resolveSessionFromCookieHeader(req.headers.cookie);
+    if (resolved.status === "ok") {
+      (req as Partial<AuthedChatRequest>).chatAuth = resolved.auth;
+    }
+    next();
+  } catch (err) {
+    next(err);
+  }
+};
+
 export const requireChatAdmin: RequestHandler = (req, res, next) => {
   const configured = process.env["CHAT_ADMIN_SECRET"]?.trim();
   if (!configured) {

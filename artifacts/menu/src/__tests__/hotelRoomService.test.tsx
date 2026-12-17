@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { Router as WouterRouter } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
@@ -540,5 +540,270 @@ describe("Hotel Room Service Customer Frontend", () => {
         screen.getByText(/Table T1 already has an active session linked to another hotel stay/i),
       ).toBeTruthy(),
     );
+  });
+
+  it("7. Allows PIN-free access to complimentary amenities and request history across linked & reset_pending rooms without bypassing food PIN gate", async () => {
+    const checkAccessCalls: string[] = [];
+    const verifyPinCalls: string[] = [];
+    const amenityPosts: Array<Record<string, unknown>> = [];
+
+    const HOTEL_PIN_AMENITY_DATA = {
+      ...HOTEL_MENU_DATA,
+      hotel: {
+        otpRequired: false,
+        floors: [{ id: 1, name: "Floor 2", floorNumber: 2 }],
+        rooms: [
+          {
+            id: 201,
+            floorId: 1,
+            roomNumber: "201",
+            roomType: "Suite",
+            isOccupied: true,
+            roomPhoneLock: true,
+            pinRequired: true,
+            pinStatus: "linked",
+          },
+          {
+            id: 203,
+            floorId: 1,
+            roomNumber: "203",
+            roomType: "Deluxe",
+            isOccupied: true,
+            roomPhoneLock: true,
+            pinRequired: true,
+            pinStatus: "reset_link_sent",
+          },
+        ],
+        complimentaryAmenities: [
+          {
+            id: 11,
+            name: "Extra Water Bottles",
+            description: "2 packaged bottles",
+            imageUrl: null,
+            maxQuantity: 3,
+            displayOrder: 1,
+          },
+          {
+            id: 12,
+            name: "Fresh Towels",
+            description: "Bath towels",
+            imageUrl: null,
+            maxQuantity: 2,
+            displayOrder: 2,
+          },
+        ],
+      },
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/check-access")) {
+        checkAccessCalls.push(url);
+        return makeJsonResponse(
+          { allowed: false, code: "ROOM_PIN_REQUIRED", error: "Enter Room PIN", pinRequired: true },
+          false,
+          403,
+        );
+      }
+      if (url.includes("/verify-pin")) {
+        verifyPinCalls.push(url);
+        return makeJsonResponse({ ok: false }, false, 401);
+      }
+      if (url.includes("/hotel/amenity-requests") && (!init?.method || init.method === "GET")) {
+        return makeJsonResponse({
+          requests: [
+            {
+              id: 700,
+              roomId: 201,
+              roomNumber: "201",
+              floorName: "Floor 2",
+              amenityId: 12,
+              amenityName: "Fresh Towels",
+              quantity: 1,
+              status: "delivered",
+              notes: null,
+              isComplimentary: true,
+              chargeAmount: 0,
+              requestedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            },
+          ],
+        });
+      }
+      if (url.includes("/hotel/amenity-requests") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body ?? "{}"));
+        amenityPosts.push(body);
+        return makeJsonResponse(
+          {
+            id: 701,
+            roomId: body.roomId,
+            roomNumber: "201",
+            floorName: "Floor 2",
+            amenityId: body.amenityId,
+            amenityName: "Extra Water Bottles",
+            quantity: body.quantity,
+            status: "pending",
+            notes: null,
+            isComplimentary: true,
+            chargeAmount: 0,
+            requestedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          true,
+          201,
+        );
+      }
+      if (url.includes("/api/menu/grand-horizon")) {
+        return makeJsonResponse(HOTEL_PIN_AMENITY_DATA);
+      }
+      return makeJsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { hook } = memoryLocation({ path: "/menu/grand-horizon", record: true });
+    render(
+      <WouterRouter hook={hook}>
+        <AppRouter />
+      </WouterRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText(/Complimentary Amenities \(₹0\)/i)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Complimentary Amenities \(₹0\)/i }));
+
+    await waitFor(() => expect(screen.getByText(/Complimentary Amenities · No PIN Required/i)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /^Room 201/i }));
+    fireEvent.change(screen.getByPlaceholderText("10-digit mobile number"), {
+      target: { value: "9876543210" },
+    });
+
+    await waitFor(() => expect(screen.getByText("Delivered")).toBeTruthy());
+    const waterCard = screen.getByTestId("amenity-card-11");
+    fireEvent.click(within(waterCard).getByRole("button", { name: /Request Service/i }));
+
+    await waitFor(() => expect(amenityPosts).toHaveLength(1));
+    await waitFor(() => expect(screen.getByText("Pending")).toBeTruthy());
+    expect(checkAccessCalls).toHaveLength(0);
+    expect(verifyPinCalls).toHaveLength(0);
+
+    // Switching to Food Ordering MUST still gate Room 201 with Room PIN
+    fireEvent.click(screen.getByRole("button", { name: /Order Food/i }));
+    await waitFor(() => expect(screen.getByText("Room Service")).toBeTruthy());
+    fireEvent.click(screen.getByText("Room Service"));
+    await waitFor(() => expect(screen.getByText(/Enter 4-Digit Room PIN/i)).toBeTruthy());
+    expect(screen.getByRole("button", { name: /Request complimentary amenities without PIN/i })).toBeTruthy();
+  });
+
+  it("8. Prevents duplicate amenity submissions on rapid multi-click while keeping sibling amenity buttons unlocked", async () => {
+    let resolvePost!: (res: Response) => void;
+    let postCount = 0;
+
+    const HOTEL_AMENITY_ONLY = {
+      ...HOTEL_MENU_DATA,
+      hotel: {
+        otpRequired: false,
+        floors: [{ id: 1, name: "Floor 2", floorNumber: 2 }],
+        rooms: [
+          {
+            id: 201,
+            floorId: 1,
+            roomNumber: "201",
+            roomType: "Suite",
+            isOccupied: true,
+            roomPhoneLock: false,
+          },
+        ],
+        complimentaryAmenities: [
+          {
+            id: 11,
+            name: "Extra Water Bottles",
+            description: "2 packaged bottles",
+            imageUrl: null,
+            maxQuantity: 3,
+            displayOrder: 1,
+          },
+          {
+            id: 12,
+            name: "Fresh Towels",
+            description: "Bath towels",
+            imageUrl: null,
+            maxQuantity: 2,
+            displayOrder: 2,
+          },
+        ],
+      },
+    };
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/hotel/amenity-requests") && (!init?.method || init.method === "GET")) {
+        return Promise.resolve(makeJsonResponse({ requests: [] }));
+      }
+      if (url.includes("/hotel/amenity-requests") && init?.method === "POST") {
+        postCount += 1;
+        return new Promise<Response>((resolve) => {
+          resolvePost = resolve;
+        });
+      }
+      if (url.includes("/api/menu/grand-horizon")) {
+        return Promise.resolve(makeJsonResponse(HOTEL_AMENITY_ONLY));
+      }
+      return Promise.resolve(makeJsonResponse({}));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { hook } = memoryLocation({ path: "/menu/grand-horizon", record: true });
+    render(
+      <WouterRouter hook={hook}>
+        <AppRouter />
+      </WouterRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText(/Complimentary Amenities \(₹0\)/i)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /Complimentary Amenities \(₹0\)/i }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Room 201/i })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: /^Room 201/i }));
+    fireEvent.change(screen.getByPlaceholderText("10-digit mobile number"), {
+      target: { value: "9876543210" },
+    });
+
+    const card11 = screen.getByTestId("amenity-card-11");
+    const card12 = screen.getByTestId("amenity-card-12");
+    const submit11 = within(card11).getByRole("button", { name: /Request Service/i }) as HTMLButtonElement;
+    const submit12 = within(card12).getByRole("button", { name: /Request Service/i }) as HTMLButtonElement;
+
+    // Rapid 3 clicks
+    fireEvent.click(submit11);
+    fireEvent.click(submit11);
+    fireEvent.click(submit11);
+
+    expect(postCount).toBe(1);
+    await waitFor(() => expect(submit11.disabled).toBe(true));
+    expect(submit11.textContent).toContain("Submitting");
+    expect(submit12.disabled).toBe(false);
+
+    resolvePost(
+      makeJsonResponse(
+        {
+          id: 801,
+          roomId: 201,
+          roomNumber: "201",
+          floorName: "Floor 2",
+          amenityId: 11,
+          amenityName: "Extra Water Bottles",
+          quantity: 1,
+          status: "pending",
+          notes: null,
+          isComplimentary: true,
+          chargeAmount: 0,
+          requestedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        true,
+        201,
+      ),
+    );
+
+    await waitFor(() => expect(submit11.disabled).toBe(false));
+    expect(screen.getByText(/Requested 1× Extra Water Bottles/i)).toBeTruthy();
   });
 });

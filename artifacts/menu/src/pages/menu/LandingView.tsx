@@ -11,6 +11,8 @@ import {
   ShieldCheck,
   Building2,
   Loader2,
+  KeyRound,
+  Gift,
 } from "lucide-react";
 import { resolveImageUrl } from "@/lib/image";
 import { SidebarMenuButton } from "@/components/navigation/CustomerSidebar";
@@ -67,11 +69,23 @@ interface Props {
   otpConfirming?: boolean;
   otpError?: string;
   roomAccessError?: string;
+  roomPinPrompted?: boolean;
+  roomPinVerified?: boolean;
+  roomPinResetPending?: boolean;
+  roomPinInput?: string;
+  onRoomPinInputChange?: (pin: string) => void;
+  roomPinVerifying?: boolean;
+  roomPinError?: string;
+  roomPinForgotSubmitting?: boolean;
+  roomPinForgotNotice?: string;
+  onVerifyRoomPin?: () => Promise<void> | void;
+  onForgotRoomPin?: () => Promise<void> | void;
   onRequestHotelOtp?: (phone: string) => Promise<void> | void;
   onConfirmHotelOtp?: (otp: string) => Promise<void> | void;
   onResetHotelOtp?: () => void;
   onClearRoomAccessError?: () => void;
   onContinue: () => void;
+  onOpenAmenities?: () => void;
   canContinue?: boolean;
   checkingAvailability?: boolean;
   qrError?: string;
@@ -109,11 +123,23 @@ export function LandingView({
   otpConfirming = false,
   otpError = "",
   roomAccessError = "",
+  roomPinPrompted = false,
+  roomPinVerified = false,
+  roomPinResetPending = false,
+  roomPinInput = "",
+  onRoomPinInputChange,
+  roomPinVerifying = false,
+  roomPinError = "",
+  roomPinForgotSubmitting = false,
+  roomPinForgotNotice = "",
+  onVerifyRoomPin,
+  onForgotRoomPin,
   onRequestHotelOtp,
   onConfirmHotelOtp,
   onResetHotelOtp,
   onClearRoomAccessError,
   onContinue,
+  onOpenAmenities,
   canContinue,
   checkingAvailability = false,
   qrError = "",
@@ -390,6 +416,53 @@ export function LandingView({
               </button>
             )}
           </div>
+
+          {isHotel && onOpenAmenities && (
+            <button
+              type="button"
+              onClick={onOpenAmenities}
+              style={{
+                width: "100%",
+                marginBottom: "18px",
+                padding: "11px 14px",
+                borderRadius: "12px",
+                border: "1.5px solid #bbf7d0",
+                backgroundColor: "#f0fdf4",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "10px",
+                cursor: "pointer",
+                textAlign: "left",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "10px", minWidth: 0 }}>
+                <div
+                  style={{
+                    width: "34px",
+                    height: "34px",
+                    borderRadius: "10px",
+                    backgroundColor: "#dcfce7",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
+                >
+                  <Gift style={{ width: "16px", height: "16px", color: "#15803d" }} />
+                </div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: "13px", fontWeight: 700, color: "#14532d" }}>
+                    Complimentary Amenities (₹0)
+                  </div>
+                  <div style={{ fontSize: "11px", color: "#166534", marginTop: "1px" }}>
+                    Water, towels &amp; room supplies · No Room PIN required
+                  </div>
+                </div>
+              </div>
+              <ArrowRight style={{ width: "15px", height: "15px", color: "#15803d", flexShrink: 0 }} />
+            </button>
+          )}
 
           {/* ── Hotel Room Service: Floor + Room + OTP Verification ─ */}
           {isHotel && orderType === "room_service" && (
@@ -749,6 +822,184 @@ export function LandingView({
                       )}
                     </div>
                   )}
+
+                  {/* ── Room PIN Verification (only when room stay requires Room PIN) ── */}
+                  {selectedRoomObj?.isOccupied &&
+                    (selectedRoomObj.pinRequired ||
+                      roomPinPrompted ||
+                      roomPinVerified ||
+                      roomPinResetPending ||
+                      Boolean(roomPinForgotNotice)) && (
+                      <div
+                        style={{
+                          borderRadius: "12px",
+                          border: `1px solid ${
+                            roomPinVerified && !roomPinResetPending
+                              ? "#bbf7d0"
+                              : roomPinResetPending ||
+                                  selectedRoomObj.pinStatus === "reset_requested" ||
+                                  selectedRoomObj.pinStatus === "reset_link_sent" ||
+                                  selectedRoomObj.pinStatus === "reset_pending"
+                                ? "#fde68a"
+                                : C.orangeBdr
+                          }`,
+                          backgroundColor:
+                            roomPinVerified && !roomPinResetPending
+                              ? "#f0fdf4"
+                              : roomPinResetPending ||
+                                  selectedRoomObj.pinStatus === "reset_requested" ||
+                                  selectedRoomObj.pinStatus === "reset_link_sent" ||
+                                  selectedRoomObj.pinStatus === "reset_pending"
+                                ? "#fffbeb"
+                                : "#fff7ed",
+                          padding: "12px",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: "8px",
+                        }}
+                      >
+                        {roomPinResetPending ||
+                        selectedRoomObj.pinStatus === "reset_requested" ||
+                        selectedRoomObj.pinStatus === "reset_link_sent" ||
+                        selectedRoomObj.pinStatus === "reset_pending" ? (
+                          <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
+                            <KeyRound style={{ width: "16px", height: "16px", color: "#b45309", flexShrink: 0, marginTop: "2px" }} />
+                            <div style={{ fontSize: "12px", color: "#92400e", lineHeight: 1.45 }}>
+                              <div style={{ fontWeight: 700, marginBottom: "2px" }}>Room PIN Reset Pending</div>
+                              <div>
+                                {roomPinForgotNotice ||
+                                  "Your Room PIN reset request has been submitted. Please ask the hotel to send you a secure reset link through Bitebend Messaging."}
+                              </div>
+                            </div>
+                          </div>
+                        ) : selectedRoomObj.pinStatus === "revoked" ? (
+                          <div style={{ display: "flex", alignItems: "flex-start", gap: "8px" }}>
+                            <Lock style={{ width: "16px", height: "16px", color: "#dc2626", flexShrink: 0, marginTop: "2px" }} />
+                            <div style={{ fontSize: "12px", color: "#991b1b", lineHeight: 1.45 }}>
+                              <div style={{ fontWeight: 700, marginBottom: "2px" }}>Room PIN Revoked</div>
+                              <div>Your Room PIN was revoked by hotel staff. Please contact reception for assistance.</div>
+                            </div>
+                          </div>
+                        ) : roomPinVerified ? (
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                              <ShieldCheck style={{ width: "16px", height: "16px", color: C.green, flexShrink: 0 }} />
+                              <span style={{ fontSize: "12px", fontWeight: 700, color: "#15803d" }}>
+                                Room PIN verified · Room {selectedRoomObj.roomNumber}
+                              </span>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px", fontWeight: 700, color: C.ink }}>
+                                <KeyRound style={{ width: "14px", height: "14px", color: C.orange }} />
+                                Enter 4-Digit Room PIN *
+                              </span>
+                              <button
+                                type="button"
+                                disabled={roomPinForgotSubmitting}
+                                onClick={() => void onForgotRoomPin?.()}
+                                style={{
+                                  fontSize: "11px",
+                                  fontWeight: 700,
+                                  color: C.orange,
+                                  background: "none",
+                                  border: "none",
+                                  padding: 0,
+                                  cursor: roomPinForgotSubmitting ? "not-allowed" : "pointer",
+                                  textDecoration: "underline",
+                                }}
+                              >
+                                {roomPinForgotSubmitting ? "Submitting…" : "Forgot PIN?"}
+                              </button>
+                            </div>
+                            <p style={{ fontSize: "11px", color: "#7c2d12", margin: 0, lineHeight: 1.45 }}>
+                              Verify the 4-digit Room PIN you activated in Bitebend Messaging for Room {selectedRoomObj.roomNumber}.
+                            </p>
+                            <div style={{ display: "flex", gap: "8px" }}>
+                              <input
+                                type="password"
+                                inputMode="numeric"
+                                autoComplete="one-time-code"
+                                maxLength={4}
+                                placeholder="••••"
+                                value={roomPinInput}
+                                onChange={(e) => {
+                                  const v = e.target.value.replace(/\D/g, "").slice(0, 4);
+                                  onRoomPinInputChange?.(v);
+                                  onClearRoomAccessError?.();
+                                }}
+                                style={{
+                                  flex: 1,
+                                  height: "40px",
+                                  padding: "0 12px",
+                                  borderRadius: "10px",
+                                  border: "1.5px solid #d1c9bf",
+                                  backgroundColor: "#fff",
+                                  fontSize: "16px",
+                                  fontWeight: 700,
+                                  letterSpacing: "0.28em",
+                                  textAlign: "center",
+                                  color: C.ink,
+                                  outline: "none",
+                                  boxSizing: "border-box",
+                                }}
+                              />
+                              <button
+                                type="button"
+                                disabled={roomPinVerifying || roomPinInput.length !== 4}
+                                onClick={() => void onVerifyRoomPin?.()}
+                                style={{
+                                  height: "40px",
+                                  padding: "0 14px",
+                                  borderRadius: "10px",
+                                  border: "none",
+                                  backgroundColor: roomPinInput.length === 4 ? C.orange : "#d1c9bf",
+                                  color: "#fff",
+                                  fontSize: "12px",
+                                  fontWeight: 700,
+                                  cursor: roomPinInput.length === 4 && !roomPinVerifying ? "pointer" : "not-allowed",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: "6px",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {roomPinVerifying && <Loader2 style={{ width: "13px", height: "13px" }} />}
+                                Verify Room PIN
+                              </button>
+                            </div>
+                            {roomPinError && (
+                              <p role="alert" style={{ fontSize: "11px", color: "#dc2626", margin: 0, fontWeight: 600 }}>
+                                {roomPinError}
+                              </p>
+                            )}
+                          </>
+                        )}
+                        {onOpenAmenities && (
+                          <div style={{ paddingTop: "6px", borderTop: "1px dashed #fed7aa" }}>
+                            <button
+                              type="button"
+                              onClick={onOpenAmenities}
+                              style={{
+                                fontSize: "11px",
+                                fontWeight: 700,
+                                color: "#15803d",
+                                background: "none",
+                                border: "none",
+                                padding: 0,
+                                cursor: "pointer",
+                                textDecoration: "underline",
+                                textAlign: "left",
+                              }}
+                            >
+                              Request complimentary amenities without PIN →
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                   {roomAccessError && (
                     <div

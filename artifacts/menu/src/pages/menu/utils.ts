@@ -148,6 +148,18 @@ export function clearHotelPhoneToken(restaurantId: number): void {
   ssRemove(`bb_hotel_phone_token_${restaurantId}`);
 }
 
+export function getHotelStayPinToken(restaurantId: number): string {
+  return ssGet(`bb_hotel_stay_pin_token_${restaurantId}`);
+}
+
+export function saveHotelStayPinToken(restaurantId: number, token: string): void {
+  ssSet(`bb_hotel_stay_pin_token_${restaurantId}`, token);
+}
+
+export function clearHotelStayPinToken(restaurantId: number): void {
+  ssRemove(`bb_hotel_stay_pin_token_${restaurantId}`);
+}
+
 // ── UPI Text Sanitizer ────────────────────────────────────────────────────────
 // Different UPI apps parse reserved characters differently. For example, Paytm
 // fails on # (even percent-encoded), and other apps can choke on ? & = % ; : / \.
