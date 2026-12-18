@@ -2128,19 +2128,21 @@ export default function HotelManagement() {
           }
         }}
       >
-        <DialogContent className="sm:max-w-[520px]">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <KeyRound className="w-5 h-5 text-emerald-600" />
-              Room PIN Activation Invite — Room {inviteShareModal?.roomNumber}
+        <DialogContent className="w-[calc(100vw-1.5rem)] max-w-[520px] max-h-[90dvh] overflow-y-auto overflow-x-hidden p-4 sm:p-6">
+          <DialogHeader className="min-w-0 pr-6 text-left">
+            <DialogTitle className="flex items-start sm:items-center gap-2 text-base sm:text-lg leading-snug break-words">
+              <KeyRound className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+              <span className="min-w-0 break-words">
+                Room PIN Activation Invite — Room {inviteShareModal?.roomNumber}
+              </span>
             </DialogTitle>
           </DialogHeader>
 
           {inviteShareModal && (
-            <div className="space-y-4 text-xs">
+            <div className="min-w-0 w-full space-y-4 text-xs">
               <div
                 className={cn(
-                  "rounded-xl border p-3.5 flex items-start gap-2.5",
+                  "min-w-0 w-full rounded-xl border p-3.5 flex items-start gap-2.5",
                   inviteShareModal.deliveredViaBridge
                     ? "bg-emerald-50 border-emerald-200 text-emerald-900"
                     : "bg-amber-50 border-amber-200 text-amber-900",
@@ -2151,13 +2153,13 @@ export default function HotelManagement() {
                 ) : (
                   <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                 )}
-                <div className="space-y-1">
-                  <p className="font-bold">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="font-bold leading-snug break-words">
                     {inviteShareModal.deliveredViaBridge
                       ? "Delivered automatically via connected WhatsApp Bridge"
                       : "Prepared for manual WhatsApp share — NOT automatically delivered"}
                   </p>
-                  <p className="opacity-90 leading-relaxed">
+                  <p className="opacity-90 leading-relaxed break-words [overflow-wrap:anywhere]">
                     {inviteShareModal.deliveredViaBridge
                       ? `Sent to ${inviteShareModal.maskedPhone}. You can also copy or re-share the link below if needed.`
                       : `WhatsApp Bridge is not active for auto-send. Click "Open WhatsApp Share" below or copy the message to send to ${inviteShareModal.maskedPhone}.`}
@@ -2165,24 +2167,35 @@ export default function HotelManagement() {
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <Label className="text-xs">Activation Link (Single-Use · No PIN Inside)</Label>
-                  <span className="text-[11px] text-muted-foreground">
+              <div className="min-w-0 w-full space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <Label className="text-xs leading-snug">Activation Link (Single-Use · No PIN Inside)</Label>
+                  <span className="text-[11px] text-muted-foreground shrink-0">
                     Expires {formatDateTime(inviteShareModal.expiresAt)}
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
-                  <code className="flex-1 bg-muted px-3 py-2 rounded-lg border border-border font-mono truncate">
+                <div className="flex items-start gap-2 min-w-0 w-full">
+                  <code
+                    data-testid="invite-activation-url"
+                    className="min-w-0 flex-1 block bg-muted px-3 py-2 rounded-lg border border-border font-mono text-[11px] sm:text-xs leading-relaxed whitespace-normal break-all [overflow-wrap:anywhere]"
+                  >
                     {inviteShareModal.inviteUrl}
                   </code>
                   <Button
                     size="sm"
                     variant="outline"
+                    type="button"
+                    aria-label="Copy activation link"
+                    className="shrink-0 h-9 w-9 p-0"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(inviteShareModal.inviteUrl);
-                      setCopiedInviteField("url");
-                      setTimeout(() => setCopiedInviteField(null), 2000);
+                      try {
+                        await navigator.clipboard.writeText(inviteShareModal.inviteUrl);
+                        setCopiedInviteField("url");
+                        toast.success("Activation link copied");
+                        setTimeout(() => setCopiedInviteField(null), 2000);
+                      } catch {
+                        toast.error("Could not copy activation link");
+                      }
                     }}
                   >
                     {copiedInviteField === "url" ? (
@@ -2194,34 +2207,43 @@ export default function HotelManagement() {
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
+              <div className="min-w-0 w-full space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <Label className="text-xs">WhatsApp Message Preview</Label>
                   <Button
                     size="sm"
                     variant="ghost"
-                    className="h-6 px-2 text-[11px]"
+                    type="button"
+                    className="h-7 px-2 text-[11px] shrink-0"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(inviteShareModal.whatsappMessage);
-                      setCopiedInviteField("msg");
-                      setTimeout(() => setCopiedInviteField(null), 2000);
+                      try {
+                        await navigator.clipboard.writeText(inviteShareModal.whatsappMessage);
+                        setCopiedInviteField("msg");
+                        toast.success("WhatsApp message copied");
+                        setTimeout(() => setCopiedInviteField(null), 2000);
+                      } catch {
+                        toast.error("Could not copy WhatsApp message");
+                      }
                     }}
                   >
                     {copiedInviteField === "msg" ? "Copied Message" : "Copy Message"}
                   </Button>
                 </div>
-                <pre className="whitespace-pre-wrap rounded-xl border border-border bg-muted/40 p-3 font-sans text-xs text-foreground leading-relaxed">
+                <pre
+                  data-testid="invite-whatsapp-message"
+                  className="w-full max-w-full overflow-x-hidden whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border border-border bg-muted/40 p-3 font-sans text-xs text-foreground leading-relaxed"
+                >
                   {inviteShareModal.whatsappMessage}
                 </pre>
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-[11px] text-muted-foreground leading-relaxed break-words">
                   Security note: Hotel staff never choose or see the guest&apos;s PIN. The guest sets their own 4-digit PIN inside Bitebend Messaging.
                 </p>
               </div>
             </div>
           )}
 
-          <DialogFooter className="gap-2 flex-wrap">
-            <Button variant="outline" onClick={() => setInviteShareModal(null)}>
+          <DialogFooter className="gap-2 flex-wrap sm:flex-row sm:justify-end">
+            <Button variant="outline" className="w-full sm:w-auto" onClick={() => setInviteShareModal(null)}>
               Close
             </Button>
             {inviteShareModal && (
@@ -2229,10 +2251,10 @@ export default function HotelManagement() {
                 href={inviteShareModal.whatsappShareUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-semibold"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 text-xs font-semibold"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-                Open WhatsApp Share
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span>Open WhatsApp Share</span>
               </a>
             )}
           </DialogFooter>

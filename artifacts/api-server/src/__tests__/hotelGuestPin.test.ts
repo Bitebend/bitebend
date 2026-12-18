@@ -80,7 +80,7 @@ vi.mock("../lib/whatsapp", () => ({
 }));
 
 import app from "../app";
-import { sha256Hex } from "../lib/hotelGuestPinCrypto";
+import { resolveChatPublicBaseUrl, sha256Hex } from "../lib/hotelGuestPinCrypto";
 
 const GUEST_ACCT_1 = "11111111-1111-4111-8111-111111111111";
 const GUEST_ACCT_2 = "22222222-2222-4222-8222-222222222222";
@@ -835,5 +835,99 @@ describe("Hotel Guest Room PIN, WhatsApp Activation Invite, Messaging Reset & Ac
     });
     expect(verifyRevoked.status).toBe(403);
     expect(verifyRevoked.body.code).toBe("ROOM_PIN_REVOKED");
+  });
+
+  it("resolves production Messaging base URL to https://chat.bitebend.in even behind container proxies/APPLET_ID, formats clickable WhatsApp paragraph URLs, and keeps local/preview overrides working", async () => {
+    const savedEnv = {
+      CHAT_APP_URL: process.env["CHAT_APP_URL"],
+      CHAT_PUBLIC_URL: process.env["CHAT_PUBLIC_URL"],
+      VITE_CHAT_URL: process.env["VITE_CHAT_URL"],
+      CHAT_APP_ORIGIN: process.env["CHAT_APP_ORIGIN"],
+      NODE_ENV: process.env["NODE_ENV"],
+      APPLET_ID: process.env["APPLET_ID"],
+      VITEST: process.env["VITEST"],
+      SITE_URL: process.env["SITE_URL"],
+      REPLIT_DEV_DOMAIN: process.env["REPLIT_DEV_DOMAIN"],
+    };
+
+    try {
+      // 1. Production host header overrides accidental localhost env vars
+      process.env["CHAT_APP_URL"] = "http://localhost:5174";
+      process.env["VITE_CHAT_URL"] = "http://127.0.0.1:5174";
+      delete process.env["CHAT_PUBLIC_URL"];
+      delete process.env["CHAT_APP_ORIGIN"];
+      process.env["APPLET_ID"] = "applet-container-id";
+      expect(
+        resolveChatPublicBaseUrl({ headers: { "x-forwarded-host": "portal.bitebend.in" } } as any),
+      ).toBe("https://chat.bitebend.in");
+
+      // 2. Proxy host localhost:3000 with SITE_URL pointing to bitebend.in also resolves to production Messaging URL
+      process.env["SITE_URL"] = "https://www.bitebend.in";
+      expect(
+        resolveChatPublicBaseUrl({ headers: { host: "localhost:3000" } } as any),
+      ).toBe("https://chat.bitebend.in");
+      delete process.env["SITE_URL"];
+
+      // 3. NODE_ENV=production without VITEST & without localhost-override defaults to https://chat.bitebend.in even with APPLET_ID set
+      delete process.env["CHAT_APP_URL"];
+      delete process.env["VITE_CHAT_URL"];
+      delete process.env["VITEST"];
+      process.env["NODE_ENV"] = "production";
+      expect(resolveChatPublicBaseUrl({ headers: { host: "localhost:3000" } } as any)).toBe(
+        "https://chat.bitebend.in",
+      );
+
+      // 4. Local development with localhost request and no override keeps http://localhost:5174
+      process.env["NODE_ENV"] = "development";
+      delete process.env["REPLIT_DEV_DOMAIN"];
+      expect(resolveChatPublicBaseUrl({ headers: { host: "localhost:3000" } } as any)).toBe(
+        "http://localhost:5174",
+      );
+
+      // 5. Preview environment uses explicit preview override if configured, avoiding localhost:5174
+      process.env["CHAT_APP_URL"] = "https://chat-preview.run.app/";
+      expect(
+        resolveChatPublicBaseUrl({ headers: { host: "ais-dev-demo.run.app" } } as any),
+      ).toBe("https://chat-preview.run.app");
+
+      // 6. Real invitation endpoint on bitebend.in request headers produces blank-line-separated standalone HTTPS URL for WhatsApp clickability
+      process.env["CHAT_APP_URL"] = "http://localhost:5174";
+      process.env["CHAT_PUBLIC_URL"] = "http://localhost:5174";
+      process.env["VITEST"] = savedEnv.VITEST ?? "true";
+      const checkIn3 = await reqJson(
+        baseUrl,
+        "POST",
+        "/api/owner/hotel/stays/check-in",
+        { roomId: room102Id, customerPhone: "9811112233", guestName: "Mehek" },
+        hotelOwnerAuth,
+      );
+      expect(checkIn3.status).toBe(201);
+
+      const prodInviteRes = await reqJson(
+        baseUrl,
+        "POST",
+        `/api/owner/hotel/stays/${checkIn3.body.id}/pin/activation-invite`,
+        {},
+        {
+          ...hotelOwnerAuth,
+          "x-forwarded-host": "portal.bitebend.in",
+          origin: "https://portal.bitebend.in",
+        },
+      );
+      expect(prodInviteRes.status).toBe(200);
+      expect(prodInviteRes.body.inviteUrl).toMatch(/^https:\/\/chat\.bitebend\.in\/hotel-invite\?token=[A-Za-z0-9_-]+$/);
+      expect(prodInviteRes.body.whatsappMessage).toContain(
+        `\n\n${prodInviteRes.body.inviteUrl}\n\n`,
+      );
+      expect(prodInviteRes.body.whatsappMessage).not.toContain("localhost");
+      expect(prodInviteRes.body.whatsappShareUrl).toContain(
+        encodeURIComponent(prodInviteRes.body.inviteUrl),
+      );
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

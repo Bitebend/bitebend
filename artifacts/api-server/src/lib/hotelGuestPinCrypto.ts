@@ -252,20 +252,171 @@ export function clearHotelStayPinProofCookie(res: Response): void {
   res.clearCookie(HOTEL_STAY_PIN_COOKIE, { path: "/" });
 }
 
-export function resolveChatPublicBaseUrl(req?: Request): string {
-  const configured =
-    process.env["CHAT_APP_URL"]?.trim() ||
-    process.env["VITE_CHAT_URL"]?.trim();
-  if (configured) return configured.replace(/\/$/, "");
+const PRODUCTION_CHAT_PUBLIC_URL = "https://chat.bitebend.in";
+const LOCAL_CHAT_PUBLIC_URL = "http://localhost:5174";
+const DEV_CHAT_PORTS = new Set(["5173", "5174", "5175", "3000", "3001", "3002", "4173", "4174", "4175"]);
 
-  const hostHeader = String(req?.headers["x-forwarded-host"] ?? req?.headers.host ?? "").toLowerCase();
-  if (hostHeader.includes("bitebend.in")) {
-    return "https://chat.bitebend.in";
+function normalizeHttpBaseUrl(raw?: string | null): string | null {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return null;
   }
-  if (process.env["NODE_ENV"] === "production" && !process.env["APPLET_ID"]) {
-    return "https://chat.bitebend.in";
+}
+
+function isLocalhostHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return (
+    h === "localhost" ||
+    h === "127.0.0.1" ||
+    h === "::1" ||
+    h === "0.0.0.0" ||
+    h.endsWith(".localhost")
+  );
+}
+
+function isPrivateIpHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) return true;
+  if (h.startsWith("172.")) {
+    const octet = Number(h.split(".")[1]);
+    if (Number.isInteger(octet) && octet >= 16 && octet <= 31) return true;
   }
-  return "http://localhost:5174";
+  return false;
+}
+
+function isPreviewHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return (
+    h.endsWith(".replit.dev") ||
+    h.endsWith(".repl.co") ||
+    h.startsWith("ais-dev-") ||
+    h.startsWith("ais-pre-") ||
+    h.endsWith(".run.app")
+  );
+}
+
+function isDisallowedProdUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:") return true;
+    if (isLocalhostHostname(parsed.hostname) || isPrivateIpHostname(parsed.hostname)) return true;
+    if (DEV_CHAT_PORTS.has(parsed.port)) return true;
+    if (isPreviewHostname(parsed.hostname)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function extractHostnamesFromHeaderValue(raw: string | string[] | undefined): string[] {
+  const hosts: string[] = [];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val || typeof val !== "string") return hosts;
+  for (const part of val.split(",")) {
+    const p = part.trim().toLowerCase();
+    if (!p) continue;
+    try {
+      if (p.startsWith("http://") || p.startsWith("https://")) {
+        hosts.push(new URL(p).hostname.toLowerCase());
+      } else {
+        hosts.push(p.replace(/:\d+$/, ""));
+      }
+    } catch {
+      hosts.push(p.replace(/:\d+$/, ""));
+    }
+  }
+  return hosts;
+}
+
+function extractEnvPublicHosts(): string[] {
+  const hosts: string[] = [];
+  for (const key of ["SITE_URL", "MENU_URL", "PUBLIC_URL", "APP_URL"]) {
+    const url = normalizeHttpBaseUrl(process.env[key]);
+    if (url) {
+      hosts.push(new URL(url).hostname.toLowerCase());
+    }
+  }
+  return hosts;
+}
+
+export function resolveChatPublicBaseUrl(req?: Request): string {
+  const chatOriginFirst = (process.env["CHAT_APP_ORIGIN"] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .find(Boolean);
+
+  const configuredCandidates = [
+    process.env["CHAT_APP_URL"],
+    process.env["CHAT_PUBLIC_URL"],
+    process.env["VITE_CHAT_URL"],
+    chatOriginFirst,
+  ]
+    .map((c) => normalizeHttpBaseUrl(c))
+    .filter((c): c is string => Boolean(c));
+
+  const configured = configuredCandidates[0] ?? null;
+
+  const forwardedAndOriginHosts = [
+    ...extractHostnamesFromHeaderValue(req?.headers["x-forwarded-host"]),
+    ...extractHostnamesFromHeaderValue(req?.headers.origin),
+    ...extractHostnamesFromHeaderValue(req?.headers.referer),
+  ];
+  const directHosts = extractHostnamesFromHeaderValue(req?.headers.host);
+  const envHosts = extractEnvPublicHosts();
+  const reqHosts = [...forwardedAndOriginHosts, ...directHosts];
+  const allHosts = [...reqHosts, ...envHosts];
+
+  const isBitebendDomain = allHosts.some(
+    (h) => h === "bitebend.in" || h.endsWith(".bitebend.in"),
+  );
+
+  const hasExplicitNonLocalOrigin = forwardedAndOriginHosts.some(
+    (h) => !isLocalhostHostname(h) && !isPrivateIpHostname(h),
+  );
+  const isLocalReqHost =
+    !hasExplicitNonLocalOrigin &&
+    directHosts.length > 0 &&
+    directHosts.every((h) => isLocalhostHostname(h) || isPrivateIpHostname(h));
+
+  const isPreviewEnv =
+    reqHosts.some((h) => isPreviewHostname(h)) ||
+    (!isLocalReqHost &&
+      (Boolean(process.env["REPLIT_DEV_DOMAIN"]?.trim()) ||
+        envHosts.some((h) => isPreviewHostname(h))));
+
+  const isVitest = Boolean(process.env["VITEST"]);
+  const isProdNode = process.env["NODE_ENV"] === "production" && !isVitest;
+
+  // Production domain or non-preview/non-local production runtime:
+  // strictly return https://chat.bitebend.in (or an explicit valid https non-local/non-preview URL).
+  if (isBitebendDomain || (isProdNode && !isPreviewEnv && (!isLocalReqHost || !configured))) {
+    const safeProdConfigured = configuredCandidates.find((u) => !isDisallowedProdUrl(u));
+    return safeProdConfigured ?? PRODUCTION_CHAT_PUBLIC_URL;
+  }
+
+  // Preview environments (AI Studio / Replit / Cloud Run preview):
+  // honor a non-local preview override if provided, otherwise fall back to https://chat.bitebend.in.
+  if (isPreviewEnv) {
+    const nonLocalConfigured = configuredCandidates.find((u) => {
+      try {
+        const hostname = new URL(u).hostname;
+        return !isLocalhostHostname(hostname) && !isPrivateIpHostname(hostname);
+      } catch {
+        return false;
+      }
+    });
+    return nonLocalConfigured ?? PRODUCTION_CHAT_PUBLIC_URL;
+  }
+
+  // Local development or test runner:
+  return configured ?? LOCAL_CHAT_PUBLIC_URL;
 }
 
 export function buildWhatsAppShareUrl(phone: string, message: string): string {

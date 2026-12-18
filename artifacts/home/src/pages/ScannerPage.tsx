@@ -11,6 +11,8 @@ import {
   Loader2,
   Keyboard,
   X,
+  Copy,
+  Check,
 } from "lucide-react";
 import jsQR from "jsqr";
 import { BitebendHeader } from "@/components/navigation/BitebendHeader";
@@ -41,27 +43,81 @@ interface DetectedPayload {
 }
 
 /**
- * Resolves any QR payload into a valid navigation destination.
- * Preserves Bitebend canonical URL structure (menu.bitebend.in) while
- * allowing full absolute URLs or raw restaurant slugs.
+ * Validates and resolves any scanned/entered QR payload into a safe http/https destination URL.
+ * Preserves full Bitebend URL structure, query parameters, and hotel/restaurant route context
+ * while rejecting unsafe schemes such as javascript:, data:, vbscript:, or file:.
  */
-function resolveQrDestination(rawCode: string): string {
+function resolveSafeQrDestination(
+  rawCode: string,
+): { ok: true; url: string } | { ok: false; error: string } {
   const clean = rawCode.trim();
-  if (clean.startsWith("http://") || clean.startsWith("https://")) {
-    return clean;
+  if (!clean) {
+    return { ok: false, error: "QR code is empty." };
   }
-  // Strip leading slash if user scanned a path like /the-grand-bistro
+
+  // Reject protocol-relative URLs (//host/...) that could spoof hosts
+  if (clean.startsWith("//")) {
+    return { ok: false, error: "Unsupported QR link format." };
+  }
+
+  // Detect any explicit URI scheme
+  const schemeMatch = clean.match(/^([a-zA-Z][a-zA-Z\d+\-.]*):/);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase();
+    if (scheme !== "http" && scheme !== "https") {
+      return {
+        ok: false,
+        error: "Unsupported or unsafe QR link. Only http:// and https:// links are allowed.",
+      };
+    }
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return { ok: false, error: "Unsupported QR URL protocol." };
+      }
+      return { ok: true, url: clean };
+    } catch {
+      return { ok: false, error: "Invalid QR destination URL." };
+    }
+  }
+
+  // Relative path or restaurant/hotel slug -> canonical menu.bitebend.in URL
   const normalized = clean.replace(/^\/+/, "");
-  return `https://menu.bitebend.in/${normalized}`;
+  if (!normalized || /[\s<>"'`]/.test(normalized)) {
+    return { ok: false, error: "Invalid menu or room QR code." };
+  }
+  const canonicalUrl = `https://menu.bitebend.in/${normalized}`;
+  try {
+    const parsed = new URL(canonicalUrl);
+    if (parsed.protocol !== "https:") {
+      return { ok: false, error: "Invalid destination URL." };
+    }
+    return { ok: true, url: canonicalUrl };
+  } catch {
+    return { ok: false, error: "Invalid menu or room QR code." };
+  }
+}
+
+function isSafeHttpUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 export default function ScannerPage() {
   const [, navigate] = useLocation();
   const [manualCode, setManualCode] = useState("");
+  const [manualError, setManualError] = useState("");
   const [showManualInput, setShowManualInput] = useState(false);
   const [cameraState, setCameraState] = useState<CameraState>("initializing");
   const [errorMessage, setErrorMessage] = useState("");
   const [detectedResult, setDetectedResult] = useState<DetectedPayload | null>(null);
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
+  const [copyFeedbackMessage, setCopyFeedbackMessage] = useState("");
+  const [openErrorMessage, setOpenErrorMessage] = useState("");
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -87,13 +143,25 @@ export default function ScannerPage() {
     }
   }, []);
 
-  // Handle successful QR detection
+  // Handle successful QR detection (remains on scan result screen; never auto-redirects)
   const handleQrDetected = useCallback(
     (raw: string) => {
+      const resolved = resolveSafeQrDestination(raw);
       isScanningPausedRef.current = true;
       if (animFrameRef.current !== null) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
+      }
+
+      if (!resolved.ok) {
+        setErrorMessage(resolved.error);
+        setDetectedResult(null);
+        setCopyStatus("idle");
+        setCopyFeedbackMessage("");
+        setOpenErrorMessage("");
+        setCameraState("error");
+        stopCameraTracks();
+        return;
       }
 
       // Haptic feedback if supported by device
@@ -105,8 +173,11 @@ export default function ScannerPage() {
         }
       }
 
-      const destUrl = resolveQrDestination(raw);
-      setDetectedResult({ raw, url: destUrl });
+      setErrorMessage("");
+      setCopyStatus("idle");
+      setCopyFeedbackMessage("");
+      setOpenErrorMessage("");
+      setDetectedResult({ raw, url: resolved.url });
       setCameraState("detected");
 
       // Stop camera hardware after capture
@@ -265,23 +336,63 @@ export default function ScannerPage() {
     };
   }, [startCamera, stopCameraTracks]);
 
-  // Launch manual code or direct input
+  // Validate manual code or direct QR URL and open the scan result screen
   const handleLaunchCode = (code: string) => {
     const clean = code.trim();
     if (!clean) return;
-    const dest = resolveQrDestination(clean);
-    stopCameraTracks();
-    window.location.href = dest;
+    const resolved = resolveSafeQrDestination(clean);
+    if (!resolved.ok) {
+      setManualError(resolved.error);
+      return;
+    }
+    setManualError("");
+    setShowManualInput(false);
+    handleQrDetected(clean);
   };
 
   const handleOpenDetected = () => {
     if (!detectedResult) return;
+    if (!isSafeHttpUrl(detectedResult.url)) {
+      setOpenErrorMessage("Cannot open unsafe or invalid destination URL.");
+      return;
+    }
+    setOpenErrorMessage("");
     stopCameraTracks();
-    window.location.href = detectedResult.url;
+    window.location.assign(detectedResult.url);
+  };
+
+  const handleCopyDetected = async () => {
+    if (!detectedResult) return;
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(detectedResult.url);
+      } else {
+        const textArea = document.createElement("textarea");
+        textArea.value = detectedResult.url;
+        textArea.setAttribute("readonly", "");
+        textArea.style.position = "fixed";
+        textArea.style.opacity = "0";
+        document.body.appendChild(textArea);
+        textArea.select();
+        const copied = document.execCommand("copy");
+        document.body.removeChild(textArea);
+        if (!copied) {
+          throw new Error("Clipboard copy failed");
+        }
+      }
+      setCopyStatus("copied");
+      setCopyFeedbackMessage("Link copied successfully");
+    } catch {
+      setCopyStatus("error");
+      setCopyFeedbackMessage("Could not copy link. Please copy the URL manually.");
+    }
   };
 
   const handleScanAgain = () => {
     setDetectedResult(null);
+    setCopyStatus("idle");
+    setCopyFeedbackMessage("");
+    setOpenErrorMessage("");
     void startCamera();
   };
 
@@ -492,6 +603,7 @@ export default function ScannerPage() {
           {/* State: QR Detected Full-Screen Overlay Card */}
           {cameraState === "detected" && detectedResult && (
             <div
+              data-testid="qr-detected-screen"
               style={{
                 position: "absolute",
                 inset: 0,
@@ -500,80 +612,206 @@ export default function ScannerPage() {
                 flexDirection: "column",
                 alignItems: "center",
                 justifyContent: "center",
-                padding: "24px",
-                gap: "18px",
-                textAlign: "center",
+                padding: "20px",
+                overflowY: "auto",
                 zIndex: 30,
               }}
             >
               <div
                 style={{
-                  width: "60px",
-                  height: "60px",
-                  borderRadius: "50%",
-                  backgroundColor: C.emeraldBg,
-                  border: "2px solid #a7f3d0",
+                  width: "100%",
+                  maxWidth: "460px",
+                  boxSizing: "border-box",
                   display: "flex",
+                  flexDirection: "column",
                   alignItems: "center",
-                  justifyContent: "center",
+                  gap: "16px",
+                  textAlign: "center",
+                  padding: "24px 20px",
+                  borderRadius: "20px",
+                  backgroundColor: "rgba(255, 255, 255, 0.05)",
+                  border: "1px solid rgba(255, 255, 255, 0.12)",
                 }}
               >
-                <CheckCircle2 style={{ width: "32px", height: "32px", color: C.emerald }} />
-              </div>
-
-              <div>
-                <div style={{ fontSize: "20px", fontWeight: 800, color: "#ffffff", letterSpacing: "-0.02em" }}>
-                  QR Code Detected!
-                </div>
                 <div
                   style={{
-                    fontSize: "13px",
-                    color: "#d1d5db",
-                    marginTop: "6px",
-                    wordBreak: "break-all",
-                    maxWidth: "340px",
-                    padding: "8px 12px",
-                    backgroundColor: "rgba(255, 255, 255, 0.08)",
-                    borderRadius: "10px",
-                    border: "1px solid rgba(255, 255, 255, 0.1)",
-                  }}
-                >
-                  {detectedResult.url.replace(/^https?:\/\//, "")}
-                </div>
-              </div>
-
-              <div style={{ display: "flex", gap: "10px", width: "100%", maxWidth: "280px", marginTop: "6px" }}>
-                <button
-                  onClick={handleOpenDetected}
-                  style={{
-                    flex: 1,
-                    height: "46px",
-                    borderRadius: "12px",
-                    backgroundColor: C.orange,
-                    color: "#ffffff",
-                    border: "none",
-                    fontSize: "15px",
-                    fontWeight: 700,
-                    cursor: "pointer",
+                    width: "56px",
+                    height: "56px",
+                    borderRadius: "50%",
+                    backgroundColor: C.emeraldBg,
+                    border: "2px solid #a7f3d0",
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "center",
-                    gap: "8px",
-                    boxShadow: "0 2px 10px rgba(234, 88, 12, 0.35)",
+                    flexShrink: 0,
                   }}
                 >
-                  <span>Open Menu</span>
-                  <ExternalLink style={{ width: "16px", height: "16px" }} />
-                </button>
+                  <CheckCircle2 style={{ width: "30px", height: "30px", color: C.emerald }} />
+                </div>
+
+                <div style={{ width: "100%", minWidth: 0 }}>
+                  <div style={{ fontSize: "20px", fontWeight: 800, color: "#ffffff", letterSpacing: "-0.02em" }}>
+                    QR Code Detected!
+                  </div>
+                  <div
+                    style={{
+                      fontSize: "12px",
+                      color: "#9ca3af",
+                      marginTop: "6px",
+                      marginBottom: "8px",
+                    }}
+                  >
+                    Destination URL
+                  </div>
+                  <div
+                    data-testid="qr-detected-url"
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      fontSize: "13px",
+                      lineHeight: 1.5,
+                      color: "#f3f4f6",
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+                      wordBreak: "break-all",
+                      overflowWrap: "anywhere",
+                      whiteSpace: "normal",
+                      textAlign: "left",
+                      padding: "12px 14px",
+                      backgroundColor: "rgba(255, 255, 255, 0.08)",
+                      borderRadius: "12px",
+                      border: "1px solid rgba(255, 255, 255, 0.14)",
+                    }}
+                  >
+                    {detectedResult.url}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: "10px",
+                    width: "100%",
+                  }}
+                >
+                  <button
+                    type="button"
+                    data-testid="qr-open-link-btn"
+                    onClick={handleOpenDetected}
+                    style={{
+                      flex: "1 1 150px",
+                      minHeight: "46px",
+                      padding: "10px 16px",
+                      borderRadius: "12px",
+                      backgroundColor: C.orange,
+                      color: "#ffffff",
+                      border: "none",
+                      fontSize: "14px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "8px",
+                      boxShadow: "0 2px 10px rgba(234, 88, 12, 0.35)",
+                    }}
+                  >
+                    <span>Open Link</span>
+                    <ExternalLink style={{ width: "16px", height: "16px", flexShrink: 0 }} />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="qr-copy-link-btn"
+                    onClick={() => void handleCopyDetected()}
+                    style={{
+                      flex: "1 1 150px",
+                      minHeight: "46px",
+                      padding: "10px 16px",
+                      borderRadius: "12px",
+                      backgroundColor:
+                        copyStatus === "copied"
+                          ? "rgba(5, 150, 105, 0.22)"
+                          : "rgba(255, 255, 255, 0.14)",
+                      color: copyStatus === "copied" ? "#a7f3d0" : "#ffffff",
+                      border:
+                        copyStatus === "copied"
+                          ? "1px solid rgba(167, 243, 208, 0.45)"
+                          : "1px solid rgba(255, 255, 255, 0.2)",
+                      fontSize: "14px",
+                      fontWeight: 700,
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "8px",
+                    }}
+                  >
+                    {copyStatus === "copied" ? (
+                      <Check style={{ width: "16px", height: "16px", flexShrink: 0 }} />
+                    ) : (
+                      <Copy style={{ width: "16px", height: "16px", flexShrink: 0 }} />
+                    )}
+                    <span>{copyStatus === "copied" ? "Copied" : "Copy Link"}</span>
+                  </button>
+                </div>
+
+                {copyFeedbackMessage && (
+                  <div
+                    role={copyStatus === "error" ? "alert" : "status"}
+                    data-testid="qr-copy-feedback"
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      padding: "9px 12px",
+                      borderRadius: "10px",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      lineHeight: 1.4,
+                      backgroundColor:
+                        copyStatus === "copied"
+                          ? "rgba(5, 150, 105, 0.18)"
+                          : "rgba(239, 68, 68, 0.18)",
+                      color: copyStatus === "copied" ? "#a7f3d0" : "#fecaca",
+                      border:
+                        copyStatus === "copied"
+                          ? "1px solid rgba(167, 243, 208, 0.35)"
+                          : "1px solid rgba(248, 113, 113, 0.4)",
+                    }}
+                  >
+                    {copyFeedbackMessage}
+                  </div>
+                )}
+
+                {openErrorMessage && (
+                  <div
+                    role="alert"
+                    style={{
+                      width: "100%",
+                      boxSizing: "border-box",
+                      padding: "9px 12px",
+                      borderRadius: "10px",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      backgroundColor: "rgba(239, 68, 68, 0.18)",
+                      color: "#fecaca",
+                      border: "1px solid rgba(248, 113, 113, 0.4)",
+                    }}
+                  >
+                    {openErrorMessage}
+                  </div>
+                )}
+
                 <button
+                  type="button"
                   onClick={handleScanAgain}
                   style={{
-                    height: "46px",
+                    width: "100%",
+                    height: "42px",
                     padding: "0 16px",
                     borderRadius: "12px",
-                    backgroundColor: "rgba(255, 255, 255, 0.12)",
-                    color: "#ffffff",
-                    border: "1px solid rgba(255, 255, 255, 0.15)",
+                    backgroundColor: "rgba(255, 255, 255, 0.08)",
+                    color: "#e5e7eb",
+                    border: "1px solid rgba(255, 255, 255, 0.14)",
                     fontSize: "13px",
                     fontWeight: 600,
                     cursor: "pointer",
@@ -821,7 +1059,7 @@ export default function ScannerPage() {
               </div>
 
               <p style={{ margin: "0 0 16px 0", fontSize: "13px", color: C.muted, lineHeight: 1.45 }}>
-                Enter a restaurant code or slug (e.g. <code>the-grand-bistro</code>) to launch the digital menu.
+                Enter a QR URL, restaurant code, or hotel room code (e.g. <code>the-grand-bistro</code>) to preview and open the link.
               </p>
 
               <form
@@ -834,11 +1072,15 @@ export default function ScannerPage() {
                 <input
                   type="text"
                   value={manualCode}
-                  onChange={(e) => setManualCode(e.target.value)}
-                  placeholder="e.g. the-grand-bistro or table-id"
+                  onChange={(e) => {
+                    setManualCode(e.target.value);
+                    if (manualError) setManualError("");
+                  }}
+                  placeholder="e.g. https://menu.bitebend.in/... or slug"
                   autoFocus
                   style={{
                     flex: 1,
+                    minWidth: 0,
                     height: "46px",
                     borderRadius: "12px",
                     border: `1px solid ${C.border}`,
@@ -865,12 +1107,18 @@ export default function ScannerPage() {
                     display: "flex",
                     alignItems: "center",
                     gap: "6px",
+                    flexShrink: 0,
                   }}
                 >
-                  <span>Open</span>
+                  <span>Preview</span>
                   <ArrowRight style={{ width: "15px", height: "15px" }} />
                 </button>
               </form>
+              {manualError && (
+                <p role="alert" style={{ margin: "10px 0 0 0", fontSize: "12px", color: "#dc2626", fontWeight: 500 }}>
+                  {manualError}
+                </p>
+              )}
             </div>
           </div>
         )}

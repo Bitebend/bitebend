@@ -14,8 +14,9 @@ const Toaster = ({ ...props }: ToasterProps) => {
       toastOptions={{
         classNames: {
           toast:
-            "group toast group-[.toaster]:bg-background group-[.toaster]:text-foreground group-[.toaster]:border-border group-[.toaster]:shadow-lg",
-          description: "group-[.toast]:text-muted-foreground",
+            "group toast max-w-[calc(100vw-2rem)] sm:max-w-[420px] whitespace-normal break-words [overflow-wrap:anywhere] group-[.toaster]:bg-background group-[.toaster]:text-foreground group-[.toaster]:border-border group-[.toaster]:shadow-lg",
+          title: "whitespace-normal break-words [overflow-wrap:anywhere]",
+          description: "whitespace-normal break-words [overflow-wrap:anywhere] group-[.toast]:text-muted-foreground",
           actionButton:
             "group-[.toast]:bg-primary group-[.toast]:text-primary-foreground",
           cancelButton:
