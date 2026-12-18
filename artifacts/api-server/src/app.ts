@@ -8,6 +8,11 @@ import router from "./routes";
 import { logger } from "./lib/logger";
 import { createProxyMiddleware } from "http-proxy-middleware";
 import { waitForStartupReady } from "./lib/startupGate";
+import { getWhatsAppBridgeConfig } from "./lib/whatsappConfig";
+import {
+  authorizeWhatsAppProxyRequest,
+  attachVerifiedProxyHeaders,
+} from "./lib/whatsappSocketAuth";
 
 const PgSession = connectPgSimple(session);
 
@@ -146,28 +151,46 @@ app.use("/api", async (req, _res, next) => {
 app.use("/api", router);
 
 // ── WhatsApp Bridge proxy ────────────────────────────────────────────────────
-// Handles REST + Socket.IO communication with WhatsApp Bridge service.
-app.use(
-  createProxyMiddleware({
-    target: process.env.BRIDGE_URL ?? "http://localhost:3001",
-    changeOrigin: true,
-    ws: true,
-    pathFilter: (path) => path.startsWith("/whatsapp-bridge"),
-    pathRewrite: {
-      "^/whatsapp-bridge": "",
+// Handles tenant-authenticated REST + Socket.IO communication with WhatsApp Bridge.
+export const whatsappBridgeProxy = createProxyMiddleware({
+  target: getWhatsAppBridgeConfig().bridgeUrl,
+  changeOrigin: true,
+  ws: false, // Upgrades are explicitly authenticated in server upgrade handler before calling whatsappBridgeProxy.upgrade
+  pathFilter: (path) => path.startsWith("/whatsapp-bridge"),
+  pathRewrite: {
+    "^/whatsapp-bridge": "",
+  },
+  router: () => getWhatsAppBridgeConfig().bridgeUrl,
+  on: {
+    proxyReq: (proxyReq, req) => {
+      attachVerifiedProxyHeaders(proxyReq, req);
     },
-    on: {
-      error: (_err, _req, res) => {
-        if (res && "status" in res && !(res as express.Response).headersSent) {
-          (res as express.Response).status(503).json({
-            status: "unavailable",
-            error: "WhatsApp Bridge service is not currently available",
-          });
-        }
-      },
+    proxyReqWs: (proxyReq, req) => {
+      attachVerifiedProxyHeaders(proxyReq, req);
     },
-  }),
-);
+    error: (_err, _req, res) => {
+      if (res && "status" in res && !(res as express.Response).headersSent) {
+        (res as express.Response).status(503).json({
+          status: "unavailable",
+          error: "WhatsApp Bridge service is not currently available",
+        });
+      }
+    },
+  },
+});
+
+app.use("/whatsapp-bridge", async (req, res, next) => {
+  const auth = await authorizeWhatsAppProxyRequest(req);
+  if (!auth.ok) {
+    res.status(auth.status).json({ error: auth.error });
+    return;
+  }
+  (req as express.Request & { verifiedWhatsAppRestaurantId?: number }).verifiedWhatsAppRestaurantId =
+    auth.restaurantId;
+  next();
+});
+
+app.use(whatsappBridgeProxy);
 
 import path from "node:path";
 import fs from "node:fs";

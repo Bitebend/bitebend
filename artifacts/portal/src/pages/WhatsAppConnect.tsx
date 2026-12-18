@@ -4,7 +4,19 @@ import { io, Socket } from "socket.io-client";
 import { QRCodeSVG } from "qrcode.react";
 import { AppShell } from "@/components/layout/AppShell";
 import { useAuth } from "@/contexts/AuthContext";
-import { Wifi, WifiOff, Loader2, Smartphone, CheckCircle2, XCircle, RefreshCw, LogOut } from "lucide-react";
+import {
+  Wifi,
+  WifiOff,
+  Loader2,
+  Smartphone,
+  CheckCircle2,
+  XCircle,
+  RefreshCw,
+  LogOut,
+  AlertTriangle,
+  QrCode,
+  RotateCcw,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { API_BASE, API_ORIGIN, getAuthToken } from "@/lib/api";
 
@@ -13,434 +25,717 @@ function buildAuthHeaders(): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-type WhatsAppStatus =
-  | "not_initialised"
-  | "initialising"
-  | "qr_pending"
-  | "connecting"
-  | "connected"
+export type LifecycleState =
   | "disconnected"
-  | "auth_failed";
+  | "starting"
+  | "qr_ready"
+  | "waiting_for_scan"
+  | "authenticating"
+  | "connected"
+  | "reconnecting"
+  | "session_expired"
+  | "error";
 
-const STATUS_LABEL: Record<WhatsAppStatus, string> = {
-  not_initialised: "Not connected",
-  initialising:    "Starting up…",
-  qr_pending:      "Scan QR code",
-  connecting:      "Authenticating…",
-  connected:       "Connected",
-  disconnected:    "Disconnected",
-  auth_failed:     "Auth failed — please try again",
+type ClientInitState =
+  | "idle"
+  | "locking_check"
+  | "launching_browser"
+  | "loading_wa_web"
+  | "injecting"
+  | "waiting_qr"
+  | "ready"
+  | "destroying";
+
+interface DiagnosticError {
+  code: string;
+  message: string;
+  recoverable: boolean;
+  occurredAt: string;
+}
+
+interface WhatsAppDiagnostics {
+  restaurantId: number;
+  lifecycleState: LifecycleState;
+  status: string;
+  clientInitState: ClientInitState;
+  existingSessionDetected: boolean;
+  sessionHasAuthArtifacts?: boolean;
+  lockFilesDetected?: boolean;
+  qrState: {
+    status: "none" | "generating" | "active" | "expired";
+    qr: string | null;
+    generatedAt: string | null;
+    expiresAt: string | null;
+  };
+  lastHeartbeatAt: string | null;
+  lastAttemptAt: string | null;
+  lastConnectedAt: string | null;
+  lastError: DiagnosticError | null;
+  retryAttempt: number;
+  maxRetryAttempts: number;
+  activeClientPresent: boolean;
+  browserConnected: boolean;
+}
+
+interface StatusApiResponse {
+  success?: boolean;
+  restaurantId?: number;
+  status?: string;
+  lifecycleState?: LifecycleState;
+  diagnostics?: WhatsAppDiagnostics;
+  lastError?: DiagnosticError | null;
+  error?: string;
+  code?: string;
+  wsToken?: string;
+  bridgeReachable?: boolean;
+  bridgeStarting?: boolean;
+  qr?: string | null;
+  generatedAt?: string | null;
+  expiresAt?: string | null;
+}
+
+const LIFECYCLE_LABEL: Record<LifecycleState, string> = {
+  disconnected:     "Disconnected",
+  starting:         "Starting WhatsApp client…",
+  qr_ready:         "QR Code Ready",
+  waiting_for_scan: "Waiting for Scan",
+  authenticating:   "Authenticating…",
+  connected:        "Connected",
+  reconnecting:     "Reconnecting…",
+  session_expired:  "Session Expired",
+  error:            "Error",
 };
 
-const STATUS_COLOR: Record<WhatsAppStatus, string> = {
-  not_initialised: "text-muted-foreground",
-  initialising:    "text-orange-500",
-  qr_pending:      "text-orange-500",
-  connecting:      "text-orange-500",
-  connected:       "text-green-600",
-  disconnected:    "text-red-500",
-  auth_failed:     "text-red-500",
+const LIFECYCLE_COLOR: Record<LifecycleState, string> = {
+  disconnected:     "text-muted-foreground",
+  starting:         "text-orange-600",
+  qr_ready:         "text-amber-600",
+  waiting_for_scan: "text-amber-600",
+  authenticating:   "text-blue-600",
+  connected:        "text-green-600",
+  reconnecting:     "text-orange-600",
+  session_expired:  "text-red-600",
+  error:            "text-red-600",
 };
 
-/** Statuses where the QR poll should stop. */
-const TERMINAL_STATUSES: WhatsAppStatus[] = [
-  "connected",
-  "connecting",
-  "auth_failed",
-  "disconnected",
-];
+const INIT_STEP_LABEL: Record<ClientInitState, string> = {
+  idle:              "Idle",
+  locking_check:     "Checking session locks",
+  launching_browser: "Launching browser",
+  loading_wa_web:    "Opening WhatsApp Web",
+  injecting:         "Syncing session",
+  waiting_qr:        "Waiting for QR scan",
+  ready:             "Client ready",
+  destroying:        "Cleaning up browser",
+};
+
+const QR_STATUS_LABEL: Record<"none" | "generating" | "active" | "expired", string> = {
+  none:       "None",
+  generating: "Generating…",
+  active:     "Active",
+  expired:    "Expired — refreshing",
+};
+
+/** Maps legacy or partial backend responses to the 9-state lifecycle enum. */
+export function resolveLifecycleState(data: {
+  lifecycleState?: LifecycleState;
+  status?: string;
+  bridgeStarting?: boolean;
+}): LifecycleState {
+  if (data.lifecycleState) return data.lifecycleState;
+  if (data.bridgeStarting) return "starting";
+  switch (data.status) {
+    case "connected":
+      return "connected";
+    case "connecting":
+      return "authenticating";
+    case "qr_pending":
+      return "waiting_for_scan";
+    case "initialising":
+      return "starting";
+    case "auth_failed":
+      return "error";
+    case "disconnected":
+    case "not_initialised":
+    default:
+      return "disconnected";
+  }
+}
+
+function isActiveTransitionState(state: LifecycleState): boolean {
+  return (
+    state === "starting" ||
+    state === "qr_ready" ||
+    state === "waiting_for_scan" ||
+    state === "authenticating" ||
+    state === "reconnecting"
+  );
+}
+
+function formatTimestamp(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+const CLIENT_STARTING_WATCHDOG_MS = 50_000;
 
 export default function WhatsAppConnect() {
   const { user, loading: authLoading } = useAuth();
   const restaurantId = user?.restaurantId;
 
-  const [status, setStatus]                     = useState<WhatsAppStatus>("not_initialised");
-  const [bridgeReachable, setBridgeReachable]   = useState<boolean | null>(null);
-  const [bridgeStarting, setBridgeStarting]     = useState(false);
-  const [qrString, setQrString]                 = useState<string | null>(null);
-  const [loading, setLoading]                   = useState(false);
-  const [error, setError]                       = useState<string | null>(null);
-  /**
-   * True once the Socket.IO socket has connected and joined the restaurant room.
-   * The room join happens server-side synchronously in io.on('connection'), so
-   * the 'connect' event is sufficient to know the room has been joined.
-   * Becomes true also on first connect_error so we don't lock the user out if
-   * the bridge is temporarily unreachable.
-   */
-  const [socketReady, setSocketReady]           = useState(false);
+  const [lifecycleState, setLifecycleState] = useState<LifecycleState>("disconnected");
+  const [diagnostics, setDiagnostics] = useState<WhatsAppDiagnostics | null>(null);
+  const [bridgeReachable, setBridgeReachable] = useState<boolean | null>(null);
+  const [bridgeStarting, setBridgeStarting] = useState(false);
+  const [qrString, setQrString] = useState<string | null>(null);
+  const [qrExpiresAt, setQrExpiresAt] = useState<string | null>(null);
+  const [qrSecondsLeft, setQrSecondsLeft] = useState<number | null>(null);
+  const [wsToken, setWsToken] = useState<string | null>(null);
+  const [socketConnected, setSocketConnected] = useState(false);
+  const [busyAction, setBusyAction] = useState<null | "refresh" | "retry" | "fresh_qr" | "disconnect">(null);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [actionError, setActionError] = useState<DiagnosticError | null>(null);
 
-  const socketRef        = useRef<Socket | null>(null);
-  const retryTimerRef    = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pollIntervalRef  = useRef<ReturnType<typeof setInterval> | null>(null);
-
-  // ── QR REST poll ──────────────────────────────────────────────────────────────
+  const socketRef = useRef<Socket | null>(null);
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightActionRef = useRef(false);
+  const socketAdvancedRef = useRef(false);
 
   const stopPolling = useCallback(() => {
     if (pollIntervalRef.current) {
       clearInterval(pollIntervalRef.current);
       pollIntervalRef.current = null;
-      console.debug("[ws:debug] QR REST poll stopped");
     }
   }, []);
 
+  const clearStartingWatchdog = useCallback(() => {
+    if (watchdogTimerRef.current) {
+      clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
+  }, []);
+
+  const applyServerSnapshot = useCallback(
+    (data: StatusApiResponse) => {
+      if (data.wsToken) {
+        setWsToken(data.wsToken);
+      }
+      if (typeof data.bridgeReachable === "boolean") {
+        setBridgeReachable(data.bridgeReachable);
+      }
+      setBridgeStarting(Boolean(data.bridgeStarting));
+
+      const diag = data.diagnostics ?? null;
+      if (diag) {
+        setDiagnostics(diag);
+      }
+
+      const nextState = resolveLifecycleState({
+        lifecycleState: diag?.lifecycleState ?? data.lifecycleState,
+        status: data.status,
+        bridgeStarting: data.bridgeStarting,
+      });
+      setLifecycleState(nextState);
+
+      const resolvedQr = data.qr ?? diag?.qrState?.qr ?? null;
+      const resolvedExp = data.expiresAt ?? diag?.qrState?.expiresAt ?? null;
+      if (resolvedQr && (nextState === "qr_ready" || nextState === "waiting_for_scan")) {
+        setQrString(resolvedQr);
+        setQrExpiresAt(resolvedExp);
+      } else if (nextState !== "qr_ready" && nextState !== "waiting_for_scan") {
+        setQrString(null);
+        setQrExpiresAt(null);
+      }
+
+      const serverErr =
+        diag?.lastError ??
+        data.lastError ??
+        (data.error
+          ? {
+              code: data.code ?? "CONNECTION_ERROR",
+              message: data.error,
+              recoverable: true,
+              occurredAt: new Date().toISOString(),
+            }
+          : null);
+
+      setActionError(serverErr);
+
+      if (!isActiveTransitionState(nextState) && !data.bridgeStarting) {
+        stopPolling();
+        clearStartingWatchdog();
+      } else if (nextState !== "starting") {
+        clearStartingWatchdog();
+      }
+    },
+    [clearStartingWatchdog, stopPolling],
+  );
+
+  const fetchStatus = useCallback(async (): Promise<StatusApiResponse | null> => {
+    try {
+      const r = await fetch(`${API_BASE}/owner/whatsapp/status`, {
+        credentials: "include",
+        headers: buildAuthHeaders(),
+      });
+      const data = (await r.json().catch(() => ({}))) as StatusApiResponse;
+      applyServerSnapshot(data);
+
+      if (data.bridgeStarting) {
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = setTimeout(() => {
+          void fetchStatus();
+        }, 6_000);
+      }
+      return data;
+    } catch {
+      setBridgeReachable(false);
+      setActionError({
+        code: "NETWORK_ERROR",
+        message: "Could not reach Bitebend API server to check WhatsApp status.",
+        recoverable: true,
+        occurredAt: new Date().toISOString(),
+      });
+      return null;
+    }
+  }, [applyServerSnapshot]);
+
   const startPolling = useCallback(() => {
     stopPolling();
-    console.debug("[ws:debug] QR REST poll started (2 s interval)");
-
     pollIntervalRef.current = setInterval(async () => {
       try {
         const r = await fetch(`${API_BASE}/owner/whatsapp/qr-status`, {
           credentials: "include",
           headers: buildAuthHeaders(),
         });
-        if (!r.ok) return;
-        const data = await r.json() as {
-          success: boolean;
-          status: WhatsAppStatus;
-          qr: string | null;
-          generatedAt: string | null;
-          expiresAt: string | null;
-        };
-
-        if (data.qr) {
-          console.debug("[ws:debug] QR received via REST poll", {
-            qrLength: data.qr.length,
-            expiresAt: data.expiresAt,
-          });
-          setQrString(data.qr);
-          setStatus("qr_pending");
-          setBridgeReachable(true);
-          setBridgeStarting(false);
-        }
-
-        if (TERMINAL_STATUSES.includes(data.status)) {
-          console.debug("[ws:debug] REST poll reached terminal status — stopping poll", { status: data.status });
-          stopPolling();
-          setStatus(data.status);
-          if (data.status === "connected") {
-            setQrString(null);
-            setLoading(false);
-          } else if (data.status === "auth_failed" || data.status === "disconnected") {
-            setQrString(null);
-            setLoading(false);
-          }
-        }
+        const data = (await r.json().catch(() => ({}))) as StatusApiResponse;
+        if (!r.ok && !data.error) return;
+        applyServerSnapshot(data);
       } catch {
-        // Ignore transient poll errors; keep polling
+        // Keep polling on transient network blip; watchdog protects against infinite hang
       }
     }, 2_000);
-  }, [stopPolling]);
+  }, [applyServerSnapshot, stopPolling]);
 
-  // ── Initial status fetch ──────────────────────────────────────────────────────
-
-  const fetchStatus = useCallback(async () => {
-    try {
-      const r = await fetch(`${API_BASE}/owner/whatsapp/status`, {
-        credentials: "include",
-        headers: buildAuthHeaders(),
-      });
-      if (r.ok) {
-        const data = await r.json() as {
-          status: WhatsAppStatus;
-          bridgeReachable?: boolean;
-          bridgeStarting?: boolean;
-        };
-        setStatus(data.status ?? "not_initialised");
-        if (typeof data.bridgeReachable === "boolean") {
-          setBridgeReachable(data.bridgeReachable);
-        }
-        if (typeof data.bridgeStarting === "boolean") {
-          setBridgeStarting(data.bridgeStarting);
-        }
-
-        // If bridge is starting up, keep polling until it's ready
-        if (data.bridgeStarting) {
-          retryTimerRef.current = setTimeout(() => { void fetchStatus(); }, 8_000);
-        } else {
-          setBridgeStarting(false);
-        }
+  const armStartingWatchdog = useCallback(() => {
+    clearStartingWatchdog();
+    watchdogTimerRef.current = setTimeout(async () => {
+      stopPolling();
+      const latest = await fetchStatus();
+      const stateAfter = latest ? resolveLifecycleState(latest) : "error";
+      if (stateAfter === "starting") {
+        setLifecycleState("error");
+        setActionError({
+          code: "CLIENT_STARTUP_TIMEOUT",
+          message:
+            "WhatsApp client did not produce a QR code or connect within 50 seconds. Saved session data was not deleted. Click Retry Connection, or Disconnect Old Session and Generate New QR.",
+          recoverable: true,
+          occurredAt: new Date().toISOString(),
+        });
       }
-    } catch {
-      setBridgeReachable(false);
+    }, CLIENT_STARTING_WATCHDOG_MS);
+  }, [clearStartingWatchdog, fetchStatus, stopPolling]);
+
+  // Keep polling synchronized whenever we are in an active transition state
+  useEffect(() => {
+    if (isActiveTransitionState(lifecycleState) || bridgeStarting) {
+      if (!pollIntervalRef.current) {
+        startPolling();
+      }
+      if (lifecycleState === "starting" && !watchdogTimerRef.current) {
+        armStartingWatchdog();
+      }
     }
-  }, []);
+  }, [armStartingWatchdog, bridgeStarting, lifecycleState, startPolling]);
 
-  // ── Socket.IO lifecycle ───────────────────────────────────────────────────────
+  // Live QR expiry countdown
+  useEffect(() => {
+    if (!qrExpiresAt || !qrString) {
+      setQrSecondsLeft(null);
+      return;
+    }
+    const updateCountdown = () => {
+      const diffSec = Math.max(0, Math.ceil((new Date(qrExpiresAt).getTime() - Date.now()) / 1000));
+      setQrSecondsLeft(diffSec);
+    };
+    updateCountdown();
+    const t = setInterval(updateCountdown, 1_000);
+    return () => clearInterval(t);
+  }, [qrExpiresAt, qrString]);
 
+  // Initial status fetch
   useEffect(() => {
     if (!restaurantId) return;
+    void fetchStatus();
+    return () => {
+      stopPolling();
+      clearStartingWatchdog();
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    };
+  }, [restaurantId, fetchStatus, stopPolling, clearStartingWatchdog]);
 
-    fetchStatus();
+  // Socket.IO connection with signed tenant token
+  useEffect(() => {
+    if (!restaurantId || !wsToken) return;
 
-    // In production the portal is a separate static service (no server-side proxy).
-    // Socket.IO must connect to the API server origin, which runs the
-    // /whatsapp-bridge → bridge proxy with WebSocket support.
-    // API_ORIGIN is VITE_API_URL (e.g. "https://api.bitebend.in") in production,
-    // and "" (empty string) in dev — falling back to window.location.origin where
-    // the Vite dev-server proxy handles /whatsapp-bridge locally.
     const socketOrigin = API_ORIGIN || window.location.origin;
-    console.debug("[ws:debug] Connecting Socket.IO", {
-      socketOrigin,
-      restaurantId,
-      path: "/whatsapp-bridge/socket.io",
-    });
-
     const socket = io(socketOrigin, {
       path: "/whatsapp-bridge/socket.io",
-      query: { restaurantId: String(restaurantId) },
+      auth: { token: wsToken },
+      query: { restaurantId: String(restaurantId), token: wsToken },
       transports: ["websocket", "polling"],
       reconnectionAttempts: 10,
+      withCredentials: true,
     });
-
     socketRef.current = socket;
 
-    // Fallback: if the socket never connects (bridge down), unlock the button
-    // after 5 s so the user isn't permanently locked out.
-    const socketReadyFallback = setTimeout(() => {
-      console.debug("[ws:debug] Socket.IO connect timeout — enabling Connect button via fallback");
-      setSocketReady(true);
-    }, 5_000);
-
     socket.on("connect", () => {
-      clearTimeout(socketReadyFallback);
-      setSocketReady(true);
-      const transport = socket.io.engine.transport.name;
-      console.debug("[ws:debug] Socket.IO connected — room joined", {
-        id:           socket.id,
-        socketOrigin,
-        restaurantId,
-        API_ORIGIN,
-        transport,
-      });
+      setSocketConnected(true);
+      void fetchStatus();
     });
 
-    // Log when Socket.IO upgrades from polling to websocket
-    socket.io.engine.on("upgrade", () => {
-      const transport = socket.io.engine.transport.name;
-      console.debug("[ws:debug] Transport upgraded to", transport, { id: socket.id });
-    });
-
-    socket.on("whatsapp:qr", ({ qr }: { qr: string }) => {
-      console.debug("[ws:debug] whatsapp:qr received via Socket.IO", {
-        restaurantId,
-        qrLength: qr.length,
-      });
-      setQrString(qr);
-      setStatus("qr_pending");
+    socket.on("whatsapp:qr", (payload: { qr: string; generatedAt?: string; expiresAt?: string }) => {
+      socketAdvancedRef.current = true;
+      setQrString(payload.qr);
+      setQrExpiresAt(payload.expiresAt ?? null);
+      setLifecycleState("waiting_for_scan");
       setBridgeReachable(true);
       setBridgeStarting(false);
-      // QR arrived via Socket.IO — no need to keep polling for it
-      // (keep polling running so we can detect when it moves to "connected")
+      setActionError(null);
+      clearStartingWatchdog();
     });
 
-    socket.on("whatsapp:status", ({ status: s }: { status: WhatsAppStatus }) => {
-      console.debug("[ws:debug] whatsapp:status received", { restaurantId, status: s });
-      setStatus(s);
-      setBridgeReachable(true);
-      setBridgeStarting(false);
-      if (s === "connected") {
-        setQrString(null);
-        setLoading(false);
-        stopPolling();
-      }
-      if (s === "connecting") {
-        // Authenticated — QR no longer needed; stop polling
-        stopPolling();
-      }
-      if (s === "auth_failed" || s === "disconnected") {
-        setQrString(null);
-        setLoading(false);
-        stopPolling();
-      }
+    socket.on(
+      "whatsapp:status",
+      (payload: {
+        status?: string;
+        lifecycleState?: LifecycleState;
+        diagnostics?: WhatsAppDiagnostics;
+      }) => {
+        if (
+          payload.lifecycleState === "qr_ready" ||
+          payload.lifecycleState === "waiting_for_scan" ||
+          payload.lifecycleState === "authenticating" ||
+          payload.lifecycleState === "connected"
+        ) {
+          socketAdvancedRef.current = true;
+        }
+        applyServerSnapshot({
+          status: payload.status,
+          lifecycleState: payload.lifecycleState,
+          diagnostics: payload.diagnostics,
+          bridgeReachable: true,
+          bridgeStarting: false,
+        });
+      },
+    );
+
+    socket.on("disconnect", () => {
+      setSocketConnected(false);
     });
 
-    socket.on("disconnect", (reason, details) => {
-      console.debug("[ws:debug] Socket.IO disconnected", {
-        id: socket.id,
-        reason,
-        details,
-        socketOrigin,
-        restaurantId,
-      });
-    });
-
-    socket.on("connect_error", (err) => {
-      // First connect_error: unlock the button so the user is not permanently blocked
-      clearTimeout(socketReadyFallback);
-      setSocketReady(true);
-      console.debug("[ws:debug] Socket.IO connect_error", {
-        socketOrigin,
-        restaurantId,
-        error:   err.message,
-        type:    (err as { type?: string }).type,
-      });
+    socket.on("connect_error", () => {
+      setSocketConnected(false);
     });
 
     return () => {
-      clearTimeout(socketReadyFallback);
       socket.disconnect();
       socketRef.current = null;
-      stopPolling();
-      if (retryTimerRef.current) {
-        clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
+      setSocketConnected(false);
     };
-  }, [restaurantId, fetchStatus, stopPolling]);
+  }, [restaurantId, wsToken, applyServerSnapshot, clearStartingWatchdog, fetchStatus]);
 
-  // ── Actions ───────────────────────────────────────────────────────────────────
+  // ── Recovery Actions ──────────────────────────────────────────────────────────
 
-  const handleConnect = async () => {
-    setError(null);
-    setLoading(true);
+  const handleRefreshStatus = async () => {
+    if (inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    setBusyAction("refresh");
+    setConfirmDisconnect(false);
+    try {
+      const r = await fetch(`${API_BASE}/owner/whatsapp/refresh`, {
+        method: "POST",
+        credentials: "include",
+        headers: buildAuthHeaders(),
+      });
+      const data = (await r.json().catch(() => ({}))) as StatusApiResponse;
+      if (!r.ok && !data.error) {
+        setActionError({
+          code: "REFRESH_FAILED",
+          message: "Failed to refresh WhatsApp status.",
+          recoverable: true,
+          occurredAt: new Date().toISOString(),
+        });
+      } else {
+        applyServerSnapshot(data);
+      }
+    } catch {
+      setBridgeReachable(false);
+      setActionError({
+        code: "BRIDGE_UNREACHABLE",
+        message: "Could not reach the WhatsApp service to refresh status.",
+        recoverable: true,
+        occurredAt: new Date().toISOString(),
+      });
+    } finally {
+      inFlightActionRef.current = false;
+      setBusyAction(null);
+    }
+  };
+
+  const handleConnectMode = async (mode: "resume" | "fresh_qr") => {
+    if (inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    socketAdvancedRef.current = false;
+    setBusyAction(mode === "fresh_qr" ? "fresh_qr" : "retry");
+    setConfirmDisconnect(false);
+    setActionError(null);
     setQrString(null);
-    setStatus("initialising");
+    setQrExpiresAt(null);
+    setLifecycleState("starting");
+    armStartingWatchdog();
+    startPolling();
 
     try {
       const r = await fetch(`${API_BASE}/owner/whatsapp/connect`, {
         method: "POST",
         credentials: "include",
-        headers: buildAuthHeaders(),
+        headers: {
+          "Content-Type": "application/json",
+          ...buildAuthHeaders(),
+        },
+        body: JSON.stringify({ mode }),
       });
-      const data = await r.json() as {
-        success?: boolean;
-        error?: string;
-        status?: string;
-        bridgeStarting?: boolean;
-      };
+      const data = (await r.json().catch(() => ({}))) as StatusApiResponse;
 
-      if (data.bridgeStarting) {
-        // Bridge is still warming up — keep the spinner and poll for readiness
-        setBridgeStarting(true);
-        setBridgeReachable(true);
-        setStatus("initialising");
-        retryTimerRef.current = setTimeout(async () => {
-          await fetchStatus();
-          setLoading(false);
-        }, 10_000);
-        return;
-      }
-
-      if (!r.ok || !data.success) {
-        setError(data.error ?? "Failed to start WhatsApp connection");
-        setStatus("not_initialised");
-        setLoading(false);
+      if (!r.ok || data.success === false) {
+        stopPolling();
+        clearStartingWatchdog();
+        applyServerSnapshot({
+          ...data,
+          lifecycleState: data.diagnostics?.lifecycleState ?? (r.status === 409 ? "connected" : "error"),
+          error: data.error ?? "Failed to start WhatsApp connection.",
+          code: data.code ?? "CONNECT_FAILED",
+        });
       } else {
-        setBridgeReachable(true);
-        // Start REST polling as a fallback so the QR appears even if the
-        // Socket.IO event fires before the room join completes.
-        startPolling();
+        const resolved = resolveLifecycleState(data);
+        if (socketAdvancedRef.current && resolved === "starting") {
+          if (data.diagnostics) setDiagnostics(data.diagnostics);
+        } else {
+          applyServerSnapshot(data);
+        }
       }
     } catch {
-      setError("Could not reach the WhatsApp service. It may still be starting — please try again in a moment.");
-      setStatus("not_initialised");
-      setLoading(false);
+      stopPolling();
+      clearStartingWatchdog();
+      setLifecycleState("error");
+      setActionError({
+        code: "BRIDGE_UNREACHABLE",
+        message: "Could not reach the WhatsApp service. Please verify the Bridge is running and try again.",
+        recoverable: true,
+        occurredAt: new Date().toISOString(),
+      });
+    } finally {
+      inFlightActionRef.current = false;
+      setBusyAction(null);
     }
   };
 
-  const handleDisconnect = async () => {
-    setError(null);
+  const handleDisconnectOldSession = async () => {
+    if (inFlightActionRef.current) return;
+    inFlightActionRef.current = true;
+    setBusyAction("disconnect");
+    setConfirmDisconnect(false);
     stopPolling();
+    clearStartingWatchdog();
+
     try {
-      await fetch(`${API_BASE}/owner/whatsapp/disconnect`, {
+      const r = await fetch(`${API_BASE}/owner/whatsapp/disconnect`, {
         method: "POST",
         credentials: "include",
         headers: buildAuthHeaders(),
       });
+      const data = (await r.json().catch(() => ({}))) as StatusApiResponse;
+      if (!r.ok) {
+        setActionError({
+          code: data.code ?? "DISCONNECT_FAILED",
+          message: data.error ?? "Failed to disconnect WhatsApp session cleanly.",
+          recoverable: true,
+          occurredAt: new Date().toISOString(),
+        });
+        await fetchStatus();
+      } else {
+        setQrString(null);
+        setQrExpiresAt(null);
+        setActionError(null);
+        applyServerSnapshot(data);
+      }
     } catch {
-      // ignore
+      setActionError({
+        code: "BRIDGE_UNREACHABLE",
+        message: "Could not reach WhatsApp service to disconnect the session.",
+        recoverable: true,
+        occurredAt: new Date().toISOString(),
+      });
+    } finally {
+      inFlightActionRef.current = false;
+      setBusyAction(null);
     }
-    setStatus("not_initialised");
-    setQrString(null);
-    setLoading(false);
   };
 
-  // ── Auth guard — all hooks above, redirect is safe here ──────────────────────
   if (!authLoading && !user) {
     return <Redirect to="/restaurant/auth" />;
   }
 
-  const isConnected   = status === "connected";
-  const isPending     = status === "initialising" || status === "connecting";
-  const isQrPending   = status === "qr_pending";
-  const showConnect   = !isConnected && !isPending && !isQrPending && !bridgeStarting;
+  const hasSavedSession = Boolean(diagnostics?.existingSessionDetected);
+  const isConnected = lifecycleState === "connected";
+  const isQrActive = (lifecycleState === "qr_ready" || lifecycleState === "waiting_for_scan") && Boolean(qrString);
+  const isStarting = lifecycleState === "starting" || bridgeStarting;
+  const isAuthenticating = lifecycleState === "authenticating";
+  const isReconnecting = lifecycleState === "reconnecting";
+  const isExpiredOrError = lifecycleState === "session_expired" || lifecycleState === "error";
+  const canGenerateFreshQr = !isConnected && !isAuthenticating;
+  const canDisconnectOld = isConnected || hasSavedSession || isExpiredOrError || isStarting || isQrActive;
+  const isBusy = busyAction !== null;
 
   return (
     <AppShell>
-      <div className="p-6 max-w-2xl mx-auto">
+      <div className="p-4 sm:p-6 max-w-3xl mx-auto space-y-5">
         {/* Header */}
-        <div className="mb-6">
-          <h1 className="text-2xl font-bold text-foreground">WhatsApp Connection</h1>
-          <p className="text-muted-foreground mt-1 text-sm">
-            Connect your restaurant's WhatsApp account to send order confirmations and communicate with customers directly.
-          </p>
-        </div>
-
-        {/* Bridge starting up banner */}
-        {bridgeStarting && !isConnected && (
-          <div className="mb-5 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-sm px-4 py-3 flex items-start gap-2.5">
-            <Loader2 className="w-4 h-4 mt-0.5 shrink-0 text-blue-600 animate-spin" />
-            <div>
-              <p className="font-semibold">WhatsApp service is starting up</p>
-              <p className="mt-0.5 text-blue-700">
-                This takes about 30–60 seconds on first launch. The page will update automatically when ready.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Bridge running, WA not yet connected */}
-        {bridgeReachable === true && !bridgeStarting && status === "not_initialised" && (
-          <div className="mb-5 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-sm px-4 py-3 flex items-start gap-2.5">
-            <Wifi className="w-4 h-4 mt-0.5 shrink-0 text-blue-600" />
-            <div>
-              <p className="font-semibold">WhatsApp QR authentication required</p>
-              <p className="mt-0.5 text-blue-700">
-                Click <strong>Connect WhatsApp</strong> below to scan a QR code and link your account.
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Status card */}
-        <div className="rounded-xl border border-border bg-card p-5 mb-5 flex items-center gap-4">
-          <div className={`flex-shrink-0 rounded-full p-2.5 ${isConnected ? "bg-green-50" : "bg-muted"}`}>
-            {isConnected
-              ? <Wifi className="w-6 h-6 text-green-600" />
-              : <WifiOff className="w-6 h-6 text-muted-foreground" />
-            }
-          </div>
-          <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium text-foreground">Status</p>
-            <p className={`text-sm font-semibold ${STATUS_COLOR[status]}`}>
-              {STATUS_LABEL[status]}
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-bold text-foreground">WhatsApp Connection</h1>
+            <p className="text-muted-foreground mt-1 text-sm">
+              Connect and monitor your restaurant&apos;s WhatsApp session for customer updates and payment receipts.
             </p>
           </div>
-          {isConnected && (
-            <div className="flex items-center gap-1.5 text-xs text-green-600 font-medium bg-green-50 px-2.5 py-1 rounded-full">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Active
-            </div>
-          )}
-          {(status === "disconnected" || status === "auth_failed") && (
-            <div className="flex items-center gap-1.5 text-xs text-red-500 font-medium bg-red-50 px-2.5 py-1 rounded-full">
-              <XCircle className="w-3.5 h-3.5" />
-              Offline
-            </div>
-          )}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void handleRefreshStatus()}
+            disabled={isBusy}
+            data-testid="wa-refresh-btn"
+          >
+            {busyAction === "refresh" ? (
+              <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+            ) : (
+              <RefreshCw className="w-4 h-4 mr-2" />
+            )}
+            Refresh Status
+          </Button>
         </div>
 
-        {/* Error */}
-        {error && (
-          <div className="mb-5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm px-4 py-3">
-            {error}
+        {/* Status Card */}
+        <div
+          className="rounded-xl border border-border bg-card p-5 flex flex-wrap items-center gap-4"
+          data-testid="wa-status-card"
+        >
+          <div
+            className={`flex-shrink-0 rounded-full p-2.5 ${
+              isConnected
+                ? "bg-green-50"
+                : isExpiredOrError
+                  ? "bg-red-50"
+                  : "bg-muted"
+            }`}
+          >
+            {isConnected ? (
+              <Wifi className="w-6 h-6 text-green-600" />
+            ) : isStarting || isAuthenticating || isReconnecting ? (
+              <Loader2 className="w-6 h-6 text-orange-500 animate-spin" />
+            ) : (
+              <WifiOff className="w-6 h-6 text-muted-foreground" />
+            )}
+          </div>
+
+          <div className="flex-1 min-w-0">
+            <p className="text-xs uppercase tracking-wide text-muted-foreground font-medium">
+              Connection State
+            </p>
+            <p
+              className={`text-base font-semibold ${LIFECYCLE_COLOR[lifecycleState]}`}
+              data-testid="wa-lifecycle-label"
+            >
+              {LIFECYCLE_LABEL[lifecycleState]}
+            </p>
+            {diagnostics?.clientInitState && diagnostics.clientInitState !== "idle" && (
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Step: {INIT_STEP_LABEL[diagnostics.clientInitState] ?? diagnostics.clientInitState}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isConnected && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-green-700 font-medium bg-green-50 border border-green-200 px-2.5 py-1 rounded-full">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Active
+              </span>
+            )}
+            {lifecycleState === "session_expired" && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-red-700 font-medium bg-red-50 border border-red-200 px-2.5 py-1 rounded-full">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Session Expired
+              </span>
+            )}
+            {lifecycleState === "error" && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-red-700 font-medium bg-red-50 border border-red-200 px-2.5 py-1 rounded-full">
+                <XCircle className="w-3.5 h-3.5" />
+                Action Required
+              </span>
+            )}
+            <span className="text-xs text-muted-foreground bg-muted px-2.5 py-1 rounded-full">
+              {socketConnected ? "Live updates" : "REST sync"}
+            </span>
+          </div>
+        </div>
+
+        {/* Saved session detected hint on Disconnected */}
+        {lifecycleState === "disconnected" && hasSavedSession && (
+          <div
+            className="rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-sm px-4 py-3 flex items-start gap-2.5"
+            data-testid="wa-saved-session-notice"
+          >
+            <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0 text-amber-600" />
+            <div>
+              <p className="font-semibold">Saved WhatsApp session found on server</p>
+              <p className="mt-0.5 text-amber-800">
+                Click <strong>Retry Connection</strong> to resume without scanning a QR code. If you unlinked this device from WhatsApp on your phone, click <strong>Disconnect Old Session</strong> and then <strong>Generate New QR</strong>.
+              </p>
+            </div>
           </div>
         )}
 
-        {/* QR Code panel */}
-        {isQrPending && qrString && (
-          <div className="rounded-xl border border-border bg-card p-6 mb-5 flex flex-col items-center gap-4">
-            <div className="flex items-center gap-2 text-orange-600 font-semibold text-sm">
+        {/* Last Error Banner */}
+        {actionError && (
+          <div
+            className="rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm px-4 py-3 flex items-start gap-2.5"
+            data-testid="wa-error-banner"
+          >
+            <XCircle className="w-4 h-4 mt-0.5 shrink-0 text-red-600" />
+            <div className="min-w-0">
+              <p className="font-semibold">{actionError.code.replace(/_/g, " ")}</p>
+              <p className="mt-0.5 text-red-700 break-words">{actionError.message}</p>
+            </div>
+          </div>
+        )}
+
+        {/* QR Code Panel */}
+        {isQrActive && qrString && (
+          <div
+            className="rounded-xl border border-border bg-card p-6 flex flex-col items-center gap-4"
+            data-testid="wa-qr-panel"
+          >
+            <div className="flex items-center gap-2 text-amber-700 font-semibold text-sm">
               <Smartphone className="w-4 h-4" />
               Scan with WhatsApp on your phone
             </div>
@@ -453,88 +748,188 @@ export default function WhatsAppConnect() {
               <li>Tap <strong>Link a Device</strong></li>
               <li>Point your phone at this QR code</li>
             </ol>
-            <p className="text-xs text-muted-foreground">QR code expires in ~60 seconds. A new one will appear automatically.</p>
-          </div>
-        )}
-
-        {/* Initialising / connecting spinner */}
-        {(isPending || bridgeStarting) && !isQrPending && (
-          <div className="rounded-xl border border-border bg-card p-6 mb-5 flex flex-col items-center gap-3">
-            <Loader2 className="w-8 h-8 text-orange-500 animate-spin" />
-            <p className="text-sm text-muted-foreground">
-              {bridgeStarting
-                ? "WhatsApp service is initialising…"
-                : status === "initialising"
-                  ? "Starting WhatsApp client…"
-                  : "Authenticating with WhatsApp…"
-              }
+            <p className="text-xs text-muted-foreground">
+              {qrSecondsLeft !== null && qrSecondsLeft > 0
+                ? `QR expires in ${qrSecondsLeft}s. A refreshed QR will load automatically.`
+                : "Refreshing QR code…"}
             </p>
-            <p className="text-xs text-muted-foreground">This usually takes 10–60 seconds</p>
           </div>
         )}
 
-        {/* Connected state */}
+        {/* Starting / Authenticating / Reconnecting spinner */}
+        {(isStarting || isAuthenticating || isReconnecting) && !isQrActive && (
+          <div
+            className="rounded-xl border border-border bg-card p-6 flex flex-col items-center gap-2.5 text-center"
+            data-testid="wa-pending-panel"
+          >
+            <Loader2 className="w-8 h-8 text-orange-500 animate-spin" />
+            <p className="text-sm font-medium text-foreground">
+              {bridgeStarting
+                ? "WhatsApp service is booting…"
+                : isStarting
+                  ? "Starting WhatsApp client…"
+                  : isAuthenticating
+                    ? "Authenticated — syncing WhatsApp session…"
+                    : `Reconnecting WhatsApp (attempt ${diagnostics?.retryAttempt ?? 1}/${diagnostics?.maxRetryAttempts ?? 5})…`}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {diagnostics?.clientInitState && diagnostics.clientInitState !== "idle"
+                ? `${INIT_STEP_LABEL[diagnostics.clientInitState] ?? diagnostics.clientInitState} · `
+                : ""}
+              Bounded 45-second startup timeout protects against stuck sessions.
+            </p>
+          </div>
+        )}
+
+        {/* Connected Panel */}
         {isConnected && (
-          <div className="rounded-xl border border-green-200 bg-green-50 p-5 mb-5 flex items-start gap-3">
+          <div className="rounded-xl border border-green-200 bg-green-50 p-5 flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-green-600 mt-0.5 shrink-0" />
             <div>
               <p className="text-sm font-semibold text-green-800">WhatsApp is connected</p>
               <p className="text-sm text-green-700 mt-0.5">
-                Your restaurant can now send and receive WhatsApp messages. The session persists automatically — no need to scan again after a restart.
+                Order confirmations, Room PIN invitations, and payment screenshot matching are active.
               </p>
             </div>
           </div>
         )}
 
-        {/* Actions */}
-        <div className="flex flex-wrap gap-3">
-          {showConnect && (
-            <Button
-              onClick={handleConnect}
-              disabled={loading || !socketReady}
-              title={!socketReady ? "Connecting to WhatsApp service…" : undefined}
-              className="bg-green-600 hover:bg-green-700 text-white"
+        {/* Operator Recovery Actions */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap gap-3">
+            {!isConnected && !isStarting && !isAuthenticating && !isQrActive && (
+              <Button
+                onClick={() => void handleConnectMode("resume")}
+                disabled={isBusy}
+                className="bg-green-600 hover:bg-green-700 text-white"
+                data-testid="wa-retry-btn"
+              >
+                {busyAction === "retry" ? (
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                ) : (
+                  <RotateCcw className="w-4 h-4 mr-2" />
+                )}
+                {hasSavedSession || isExpiredOrError ? "Retry Connection" : "Connect WhatsApp"}
+              </Button>
+            )}
+
+            {canGenerateFreshQr && (hasSavedSession || isExpiredOrError || isQrActive || lifecycleState === "disconnected") && (
+              <Button
+                variant="outline"
+                onClick={() => void handleConnectMode("fresh_qr")}
+                disabled={isBusy}
+                data-testid="wa-fresh-qr-btn"
+              >
+                {busyAction === "fresh_qr" ? (
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                ) : (
+                  <QrCode className="w-4 h-4 mr-2" />
+                )}
+                {isQrActive ? "Regenerate QR" : "Generate New QR"}
+              </Button>
+            )}
+
+            {canDisconnectOld && !confirmDisconnect && (
+              <Button
+                variant="outline"
+                onClick={() => setConfirmDisconnect(true)}
+                disabled={isBusy}
+                className="text-red-600 border-red-200 hover:bg-red-50"
+                data-testid="wa-disconnect-btn"
+              >
+                <LogOut className="w-4 h-4 mr-2" />
+                Disconnect Old Session
+              </Button>
+            )}
+          </div>
+
+          {confirmDisconnect && (
+            <div
+              className="rounded-lg border border-red-200 bg-red-50 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              data-testid="wa-disconnect-confirm"
             >
-              {loading
-                ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Connecting…</>
-                : !socketReady
-                  ? <><Loader2 className="w-4 h-4 mr-2 animate-spin" />Preparing…</>
-                  : <><Wifi className="w-4 h-4 mr-2" />Connect WhatsApp</>
-              }
-            </Button>
-          )}
-
-          {isQrPending && (
-            <Button variant="outline" onClick={handleConnect} disabled={loading}>
-              <RefreshCw className="w-4 h-4 mr-2" />
-              Regenerate QR
-            </Button>
-          )}
-
-          {isConnected && (
-            <Button variant="outline" onClick={handleDisconnect} className="text-red-600 border-red-200 hover:bg-red-50">
-              <LogOut className="w-4 h-4 mr-2" />
-              Disconnect
-            </Button>
-          )}
-
-          {(status === "disconnected" || status === "auth_failed") && (
-            <Button variant="outline" onClick={handleConnect} disabled={loading}>
-              <RefreshCw className="w-4 h-4 mr-2" />
-              Try Again
-            </Button>
+              <p className="text-xs sm:text-sm text-red-800">
+                This will log out the browser session cleanly and delete saved session files for your restaurant so you can link a new QR.
+              </p>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={() => void handleDisconnectOldSession()}
+                  disabled={isBusy}
+                  data-testid="wa-disconnect-confirm-yes"
+                >
+                  {busyAction === "disconnect" && <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />}
+                  Confirm Disconnect
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setConfirmDisconnect(false)}
+                  disabled={isBusy}
+                >
+                  Cancel
+                </Button>
+              </div>
+            </div>
           )}
         </div>
 
-        {/* Info panel */}
-        <div className="mt-8 rounded-xl border border-border bg-muted/30 p-5 space-y-2">
-          <p className="text-sm font-semibold text-foreground">How it works</p>
-          <ul className="text-sm text-muted-foreground space-y-1.5 list-disc list-inside">
-            <li>Click <strong>Connect WhatsApp</strong> — a QR code appears</li>
-            <li>Scan it with WhatsApp on your phone (Linked Devices)</li>
-            <li>Your session is saved — it auto-reconnects after restarts</li>
-            <li>Customers can now receive order updates on WhatsApp</li>
-          </ul>
+        {/* Diagnostic Details Card */}
+        <div
+          className="rounded-xl border border-border bg-card p-5 space-y-3"
+          data-testid="wa-diagnostics-card"
+        >
+          <p className="text-sm font-semibold text-foreground">Session &amp; Connection Diagnostics</p>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Connection State</p>
+              <p className="font-medium text-foreground">{LIFECYCLE_LABEL[lifecycleState]}</p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Client Initialization</p>
+              <p className="font-medium text-foreground">
+                {diagnostics?.clientInitState
+                  ? INIT_STEP_LABEL[diagnostics.clientInitState] ?? diagnostics.clientInitState
+                  : "Idle"}
+              </p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Saved Session Detected</p>
+              <p className="font-medium text-foreground" data-testid="wa-diag-saved-session">
+                {diagnostics ? (diagnostics.existingSessionDetected ? "Yes" : "No") : "Unknown"}
+                {diagnostics?.lockFilesDetected ? " (stale lock detected)" : ""}
+              </p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">QR Generation State</p>
+              <p className="font-medium text-foreground" data-testid="wa-diag-qr-state">
+                {diagnostics?.qrState
+                  ? QR_STATUS_LABEL[diagnostics.qrState.status]
+                  : isQrActive
+                    ? "Active"
+                    : "None"}
+              </p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Last Successful Heartbeat</p>
+              <p className="font-medium text-foreground">{formatTimestamp(diagnostics?.lastHeartbeatAt)}</p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Last Connection Attempt</p>
+              <p className="font-medium text-foreground">{formatTimestamp(diagnostics?.lastAttemptAt)}</p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Last Successful Connection</p>
+              <p className="font-medium text-foreground">{formatTimestamp(diagnostics?.lastConnectedAt)}</p>
+            </div>
+            <div className="rounded-lg bg-muted/40 px-3 py-2">
+              <p className="text-xs text-muted-foreground">Bridge Service Reachable</p>
+              <p className="font-medium text-foreground">
+                {bridgeReachable === null ? "Checking…" : bridgeReachable ? "Reachable" : "Unreachable"}
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </AppShell>

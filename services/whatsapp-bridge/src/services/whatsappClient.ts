@@ -4,7 +4,14 @@ import { Client, LocalAuth, Message, MessageMedia } from 'whatsapp-web.js';
 import { Server as SocketIOServer } from 'socket.io';
 import config from '../config';
 import logger from '../utils/logger';
-import { getSessionDataPath, deleteSessionFiles } from './fileSessionStore';
+import {
+  assertValidRestaurantId,
+  cleanupStaleChromiumLocks,
+  deleteSessionFiles,
+  getSessionDataPath,
+  inspectSessionStorage,
+  listSavedSessionRestaurantIds,
+} from './fileSessionStore';
 import { handleIncomingMessage } from '../webhooks/incomingMessages';
 
 // ── Chromium auto-detection ────────────────────────────────────────────────────
@@ -14,7 +21,7 @@ import { handleIncomingMessage } from '../webhooks/incomingMessages';
 //   3. Common Nix/Linux paths
 //   4. undefined → puppeteer uses its bundled copy
 const CHROMIUM_CANDIDATES = [
-  '/nix/store',                  // trigger path-scan below
+  '/nix/store',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
   '/usr/bin/google-chrome',
@@ -23,11 +30,9 @@ const CHROMIUM_CANDIDATES = [
 ];
 
 function findChromiumPath(): string | undefined {
-  // 1. Explicit override
   const explicit = process.env.PUPPETEER_EXECUTABLE_PATH?.trim();
   if (explicit && existsSync(explicit)) return explicit;
 
-  // 2. PATH lookup
   for (const candidate of ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable']) {
     try {
       const found = execSync(`which ${candidate} 2>/dev/null`, { stdio: ['ignore', 'pipe', 'ignore'] })
@@ -37,9 +42,8 @@ function findChromiumPath(): string | undefined {
     } catch { /* not in PATH */ }
   }
 
-  // 3. Well-known paths
   for (const p of CHROMIUM_CANDIDATES) {
-    if (p === '/nix/store') continue; // handled by `which` above
+    if (p === '/nix/store') continue;
     if (existsSync(p)) return p;
   }
 
@@ -56,6 +60,7 @@ if (CHROMIUM_PATH) {
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
+/** Backward-compatible status values expected by existing internal API callers. */
 export type ClientStatus =
   | 'initialising'
   | 'qr_pending'
@@ -64,8 +69,100 @@ export type ClientStatus =
   | 'disconnected'
   | 'auth_failed';
 
+/** Canonical 9-state operator-visible connection lifecycle. */
+export type LifecycleState =
+  | 'disconnected'
+  | 'starting'
+  | 'qr_ready'
+  | 'waiting_for_scan'
+  | 'authenticating'
+  | 'connected'
+  | 'reconnecting'
+  | 'session_expired'
+  | 'error';
+
+export type ClientInitState =
+  | 'idle'
+  | 'locking_check'
+  | 'launching_browser'
+  | 'loading_wa_web'
+  | 'injecting'
+  | 'waiting_qr'
+  | 'ready'
+  | 'destroying';
+
+export type ConnectMode = 'resume' | 'fresh_qr';
+
+export interface DiagnosticError {
+  code: string;
+  message: string;
+  recoverable: boolean;
+  occurredAt: string;
+}
+
+export interface QrStatus {
+  status: ClientStatus | 'not_initialised';
+  lifecycleState: LifecycleState;
+  qr: string | null;
+  generatedAt: string | null;
+  expiresAt: string | null;
+  diagnostics: WhatsAppDiagnostics;
+}
+
+export interface WhatsAppDiagnostics {
+  restaurantId: number;
+  lifecycleState: LifecycleState;
+  status: ClientStatus | 'not_initialised';
+  clientInitState: ClientInitState;
+  existingSessionDetected: boolean;
+  sessionHasAuthArtifacts: boolean;
+  lockFilesDetected: boolean;
+  qrState: {
+    status: 'none' | 'generating' | 'active' | 'expired';
+    qr: string | null;
+    generatedAt: string | null;
+    expiresAt: string | null;
+  };
+  lastHeartbeatAt: string | null;
+  lastAttemptAt: string | null;
+  lastConnectedAt: string | null;
+  lastError: DiagnosticError | null;
+  retryAttempt: number;
+  maxRetryAttempts: number;
+  activeClientPresent: boolean;
+  browserConnected: boolean;
+}
+
+export interface ConnectResult {
+  success: boolean;
+  started: boolean;
+  inProgress?: boolean;
+  conflict?: boolean;
+  errorCode?: string;
+  error?: string;
+  restaurantId: number;
+  status: ClientStatus | 'not_initialised';
+  lifecycleState: LifecycleState;
+  diagnostics: WhatsAppDiagnostics;
+}
+
+export interface DisconnectResult {
+  success: boolean;
+  restaurantId: number;
+  loggedOutRemote: boolean;
+  sessionCleared: boolean;
+  status: ClientStatus | 'not_initialised';
+  lifecycleState: LifecycleState;
+  diagnostics: WhatsAppDiagnostics;
+}
+
 /** WhatsApp QR codes are valid for ~60 seconds. */
-const QR_TTL_MS = 60_000;
+const DEFAULT_QR_TTL_MS = 60_000;
+export const DEFAULT_STARTUP_TIMEOUT_MS = 45_000;
+const DEFAULT_DESTROY_TIMEOUT_MS = 5_000;
+const DEFAULT_LOGOUT_TIMEOUT_MS = 5_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const MAX_AUTO_RECONNECT = 5;
 
 interface QrCache {
   qr: string;
@@ -73,17 +170,6 @@ interface QrCache {
   expiresAt: Date;
 }
 
-export interface QrStatus {
-  status: ClientStatus | 'not_initialised';
-  qr: string | null;
-  generatedAt: string | null;
-  expiresAt: string | null;
-}
-
-// Classification of Puppeteer/WA errors so callers can decide how to react.
-// browser_closed → full client rebuild required.
-// detached_frame / timeout / protocol → transient; check browser health first.
-// wa_disconnected → WA-level logout, not a Puppeteer crash.
 export type ErrorKind =
   | 'timeout'
   | 'detached_frame'
@@ -94,21 +180,82 @@ export type ErrorKind =
 
 interface ManagedClient {
   restaurantId: number;
+  attemptId: number;
   client: Client;
   status: ClientStatus;
   retryCount: number;
-  /** Cached QR with expiry — kept so late Socket.IO joiners and REST polls receive it. */
   qrCache?: QrCache;
 }
+
+interface RestaurantRecord {
+  restaurantId: number;
+  lifecycleState: LifecycleState;
+  clientInitState: ClientInitState;
+  hasEverInitialized: boolean;
+  activeAttemptId: number;
+  retryCount: number;
+  lastHeartbeatAt: string | null;
+  lastAttemptAt: string | null;
+  lastConnectedAt: string | null;
+  lastError: DiagnosticError | null;
+  qrCache?: QrCache;
+  qrExpiredSince?: boolean;
+}
+
+export interface WhatsAppClientFactoryParams {
+  restaurantId: number;
+  dataPath: string;
+  puppeteerArgs: string[];
+  chromiumPath?: string;
+}
+
+export type WhatsAppClientFactory = (params: WhatsAppClientFactoryParams) => Client;
+
+interface RuntimeConfig {
+  clientFactory: WhatsAppClientFactory;
+  startupTimeoutMs: number;
+  qrTtlMs: number;
+  destroyTimeoutMs: number;
+  logoutTimeoutMs: number;
+  heartbeatIntervalMs: number;
+  reconnectBaseDelayMs: number;
+}
+
+function defaultClientFactory(params: WhatsAppClientFactoryParams): Client {
+  return new Client({
+    authStrategy: new LocalAuth({
+      clientId: `restaurant_${params.restaurantId}`,
+      dataPath: params.dataPath,
+    }),
+    puppeteer: {
+      headless: true,
+      args: params.puppeteerArgs,
+      protocolTimeout: 120_000,
+      ...(params.chromiumPath ? { executablePath: params.chromiumPath } : {}),
+    },
+  });
+}
+
+let runtimeConfig: RuntimeConfig = {
+  clientFactory: defaultClientFactory,
+  startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+  qrTtlMs: DEFAULT_QR_TTL_MS,
+  destroyTimeoutMs: DEFAULT_DESTROY_TIMEOUT_MS,
+  logoutTimeoutMs: DEFAULT_LOGOUT_TIMEOUT_MS,
+  heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
+  reconnectBaseDelayMs: 5_000,
+};
 
 // ── State ──────────────────────────────────────────────────────────────────────
 
 const clients = new Map<number, ManagedClient>();
-/** Prevents concurrent reconnect loops for the same restaurant. */
+const records = new Map<number, RestaurantRecord>();
 const reconnectingIds = new Set<number>();
+const operationLocks = new Map<number, Promise<unknown>>();
+const activeInitPromises = new Map<number, Promise<ConnectResult>>();
+let globalAttemptCounter = 0;
 let io: SocketIOServer | null = null;
-
-const MAX_AUTO_RECONNECT = 5;
+let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -116,25 +263,108 @@ function errMsg(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Exponential backoff: 5 s → 10 s → 20 s → 40 s → 60 s (capped). */
 function backoffMs(attempt: number): number {
-  return Math.min(5_000 * Math.pow(2, attempt - 1), 60_000);
+  return Math.min(runtimeConfig.reconnectBaseDelayMs * Math.pow(2, attempt - 1), 60_000);
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, ms);
+    promise.then(
+      (val) => {
+        if (timer) clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function toLegacyStatus(
+  lifecycleState: LifecycleState,
+  hasEverInitialized: boolean,
+): ClientStatus | 'not_initialised' {
+  switch (lifecycleState) {
+    case 'connected':
+      return 'connected';
+    case 'authenticating':
+      return 'connecting';
+    case 'qr_ready':
+    case 'waiting_for_scan':
+      return 'qr_pending';
+    case 'starting':
+    case 'reconnecting':
+      return 'initialising';
+    case 'session_expired':
+    case 'error':
+      return 'auth_failed';
+    case 'disconnected':
+    default:
+      return hasEverInitialized ? 'disconnected' : 'not_initialised';
+  }
+}
+
+function getOrCreateRecord(restaurantId: number): RestaurantRecord {
+  const validId = assertValidRestaurantId(restaurantId);
+  let rec = records.get(validId);
+  if (!rec) {
+    rec = {
+      restaurantId: validId,
+      lifecycleState: 'disconnected',
+      clientInitState: 'idle',
+      hasEverInitialized: false,
+      activeAttemptId: 0,
+      retryCount: 0,
+      lastHeartbeatAt: null,
+      lastAttemptAt: null,
+      lastConnectedAt: null,
+      lastError: null,
+    };
+    records.set(validId, rec);
+  }
+  return rec;
 }
 
 /**
- * Classify a Puppeteer/WA error so the reconnect logic can decide
- * whether a full client rebuild is actually needed.
+ * Serialize state-mutating operations per restaurant to guarantee
+ * at most one client/browser lifecycle mutation runs at a time per tenant.
  */
+async function withRestaurantLock<T>(restaurantId: number, fn: () => Promise<T>): Promise<T> {
+  const validId = assertValidRestaurantId(restaurantId);
+  const previous = operationLocks.get(validId) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = previous.catch(() => undefined).then(() => gate);
+  operationLocks.set(validId, chained);
+
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (operationLocks.get(validId) === chained) {
+      operationLocks.delete(validId);
+    }
+  }
+}
+
 export function classifyError(error: unknown): ErrorKind {
   const msg = errMsg(error);
-  if (/timed?\s*out|timeout/i.test(msg))                                          return 'timeout';
-  if (/detached\s*frame|execution context was destroyed/i.test(msg))              return 'detached_frame';
+  if (/timed?\s*out|timeout/i.test(msg))                                           return 'timeout';
+  if (/detached\s*frame|execution context was destroyed/i.test(msg))               return 'detached_frame';
   if (/target\s*closed|TargetCloseError|browser.*clos|session\s*closed/i.test(msg)) return 'browser_closed';
-  if (/protocol\s*error/i.test(msg))                                              return 'protocol';
+  if (/protocol\s*error/i.test(msg))                                               return 'protocol';
   return 'unknown';
 }
 
-// Patterns that indicate the failure might be recoverable without losing the WA session.
 const RECOVERABLE_ERROR_PATTERNS = [
   /Attempted to use detached Frame/i,
   /Execution context was destroyed/i,
@@ -150,56 +380,210 @@ export function isRecoverableClientFailure(error: unknown): boolean {
   return RECOVERABLE_ERROR_PATTERNS.some((p) => p.test(message));
 }
 
-/**
- * Check whether the underlying Puppeteer browser and page are still alive.
- * Returns false on any access error (treats uncertainty as dead).
- */
-async function isBrowserHealthy(client: Client): Promise<boolean> {
+function isBrowserConnectedSync(client: Client | undefined): boolean {
+  if (!client) return false;
   try {
-    // whatsapp-web.js exposes pupBrowser and pupPage as public properties.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const browser = (client as any).pupBrowser;
-    if (!browser || !browser.isConnected()) return false;
+    return Boolean(browser && browser.isConnected?.());
+  } catch {
+    return false;
+  }
+}
+
+async function isBrowserHealthy(client: Client): Promise<boolean> {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const browser = (client as any).pupBrowser;
+    if (!browser || !browser.isConnected?.()) return false;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const page = (client as any).pupPage;
-    if (!page || page.isClosed()) return false;
+    if (!page || page.isClosed?.()) return false;
     return true;
   } catch {
     return false;
   }
 }
 
-/**
- * Safely destroy a whatsapp-web.js client.
- * TargetCloseError and ProtocolError are expected when the browser is already
- * dead — log them and continue rather than letting them propagate.
- */
-async function safeDestroy(client: Client, restaurantId: number): Promise<void> {
-  // First, attempt to close the page gracefully so destroy() doesn't trip over
-  // an already-closed target.
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const page = (client as any).pupPage;
-    if (page && !page.isClosed()) {
-      await page.close().catch(() => { /* ignore */ });
-    }
-  } catch { /* ignore page.close errors */ }
-
-  try {
-    await client.destroy();
-  } catch (err) {
-    const msg = errMsg(err);
-    if (/TargetCloseError|Target closed|Protocol error|Session closed/i.test(msg)) {
-      // Expected when Chromium crashed/exited before destroy() was called.
-      logger.warn(`[wa] Expected error destroying client for restaurant ${restaurantId} (browser was already dead): ${msg}`);
-    } else {
-      logger.warn(`[wa] Unexpected error destroying client for restaurant ${restaurantId}: ${msg}`);
+function expireQrIfNeeded(rec: RestaurantRecord): void {
+  if (rec.qrCache && rec.qrCache.expiresAt < new Date()) {
+    logger.info(`[qr:cache] QR expired for restaurant ${rec.restaurantId} — clearing expired payload`);
+    rec.qrCache = undefined;
+    rec.qrExpiredSince = true;
+    const managed = clients.get(rec.restaurantId);
+    if (managed) {
+      managed.qrCache = undefined;
     }
   }
 }
 
-function emitStatus(restaurantId: number, status: ClientStatus): void {
-  io?.to(`restaurant_${restaurantId}`).emit('whatsapp:status', { restaurantId, status });
+export function buildDiagnostics(restaurantId: number): WhatsAppDiagnostics {
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  expireQrIfNeeded(rec);
+
+  const storage = inspectSessionStorage(validId);
+  const managed = clients.get(validId);
+  const legacyStatus = toLegacyStatus(rec.lifecycleState, rec.hasEverInitialized);
+
+  let qrStatus: 'none' | 'generating' | 'active' | 'expired' = 'none';
+  if (rec.qrCache) {
+    qrStatus = 'active';
+  } else if (rec.qrExpiredSince) {
+    qrStatus = 'expired';
+  } else if (rec.lifecycleState === 'starting' && rec.clientInitState === 'waiting_qr') {
+    qrStatus = 'generating';
+  }
+
+  return {
+    restaurantId: validId,
+    lifecycleState: rec.lifecycleState,
+    status: legacyStatus,
+    clientInitState: rec.clientInitState,
+    existingSessionDetected: storage.exists,
+    sessionHasAuthArtifacts: storage.hasAuthArtifacts,
+    lockFilesDetected: storage.lockFilesPresent.length > 0,
+    qrState: {
+      status: qrStatus,
+      qr: rec.qrCache?.qr ?? null,
+      generatedAt: rec.qrCache?.generatedAt.toISOString() ?? null,
+      expiresAt: rec.qrCache?.expiresAt.toISOString() ?? null,
+    },
+    lastHeartbeatAt: rec.lastHeartbeatAt,
+    lastAttemptAt: rec.lastAttemptAt,
+    lastConnectedAt: rec.lastConnectedAt,
+    lastError: rec.lastError,
+    retryAttempt: rec.retryCount,
+    maxRetryAttempts: MAX_AUTO_RECONNECT,
+    activeClientPresent: Boolean(managed),
+    browserConnected: isBrowserConnectedSync(managed?.client),
+  };
+}
+
+function syncManagedStatus(rec: RestaurantRecord): void {
+  const managed = clients.get(rec.restaurantId);
+  const legacy = toLegacyStatus(rec.lifecycleState, rec.hasEverInitialized);
+  if (managed && legacy !== 'not_initialised') {
+    managed.status = legacy;
+  }
+}
+
+function emitStatus(restaurantId: number): void {
+  const diagnostics = buildDiagnostics(restaurantId);
+  const payload = {
+    restaurantId,
+    status: diagnostics.status,
+    lifecycleState: diagnostics.lifecycleState,
+    diagnostics,
+  };
+  io?.to(`restaurant_${restaurantId}`).emit('whatsapp:status', payload);
+}
+
+/**
+ * Safely destroy a whatsapp-web.js client with bounded timeouts and child-process kill fallback.
+ * Never allows a dead/wedged Chromium process to remain orphaned holding SingletonLock.
+ */
+async function safeDestroy(client: Client, restaurantId: number): Promise<void> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const browser = (client as any)?.pupBrowser;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const page = (client as any)?.pupPage;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const proc: any = typeof browser?.process === 'function' ? browser.process() : null;
+
+  try {
+    if (page && !page.isClosed?.()) {
+      await withTimeout(
+        Promise.resolve(page.close()).catch(() => undefined),
+        2_000,
+        'page.close timeout',
+      ).catch(() => undefined);
+    }
+  } catch { /* ignore */ }
+
+  try {
+    await withTimeout(
+      client.destroy(),
+      runtimeConfig.destroyTimeoutMs,
+      'client.destroy timeout',
+    );
+  } catch (err) {
+    const msg = errMsg(err);
+    if (/TargetCloseError|Target closed|Protocol error|Session closed|timeout/i.test(msg)) {
+      logger.warn(`[wa] Cleanup destroy notice for restaurant ${restaurantId}: ${msg}`);
+    } else {
+      logger.warn(`[wa] Unexpected error destroying client for restaurant ${restaurantId}: ${msg}`);
+    }
+  }
+
+  // Ensure underlying Chromium process is terminated if browser.close() hung
+  try {
+    if (proc && !proc.killed && proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await new Promise((r) => setTimeout(r, 250));
+      if (proc.exitCode === null) {
+        proc.kill('SIGKILL');
+      }
+    }
+  } catch { /* ignore already-exited process */ }
+
+  // Remove any leftover dead lock files without touching session auth data
+  try {
+    cleanupStaleChromiumLocks(restaurantId);
+  } catch { /* ignore */ }
+}
+
+function buildErrorExplanation(code: string, detail?: string): DiagnosticError {
+  const occurredAt = new Date().toISOString();
+  switch (code) {
+    case 'STARTUP_TIMEOUT':
+      return {
+        code,
+        message:
+          'WhatsApp client startup timed out after 45 seconds. Saved session data was preserved. Click Retry Connection, or use Disconnect Old Session followed by Generate New QR.',
+        recoverable: true,
+        occurredAt,
+      };
+    case 'SESSION_EXPIRED':
+      return {
+        code,
+        message:
+          'WhatsApp session expired or was unlinked from your phone. Use Disconnect Old Session or Generate New QR to link again.',
+        recoverable: true,
+        occurredAt,
+      };
+    case 'AUTH_FAILURE':
+      return {
+        code,
+        message:
+          `WhatsApp rejected the saved session${detail ? ` (${detail})` : ''}. Use Disconnect Old Session and Generate New QR to re-authenticate.`,
+        recoverable: true,
+        occurredAt,
+      };
+    case 'BROWSER_LAUNCH_FAILED':
+      return {
+        code,
+        message:
+          `Failed to launch headless browser for WhatsApp${detail ? `: ${detail}` : ''}. Click Retry Connection, or Disconnect Old Session and Generate New QR.`,
+        recoverable: true,
+        occurredAt,
+      };
+    case 'RETRY_EXHAUSTED':
+      return {
+        code,
+        message:
+          `Automatic reconnection stopped after ${MAX_AUTO_RECONNECT} attempts${detail ? ` (${detail})` : ''}. Saved session was kept; click Retry Connection or Generate New QR.`,
+        recoverable: true,
+        occurredAt,
+      };
+    default:
+      return {
+        code,
+        message: detail || 'WhatsApp client encountered an unexpected error. Try Refresh Status or Retry Connection.',
+        recoverable: true,
+        occurredAt,
+      };
+  }
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────────
@@ -208,221 +592,742 @@ export function setSocketIO(socketServer: SocketIOServer): void {
   io = socketServer;
 }
 
-export function getClientStatus(restaurantId: number): ClientStatus | 'not_initialised' {
-  return clients.get(restaurantId)?.status ?? 'not_initialised';
+/** Test-only runtime override for deterministic lifecycle/timeout/concurrency testing. */
+export function __configureRuntimeForTests(overrides: Partial<RuntimeConfig> | null): void {
+  if (!overrides) {
+    runtimeConfig = {
+      clientFactory: defaultClientFactory,
+      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+      qrTtlMs: DEFAULT_QR_TTL_MS,
+      destroyTimeoutMs: DEFAULT_DESTROY_TIMEOUT_MS,
+      logoutTimeoutMs: DEFAULT_LOGOUT_TIMEOUT_MS,
+      heartbeatIntervalMs: DEFAULT_HEARTBEAT_INTERVAL_MS,
+      reconnectBaseDelayMs: 5_000,
+    };
+    return;
+  }
+  runtimeConfig = { ...runtimeConfig, ...overrides };
+}
+
+/** Test-only full in-memory reset (does not touch production files). */
+export async function __resetAllForTests(): Promise<void> {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  for (const [id, managed] of Array.from(clients.entries())) {
+    await safeDestroy(managed.client, id);
+  }
+  clients.clear();
+  records.clear();
+  reconnectingIds.clear();
+  activeInitPromises.clear();
+  operationLocks.clear();
+  globalAttemptCounter = 0;
 }
 
 /**
- * Return the full QR status for a restaurant — used by the REST endpoint.
- * Evicts expired cache entries lazily and logs the expiry.
+ * Boot-time non-destructive scan of saved session directories.
+ * Never modifies or deletes saved sessions; surfaces existingSessionDetected accurately.
  */
+export function hydrateDiskSessions(): number[] {
+  const discovered = listSavedSessionRestaurantIds();
+  for (const id of discovered) {
+    const rec = getOrCreateRecord(id);
+    if (!clients.has(id)) {
+      rec.lifecycleState = 'disconnected';
+      rec.clientInitState = 'idle';
+    }
+  }
+  if (discovered.length > 0) {
+    logger.info(`[session-store] Detected ${discovered.length} saved session(s) on disk (not auto-deleted): [${discovered.join(', ')}]`);
+  }
+  return discovered;
+}
+
+export function startHeartbeatMonitor(): void {
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(() => {
+    void runHeartbeatSweep();
+  }, runtimeConfig.heartbeatIntervalMs);
+  heartbeatTimer.unref?.();
+}
+
+export async function runHeartbeatSweep(): Promise<void> {
+  for (const [restaurantId, managed] of Array.from(clients.entries())) {
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.lifecycleState !== 'connected') continue;
+    try {
+      await probeLiveClientHealth(restaurantId, managed, rec);
+    } catch (err) {
+      logger.warn(`[heartbeat] Sweep error for restaurant ${restaurantId}: ${errMsg(err)}`);
+    }
+  }
+}
+
+async function probeLiveClientHealth(
+  restaurantId: number,
+  managed: ManagedClient,
+  rec: RestaurantRecord,
+): Promise<void> {
+  if (rec.activeAttemptId !== managed.attemptId) return;
+
+  const healthy = await isBrowserHealthy(managed.client);
+  if (!healthy) {
+    logger.warn(`[heartbeat] Dead browser detected for restaurant ${restaurantId}`);
+    await handleSessionDisconnect(managed, 'BROWSER_HEARTBEAT_FAILED');
+    return;
+  }
+
+  let waState: string | null = null;
+  try {
+    waState = await withTimeout(
+      Promise.resolve(managed.client.getState()),
+      4_000,
+      'WA getState timeout',
+    );
+  } catch {
+    // Transient CDP slowness while browser is connected; do not evict healthy session.
+    return;
+  }
+
+  if (rec.activeAttemptId !== managed.attemptId) return;
+
+  if (waState === 'CONNECTED') {
+    rec.lastHeartbeatAt = new Date().toISOString();
+    return;
+  }
+
+  if (waState === 'UNPAIRED' || waState === 'UNPAIRED_IDLE') {
+    await handleRemoteInvalidation(managed, waState);
+  }
+}
+
+export function getClientStatus(restaurantId: number): ClientStatus | 'not_initialised' {
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  return toLegacyStatus(rec.lifecycleState, rec.hasEverInitialized);
+}
+
+export function getLifecycleState(restaurantId: number): LifecycleState {
+  return getOrCreateRecord(restaurantId).lifecycleState;
+}
+
+export function getDiagnostics(restaurantId: number): WhatsAppDiagnostics {
+  return buildDiagnostics(restaurantId);
+}
+
 export function getQrStatus(restaurantId: number): QrStatus {
-  const managed = clients.get(restaurantId);
-  if (!managed) {
-    return { status: 'not_initialised', qr: null, generatedAt: null, expiresAt: null };
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  expireQrIfNeeded(rec);
+
+  // Transition qr_ready -> waiting_for_scan when a non-expired QR is observed via REST poll
+  if (rec.lifecycleState === 'qr_ready' && rec.qrCache) {
+    rec.lifecycleState = 'waiting_for_scan';
+    syncManagedStatus(rec);
   }
 
-  // Lazy expiry check
-  if (managed.qrCache && managed.qrCache.expiresAt < new Date()) {
-    logger.info(`[qr:cache] QR expired for restaurant ${restaurantId} — clearing cache`);
-    managed.qrCache = undefined;
-    if (managed.status === 'qr_pending') managed.status = 'initialising';
-  }
-
-  const cache = managed.qrCache;
+  const diagnostics = buildDiagnostics(validId);
   return {
-    status:      managed.status,
-    qr:          cache?.qr          ?? null,
-    generatedAt: cache?.generatedAt.toISOString() ?? null,
-    expiresAt:   cache?.expiresAt.toISOString()   ?? null,
+    status: diagnostics.status,
+    lifecycleState: diagnostics.lifecycleState,
+    qr: diagnostics.qrState.qr,
+    generatedAt: diagnostics.qrState.generatedAt,
+    expiresAt: diagnostics.qrState.expiresAt,
+    diagnostics,
   };
 }
 
-/**
- * Return the cached QR string if the client is qr_pending and the QR has not
- * expired.  Used to re-deliver the QR to late-joining Socket.IO sockets.
- */
 export function getPendingQr(restaurantId: number): string | undefined {
-  const managed = clients.get(restaurantId);
-  if (!managed?.qrCache) return undefined;
-  if (managed.qrCache.expiresAt < new Date()) {
-    logger.info(`[qr:cache] QR expired (getPendingQr) for restaurant ${restaurantId} — clearing cache`);
-    managed.qrCache = undefined;
-    return undefined;
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  expireQrIfNeeded(rec);
+  if (rec.qrCache && (rec.lifecycleState === 'qr_ready' || rec.lifecycleState === 'waiting_for_scan')) {
+    return rec.qrCache.qr;
   }
-  if (managed.status === 'qr_pending') return managed.qrCache.qr;
   return undefined;
 }
 
+export function markQrDeliveredToSubscriber(restaurantId: number): void {
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = records.get(validId);
+  if (!rec) return;
+  expireQrIfNeeded(rec);
+  if (rec.lifecycleState === 'qr_ready' && rec.qrCache) {
+    rec.lifecycleState = 'waiting_for_scan';
+    syncManagedStatus(rec);
+    emitStatus(validId);
+  }
+}
+
 export function getReadyClient(restaurantId: number): Client {
-  const managed = clients.get(restaurantId);
-  if (!managed) throw new Error(`No client found for restaurant ${restaurantId}`);
-  if (managed.status !== 'connected')
-    throw new Error(`WhatsApp not connected for restaurant ${restaurantId} (status: ${managed.status})`);
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  const managed = clients.get(validId);
+  if (!managed) throw new Error(`No client found for restaurant ${validId}`);
+  if (rec.lifecycleState !== 'connected') {
+    throw new Error(`WhatsApp not connected for restaurant ${validId} (status: ${rec.lifecycleState})`);
+  }
   return managed.client;
 }
 
 export function getAllStatuses(): Record<number, ClientStatus | 'not_initialised'> {
   const result: Record<number, ClientStatus | 'not_initialised'> = {};
-  for (const [id, managed] of clients.entries()) {
-    result[id] = managed.status;
+  for (const [id, rec] of records.entries()) {
+    result[id] = toLegacyStatus(rec.lifecycleState, rec.hasEverInitialized);
   }
   return result;
 }
 
-export async function destroyClient(restaurantId: number, wipeSession = true): Promise<void> {
-  const managed = clients.get(restaurantId);
-  if (!managed) return;
+export async function refreshStatus(restaurantId: number): Promise<WhatsAppDiagnostics> {
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  const managed = clients.get(validId);
 
-  await safeDestroy(managed.client, restaurantId);
-
-  clients.delete(restaurantId);
-  reconnectingIds.delete(restaurantId);
-
-  // Only wipe session files when explicitly requested (user-initiated disconnect).
-  // Internal teardown before a reconnect always passes wipeSession=false so that
-  // LocalAuth can reuse the existing session without requiring a new QR scan.
-  if (wipeSession) {
-    deleteSessionFiles(restaurantId);
-    logger.info(`[wa] Client destroyed and session wiped for restaurant ${restaurantId}`);
-  } else {
-    logger.info(`[wa] Client destroyed (session kept) for restaurant ${restaurantId}`);
+  if (managed && rec.lifecycleState === 'connected') {
+    await probeLiveClientHealth(validId, managed, rec);
+  } else if (managed && (rec.lifecycleState === 'qr_ready' || rec.lifecycleState === 'waiting_for_scan')) {
+    const healthy = await isBrowserHealthy(managed.client);
+    if (!healthy) {
+      await cleanupDeadClient(validId, managed, 'error', buildErrorExplanation('BROWSER_LAUNCH_FAILED', 'QR browser closed unexpectedly'));
+    }
   }
+
+  return buildDiagnostics(validId);
 }
 
-// ── Init ───────────────────────────────────────────────────────────────────────
-
-export async function initClient(restaurantId: number): Promise<void> {
-  if (clients.has(restaurantId)) {
-    const existing = clients.get(restaurantId)!;
-    if (existing.status === 'connected' || existing.status === 'connecting') {
-      logger.info(`[wa] Client for restaurant ${restaurantId} already active (${existing.status})`);
-      return;
-    }
-    // Tear down the dead client, keeping session files so LocalAuth can reuse them.
-    await destroyClient(restaurantId, false);
+async function cleanupDeadClient(
+  restaurantId: number,
+  managed: ManagedClient | undefined,
+  nextState: LifecycleState,
+  error: DiagnosticError | null,
+): Promise<void> {
+  const rec = getOrCreateRecord(restaurantId);
+  if (managed && rec.activeAttemptId !== managed.attemptId) {
+    return;
   }
 
-  logger.info(`[wa] Initialising WhatsApp client for restaurant ${restaurantId}`);
+  rec.activeAttemptId = ++globalAttemptCounter;
+  rec.lifecycleState = nextState;
+  rec.clientInitState = 'destroying';
+  rec.qrCache = undefined;
+  rec.qrExpiredSince = false;
+  rec.lastError = error;
 
-  const dataPath = getSessionDataPath(restaurantId);
+  if (managed) {
+    clients.delete(restaurantId);
+    await safeDestroy(managed.client, restaurantId);
+  } else {
+    cleanupStaleChromiumLocks(restaurantId);
+  }
 
-  const puppeteerArgs = [
-    '--no-sandbox',
-    '--disable-setuid-sandbox',
-    '--disable-dev-shm-usage',
-    '--disable-accelerated-2d-canvas',
-    '--no-first-run',
-    '--no-zygote',
-    '--single-process',
-    '--disable-gpu',
-  ];
+  rec.clientInitState = 'idle';
+  reconnectingIds.delete(restaurantId);
+  emitStatus(restaurantId);
+}
 
-  const client = new Client({
-    authStrategy: new LocalAuth({
-      clientId: `restaurant_${restaurantId}`,
+/**
+ * Destroy active client wrapper.
+ * `wipeSession=false` preserves saved LocalAuth files.
+ * `wipeSession=true` is ONLY allowed from explicit operator disconnect / fresh_qr flows.
+ */
+export async function destroyClient(restaurantId: number, wipeSession = false): Promise<void> {
+  const validId = assertValidRestaurantId(restaurantId);
+  const rec = getOrCreateRecord(validId);
+  const managed = clients.get(validId);
+
+  rec.activeAttemptId = ++globalAttemptCounter;
+  rec.clientInitState = 'destroying';
+  rec.qrCache = undefined;
+  rec.qrExpiredSince = false;
+
+  if (managed) {
+    clients.delete(validId);
+    await safeDestroy(managed.client, validId);
+  } else {
+    cleanupStaleChromiumLocks(validId);
+  }
+
+  reconnectingIds.delete(validId);
+
+  if (wipeSession) {
+    deleteSessionFiles(validId);
+    logger.info(`[wa] Client destroyed and session wiped for restaurant ${validId}`);
+  } else {
+    logger.info(`[wa] Client destroyed (session kept) for restaurant ${validId}`);
+  }
+
+  rec.clientInitState = 'idle';
+}
+
+export async function disconnectClient(restaurantId: number): Promise<DisconnectResult> {
+  const validId = assertValidRestaurantId(restaurantId);
+
+  return withRestaurantLock(validId, async () => {
+    const rec = getOrCreateRecord(validId);
+    const managed = clients.get(validId);
+    let loggedOutRemote = false;
+
+    rec.activeAttemptId = ++globalAttemptCounter;
+    rec.clientInitState = 'destroying';
+    rec.qrCache = undefined;
+    rec.qrExpiredSince = false;
+    rec.retryCount = 0;
+    reconnectingIds.delete(validId);
+    emitStatus(validId);
+
+    if (managed) {
+      const healthy = await isBrowserHealthy(managed.client);
+      if (healthy && (rec.lifecycleState === 'connected' || rec.lifecycleState === 'authenticating')) {
+        try {
+          await withTimeout(
+            managed.client.logout(),
+            runtimeConfig.logoutTimeoutMs,
+            'logout timeout',
+          );
+          loggedOutRemote = true;
+          logger.info(`[wa] Remote WhatsApp logout completed for restaurant ${validId}`);
+        } catch (err) {
+          logger.warn(`[wa] Remote logout did not complete cleanly for restaurant ${validId}: ${errMsg(err)}`);
+        }
+      }
+      clients.delete(validId);
+      await safeDestroy(managed.client, validId);
+    }
+
+    deleteSessionFiles(validId);
+    rec.hasEverInitialized = true;
+    rec.lifecycleState = 'disconnected';
+    rec.clientInitState = 'idle';
+    rec.lastError = null;
+    emitStatus(validId);
+
+    const diagnostics = buildDiagnostics(validId);
+    return {
+      success: true,
+      restaurantId: validId,
+      loggedOutRemote,
+      sessionCleared: !diagnostics.existingSessionDetected,
+      status: diagnostics.status,
+      lifecycleState: diagnostics.lifecycleState,
+      diagnostics,
+    };
+  });
+}
+
+// ── Init & Recovery Entrypoint ─────────────────────────────────────────────────
+
+export interface InitClientOptions {
+  mode?: ConnectMode;
+}
+
+export async function initClient(
+  restaurantId: number,
+  options: InitClientOptions = {},
+): Promise<ConnectResult> {
+  const validId = assertValidRestaurantId(restaurantId);
+  const mode: ConnectMode = options.mode === 'fresh_qr' ? 'fresh_qr' : 'resume';
+
+  // Fast idempotency check if startup is already actively running for this restaurant.
+  const inFlight = activeInitPromises.get(validId);
+  if (inFlight && mode === 'resume') {
+    logger.info(`[wa] Startup already in progress for restaurant ${validId} — joining single-flight run`);
+    const diag = buildDiagnostics(validId);
+    return {
+      success: true,
+      started: false,
+      inProgress: true,
+      restaurantId: validId,
+      status: diag.status,
+      lifecycleState: diag.lifecycleState,
+      diagnostics: diag,
+    };
+  }
+
+  const runPromise = withRestaurantLock(validId, async () => {
+    const rec = getOrCreateRecord(validId);
+    const existing = clients.get(validId);
+
+    if (existing) {
+      const healthy = await isBrowserHealthy(existing.client);
+      if (rec.lifecycleState === 'connected' && healthy) {
+        if (mode === 'fresh_qr') {
+          const diag = buildDiagnostics(validId);
+          return {
+            success: false,
+            started: false,
+            conflict: true,
+            errorCode: 'SESSION_STILL_ACTIVE',
+            error:
+              'WhatsApp is currently connected. Click Disconnect Old Session first before generating a new QR code.',
+            restaurantId: validId,
+            status: diag.status,
+            lifecycleState: diag.lifecycleState,
+            diagnostics: diag,
+          };
+        }
+        const diag = buildDiagnostics(validId);
+        return {
+          success: true,
+          started: false,
+          restaurantId: validId,
+          status: diag.status,
+          lifecycleState: diag.lifecycleState,
+          diagnostics: diag,
+        };
+      }
+
+      if (rec.lifecycleState === 'authenticating' && healthy) {
+        if (mode === 'fresh_qr') {
+          const diag = buildDiagnostics(validId);
+          return {
+            success: false,
+            started: false,
+            conflict: true,
+            errorCode: 'AUTH_IN_PROGRESS',
+            error: 'Authentication is already in progress. Wait a few seconds or Disconnect Old Session first.',
+            restaurantId: validId,
+            status: diag.status,
+            lifecycleState: diag.lifecycleState,
+            diagnostics: diag,
+          };
+        }
+        const diag = buildDiagnostics(validId);
+        return {
+          success: true,
+          started: false,
+          inProgress: true,
+          restaurantId: validId,
+          status: diag.status,
+          lifecycleState: diag.lifecycleState,
+          diagnostics: diag,
+        };
+      }
+
+      if ((rec.lifecycleState === 'starting' || rec.lifecycleState === 'reconnecting') && mode === 'resume') {
+        const diag = buildDiagnostics(validId);
+        return {
+          success: true,
+          started: false,
+          inProgress: true,
+          restaurantId: validId,
+          status: diag.status,
+          lifecycleState: diag.lifecycleState,
+          diagnostics: diag,
+        };
+      }
+
+      // Tear down any inactive/wedged/old-QR client cleanly BEFORE starting a new one.
+      // Only wipe session files if operator explicitly selected fresh_qr.
+      await destroyClient(validId, mode === 'fresh_qr');
+    } else if (mode === 'fresh_qr') {
+      // Confirmed no live client exists — safe to perform explicit destructive reset.
+      deleteSessionFiles(validId);
+    }
+
+    // Re-verify no live client remains before launching Chromium.
+    if (clients.has(validId)) {
+      const diag = buildDiagnostics(validId);
+      return {
+        success: false,
+        started: false,
+        conflict: true,
+        errorCode: 'CLIENT_ALREADY_EXISTS',
+        error: 'An active WhatsApp client is already running for this restaurant.',
+        restaurantId: validId,
+        status: diag.status,
+        lifecycleState: diag.lifecycleState,
+        diagnostics: diag,
+      };
+    }
+
+    rec.hasEverInitialized = true;
+    rec.lifecycleState = 'starting';
+    rec.clientInitState = 'locking_check';
+    rec.lastAttemptAt = new Date().toISOString();
+    rec.lastError = null;
+    rec.qrCache = undefined;
+    rec.qrExpiredSince = false;
+    rec.retryCount = mode === 'fresh_qr' ? 0 : rec.retryCount;
+
+    const lockCheck = cleanupStaleChromiumLocks(validId);
+    if (lockCheck.activeLocksRemaining.length > 0) {
+      rec.lifecycleState = 'error';
+      rec.clientInitState = 'idle';
+      rec.lastError = buildErrorExplanation(
+        'LOCK_CONTENTION',
+        'A browser profile lock is held by a running Chromium process. Click Disconnect Old Session or wait a few seconds and retry.',
+      );
+      emitStatus(validId);
+      const diag = buildDiagnostics(validId);
+      return {
+        success: false,
+        started: false,
+        errorCode: 'LOCK_CONTENTION',
+        error: rec.lastError.message,
+        restaurantId: validId,
+        status: diag.status,
+        lifecycleState: diag.lifecycleState,
+        diagnostics: diag,
+      };
+    }
+
+    const attemptId = ++globalAttemptCounter;
+    rec.activeAttemptId = attemptId;
+    rec.clientInitState = 'launching_browser';
+    emitStatus(validId);
+
+    const dataPath = getSessionDataPath(validId);
+    const puppeteerArgs = [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-accelerated-2d-canvas',
+      '--no-first-run',
+      '--disable-gpu',
+      ...(process.env.WA_PUPPETEER_SINGLE_PROCESS === 'true'
+        ? ['--no-zygote', '--single-process']
+        : []),
+    ];
+
+    const client = runtimeConfig.clientFactory({
+      restaurantId: validId,
       dataPath,
-    }),
-    puppeteer: {
-      headless: true,
-      args: puppeteerArgs,
-      // Raise CDP protocol timeout from the default 30 s to 5 min.
-      // This prevents Runtime.callFunctionOn timeouts from destroying
-      // healthy clients during brief slowdowns.
-      protocolTimeout: 300_000,
-      ...(CHROMIUM_PATH ? { executablePath: CHROMIUM_PATH } : {}),
-    },
+      puppeteerArgs,
+      chromiumPath: CHROMIUM_PATH,
+    });
+
+    const managed: ManagedClient = {
+      restaurantId: validId,
+      attemptId,
+      client,
+      status: 'initialising',
+      retryCount: rec.retryCount,
+    };
+
+    clients.set(validId, managed);
+
+    // Wait for either the first lifecycle milestone (qr / authenticated / ready / auth_failure / disconnected)
+    // OR the bounded startup timeout.
+    let resolveMilestone!: (outcome: { ok: boolean; errorCode?: string; error?: string }) => void;
+    const milestonePromise = new Promise<{ ok: boolean; errorCode?: string; error?: string }>((resolve) => {
+      resolveMilestone = resolve;
+    });
+
+    attachClientEventHandlers(managed, (outcome) => {
+      resolveMilestone(outcome);
+    });
+
+    // Launch in background under lock protection, keeping the startup promise
+    // tracked for bounded timeout cleanup without holding the mutex after launch starts.
+    const launchExecution = (async () => {
+      try {
+        if (rec.activeAttemptId === attemptId) {
+          rec.clientInitState = 'loading_wa_web';
+          emitStatus(validId);
+        }
+        await client.initialize();
+        if (rec.activeAttemptId === attemptId && rec.lifecycleState === 'starting') {
+          rec.clientInitState = 'waiting_qr';
+          emitStatus(validId);
+        }
+      } catch (err) {
+        if (rec.activeAttemptId !== attemptId) return;
+        const msg = errMsg(err);
+        logger.error(`[wa] client.initialize() threw for restaurant ${validId}`, { error: msg });
+        const errObj = buildErrorExplanation('BROWSER_LAUNCH_FAILED', msg);
+        await cleanupDeadClient(validId, managed, 'error', errObj);
+        resolveMilestone({ ok: false, errorCode: 'BROWSER_LAUNCH_FAILED', error: errObj.message });
+      }
+    })();
+
+    // Bounded startup watchdog (default 45s) — guarantees startup never hangs forever.
+    const watchdogTimer = setTimeout(() => {
+      if (rec.activeAttemptId !== attemptId) return;
+      if (rec.lifecycleState !== 'starting' && rec.lifecycleState !== 'reconnecting') return;
+
+      logger.error(
+        `[wa] Startup timeout (${runtimeConfig.startupTimeoutMs}ms) reached for restaurant ${validId} (initState=${rec.clientInitState})`,
+      );
+      const errObj = buildErrorExplanation('STARTUP_TIMEOUT');
+      void cleanupDeadClient(validId, managed, 'error', errObj).finally(() => {
+        resolveMilestone({ ok: false, errorCode: 'STARTUP_TIMEOUT', error: errObj.message });
+      });
+    }, runtimeConfig.startupTimeoutMs);
+    watchdogTimer.unref?.();
+
+    void launchExecution.finally(() => {
+      // Wait for milestone or watchdog cleanup to clear timer
+    });
+
+    void milestonePromise.finally(() => {
+      clearTimeout(watchdogTimer);
+    });
+
+    // Return promptly if an immediate launch error or immediate milestone happened within 150ms,
+    // otherwise report `starting` immediately so HTTP /connect stays responsive while UI polls & listens via Socket.IO.
+    await Promise.race([
+      milestonePromise,
+      new Promise((r) => setTimeout(r, 150)),
+    ]);
+
+    const diag = buildDiagnostics(validId);
+    const failedImmediately = diag.lifecycleState === 'error' || diag.lifecycleState === 'session_expired';
+    return {
+      success: !failedImmediately,
+      started: true,
+      ...(failedImmediately && diag.lastError
+        ? { errorCode: diag.lastError.code, error: diag.lastError.message }
+        : {}),
+      restaurantId: validId,
+      status: diag.status,
+      lifecycleState: diag.lifecycleState,
+      diagnostics: diag,
+    };
   });
 
-  const managed: ManagedClient = {
-    restaurantId,
-    client,
-    status: 'initialising',
-    retryCount: 0,
-  };
-
-  clients.set(restaurantId, managed);
-  attachClientEventHandlers(managed);
-
+  activeInitPromises.set(validId, runPromise);
   try {
-    await client.initialize();
-  } catch (err) {
-    logger.error(`[wa] client.initialize() threw for restaurant ${restaurantId}`, {
-      error: errMsg(err),
-    });
-    managed.status = 'auth_failed';
-    emitStatus(restaurantId, 'auth_failed');
-    clients.delete(restaurantId);
-    throw err;
+    return await runPromise;
+  } finally {
+    if (activeInitPromises.get(validId) === runPromise) {
+      activeInitPromises.delete(validId);
+    }
   }
 }
 
 // ── Event handlers ─────────────────────────────────────────────────────────────
 
-function attachClientEventHandlers(managed: ManagedClient): void {
-  const { client, restaurantId } = managed;
+async function handleRemoteInvalidation(managed: ManagedClient, reason: string): Promise<void> {
+  const { restaurantId, attemptId } = managed;
+  const rec = getOrCreateRecord(restaurantId);
+  if (rec.activeAttemptId !== attemptId) return;
 
-  client.on('qr', (qr) => {
-    managed.status = 'qr_pending';
+  logger.warn(`[wa] Remote session invalidation for restaurant ${restaurantId}: ${reason}`);
+  reconnectingIds.delete(restaurantId);
+  rec.retryCount = 0;
+
+  // Safeguard #1: never blindly delete files if unsure — only mark session_expired
+  // and cleanly shut down the headless browser so the operator can inspect & trigger fresh QR.
+  await cleanupDeadClient(
+    restaurantId,
+    managed,
+    'session_expired',
+    buildErrorExplanation('SESSION_EXPIRED'),
+  );
+}
+
+async function handleSessionDisconnect(managed: ManagedClient, reason: string): Promise<void> {
+  const { restaurantId, attemptId } = managed;
+  const rec = getOrCreateRecord(restaurantId);
+  if (rec.activeAttemptId !== attemptId) return;
+
+  if (reason === 'LOGOUT' || reason === 'UNPAIRED' || reason === 'UNPAIRED_IDLE') {
+    await handleRemoteInvalidation(managed, reason);
+    return;
+  }
+
+  // Transient disconnect — transition to reconnecting and schedule bounded retry
+  await scheduleReconnect(managed, reason);
+}
+
+function attachClientEventHandlers(
+  managed: ManagedClient,
+  onMilestone?: (outcome: { ok: boolean; errorCode?: string; error?: string }) => void,
+): void {
+  const { client, restaurantId, attemptId } = managed;
+  let milestoneSettled = false;
+  const settle = (outcome: { ok: boolean; errorCode?: string; error?: string }) => {
+    if (!milestoneSettled) {
+      milestoneSettled = true;
+      onMilestone?.(outcome);
+    }
+  };
+
+  client.on('qr', (qr: string) => {
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
+
     const now = new Date();
-    managed.qrCache = { qr, generatedAt: now, expiresAt: new Date(now.getTime() + QR_TTL_MS) };
+    const expiresAt = new Date(now.getTime() + runtimeConfig.qrTtlMs);
+    const cache: QrCache = { qr, generatedAt: now, expiresAt };
+    rec.qrCache = cache;
+    rec.qrExpiredSince = false;
+    managed.qrCache = cache;
+    rec.clientInitState = 'waiting_qr';
+    rec.lastError = null;
+
     const room = `restaurant_${restaurantId}`;
     const roomSize = io?.sockets.adapter.rooms.get(room)?.size ?? 0;
+    rec.lifecycleState = roomSize > 0 ? 'waiting_for_scan' : 'qr_ready';
+    syncManagedStatus(rec);
+
     logger.info(
-      `[qr:cache] QR cached for restaurant ${restaurantId} — length=${qr.length} expiresAt=${managed.qrCache.expiresAt.toISOString()}`,
+      `[wa:qr] QR generated for restaurant ${restaurantId} — state=${rec.lifecycleState} subscribers=${roomSize}`,
     );
-    logger.info(
-      `[wa:qr] QR generated for restaurant ${restaurantId} — length=${qr.length} room=${room} subscribers=${roomSize}`,
-    );
-    io?.to(room).emit('whatsapp:qr', { restaurantId, qr });
-    logger.info(`[qr:socket] QR served via Socket.IO to ${roomSize} subscriber(s) in room ${room}`);
-    emitStatus(restaurantId, 'qr_pending');
-    if (roomSize === 0) {
-      logger.warn(
-        `[wa:qr] No Socket.IO subscribers in room ${room} — QR cached; will be served via REST poll or re-delivered on socket join.`,
-      );
-    }
+
+    io?.to(room).emit('whatsapp:qr', {
+      restaurantId,
+      qr,
+      generatedAt: now.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+    });
+    emitStatus(restaurantId);
+    settle({ ok: true });
   });
 
   client.on('authenticated', () => {
-    managed.status = 'connecting';
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
+
+    rec.lifecycleState = 'authenticating';
+    rec.clientInitState = 'injecting';
+    rec.qrCache = undefined;
+    rec.qrExpiredSince = false;
     managed.qrCache = undefined;
+    rec.lastError = null;
+    syncManagedStatus(rec);
     logger.info(`[wa] Restaurant ${restaurantId} authenticated`);
-    logger.info(`[qr:cache] QR cache cleared (authenticated) for restaurant ${restaurantId}`);
-    emitStatus(restaurantId, 'connecting');
+    emitStatus(restaurantId);
+    settle({ ok: true });
   });
 
-  client.on('auth_failure', (msg) => {
-    managed.status = 'auth_failed';
-    managed.qrCache = undefined;
+  client.on('auth_failure', (msg: string) => {
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
+
     logger.error(`[wa] Auth failure for restaurant ${restaurantId}: ${msg}`);
-    logger.info(`[qr:cache] QR cache cleared (auth_failure) for restaurant ${restaurantId}`);
-    emitStatus(restaurantId, 'auth_failed');
-    // WhatsApp explicitly rejected the stored session — the files are no longer
-    // valid, so delete them so the next initClient starts fresh with a new QR.
-    deleteSessionFiles(restaurantId);
-    clients.delete(restaurantId);
-    reconnectingIds.delete(restaurantId);
+    const errObj = buildErrorExplanation('AUTH_FAILURE', msg);
+    void cleanupDeadClient(restaurantId, managed, 'session_expired', errObj).finally(() => {
+      settle({ ok: false, errorCode: 'AUTH_FAILURE', error: errObj.message });
+    });
   });
 
   client.on('ready', () => {
-    managed.status = 'connected';
-    managed.retryCount = 0;
-    managed.qrCache = undefined;
-    // Clear the in-progress guard so future reconnects are allowed.
-    reconnectingIds.delete(restaurantId);
-    logger.info(`[wa] WhatsApp ready for restaurant ${restaurantId}`);
-    logger.info(`[qr:cache] QR cache cleared (ready) for restaurant ${restaurantId}`);
-    emitStatus(restaurantId, 'connected');
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
 
-    // Attach Puppeteer-level resilience listeners now that pupBrowser/pupPage exist.
+    rec.lifecycleState = 'connected';
+    rec.clientInitState = 'ready';
+    rec.retryCount = 0;
+    managed.retryCount = 0;
+    rec.qrCache = undefined;
+    rec.qrExpiredSince = false;
+    managed.qrCache = undefined;
+    rec.lastError = null;
+    const nowIso = new Date().toISOString();
+    rec.lastConnectedAt = nowIso;
+    rec.lastHeartbeatAt = nowIso;
+    reconnectingIds.delete(restaurantId);
+    syncManagedStatus(rec);
+
+    logger.info(`[wa] WhatsApp ready for restaurant ${restaurantId}`);
+    emitStatus(restaurantId);
+    settle({ ok: true });
+
     attachBrowserListeners(managed);
 
-    // Inject the IDB interceptor into the live WhatsApp Web page.
-    // This patches IDBObjectStore.prototype.get to record every IDB key that
-    // passes through the page, including invalid undefined/null keys that produce
-    // DataError.  Results accumulate in window.__idbProbe and are read by
-    // probeMsgIdb() during the pre-download probe (TEST 4 / TEST 1 / TEST 2).
     injectIdbInterceptor(managed).catch((err: unknown) => {
       logger.warn(`[idb-probe] injectIdbInterceptor threw for restaurant ${restaurantId}`, {
         error: errMsg(err),
@@ -430,25 +1335,30 @@ function attachClientEventHandlers(managed: ManagedClient): void {
     });
   });
 
-  client.on('disconnected', async (reason) => {
+  client.on('change_state', (state: string) => {
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
+
+    if (state === 'UNPAIRED' || state === 'UNPAIRED_IDLE') {
+      logger.warn(`[wa] change_state=${state} for restaurant ${restaurantId}`);
+      void handleRemoteInvalidation(managed, state).finally(() => {
+        settle({ ok: false, errorCode: 'SESSION_EXPIRED', error: rec.lastError?.message });
+      });
+    }
+  });
+
+  client.on('disconnected', async (reason: string) => {
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
+
     try {
-      managed.status = 'disconnected';
       logger.warn(`[wa] Restaurant ${restaurantId} disconnected: ${reason}`);
-      emitStatus(restaurantId, 'disconnected');
-
-      // LOGOUT means the user removed this device from WhatsApp on their phone.
-      // The stored session is gone — wipe files and stop; a fresh QR is needed.
-      if (reason === 'LOGOUT') {
-        logger.info(`[wa] Restaurant ${restaurantId} logged out — wiping session files`);
-        deleteSessionFiles(restaurantId);
-        clients.delete(restaurantId);
-        reconnectingIds.delete(restaurantId);
-        return;
-      }
-
-      // All other disconnect reasons (network blip, server restart, etc.) keep
-      // session files intact so LocalAuth can reconnect without a new QR.
-      await scheduleReconnect(managed, reason);
+      await handleSessionDisconnect(managed, reason);
+      settle({
+        ok: false,
+        errorCode: reason === 'LOGOUT' || reason === 'UNPAIRED' ? 'SESSION_EXPIRED' : reason,
+        error: rec.lastError?.message,
+      });
     } catch (err) {
       logger.error(`[wa] Error in disconnected handler for restaurant ${restaurantId}`, {
         error: errMsg(err),
@@ -457,6 +1367,8 @@ function attachClientEventHandlers(managed: ManagedClient): void {
   });
 
   client.on('message', async (msg: Message) => {
+    const rec = getOrCreateRecord(restaurantId);
+    if (rec.activeAttemptId !== attemptId) return;
     try {
       await handleIncomingMessage(restaurantId, msg);
     } catch (err) {
@@ -467,89 +1379,47 @@ function attachClientEventHandlers(managed: ManagedClient): void {
   });
 }
 
-/**
- * Attach Puppeteer browser- and page-level listeners.
- * Called from the 'ready' handler, at which point pupBrowser and pupPage
- * are guaranteed to be initialised.
- *
- * These listeners schedule reconnects when appropriate but never crash the
- * process — every async callback is wrapped in try/catch.
- */
 function attachBrowserListeners(managed: ManagedClient): void {
-  const { client, restaurantId } = managed;
+  const { client, restaurantId, attemptId } = managed;
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const browser = (client as any).pupBrowser;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const page   = (client as any).pupPage;
+    const page = (client as any).pupPage;
 
     if (browser) {
-      // Fired by Puppeteer when the CDP connection to Chromium is lost.
       browser.on('disconnected', () => {
-        try {
-          logger.warn(`[wa] Puppeteer browser disconnected for restaurant ${restaurantId}`);
-          if (managed.status === 'connected' || managed.status === 'connecting') {
-            managed.status = 'disconnected';
-            emitStatus(restaurantId, 'disconnected');
-            scheduleReconnect(managed, 'BROWSER_DISCONNECTED').catch((err) => {
-              logger.error(`[wa] Error scheduling reconnect after browser disconnect for restaurant ${restaurantId}`, {
-                error: errMsg(err),
-              });
-            });
-          }
-        } catch (err) {
-          logger.error(`[wa] Error in browser.disconnected handler for restaurant ${restaurantId}`, {
-            error: errMsg(err),
+        const rec = getOrCreateRecord(restaurantId);
+        if (rec.activeAttemptId !== attemptId) return;
+        logger.warn(`[wa] Puppeteer browser disconnected for restaurant ${restaurantId}`);
+        if (rec.lifecycleState === 'connected' || rec.lifecycleState === 'authenticating') {
+          void scheduleReconnect(managed, 'BROWSER_DISCONNECTED').catch((err) => {
+            logger.error(`[wa] Reconnect schedule failed after browser disconnect`, { error: errMsg(err) });
           });
         }
       });
 
-      // Fired when a CDP target (page, worker, …) is destroyed.
-      // We log it for diagnostics but do not reconnect here — if the main
-      // browser itself is dying, browser.disconnected will fire next.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       browser.on('targetdestroyed', (target: any) => {
         try {
           logger.debug(`[wa] CDP target destroyed for restaurant ${restaurantId}: ${target.type?.() ?? 'unknown'}`);
-        } catch (err) {
-          logger.error(`[wa] Error in targetdestroyed handler for restaurant ${restaurantId}`, {
-            error: errMsg(err),
-          });
-        }
+        } catch { /* ignore */ }
       });
     }
 
     if (page) {
-      // Uncaught JS exception inside the WhatsApp Web page — usually harmless.
       page.on('error', (err: Error) => {
-        try {
-          logger.warn(`[wa] WhatsApp page error for restaurant ${restaurantId}: ${err.message}`);
-          // Do not reconnect — page errors (uncaught exceptions in WA's JS)
-          // rarely indicate the Puppeteer session is dead.
-        } catch (e) {
-          logger.error(`[wa] Error in page.error handler for restaurant ${restaurantId}`, {
-            error: errMsg(e),
-          });
-        }
+        logger.warn(`[wa] WhatsApp page error for restaurant ${restaurantId}: ${err.message}`);
       });
 
-      // The WhatsApp page itself was closed (distinct from the browser disconnecting).
       page.on('close', () => {
-        try {
-          logger.warn(`[wa] WhatsApp page closed for restaurant ${restaurantId}`);
-          if (managed.status === 'connected' || managed.status === 'connecting') {
-            managed.status = 'disconnected';
-            emitStatus(restaurantId, 'disconnected');
-            scheduleReconnect(managed, 'PAGE_CLOSED').catch((err) => {
-              logger.error(`[wa] Error scheduling reconnect after page close for restaurant ${restaurantId}`, {
-                error: errMsg(err),
-              });
-            });
-          }
-        } catch (err) {
-          logger.error(`[wa] Error in page.close handler for restaurant ${restaurantId}`, {
-            error: errMsg(err),
+        const rec = getOrCreateRecord(restaurantId);
+        if (rec.activeAttemptId !== attemptId) return;
+        logger.warn(`[wa] WhatsApp page closed for restaurant ${restaurantId}`);
+        if (rec.lifecycleState === 'connected' || rec.lifecycleState === 'authenticating') {
+          void scheduleReconnect(managed, 'PAGE_CLOSED').catch((err) => {
+            logger.error(`[wa] Reconnect schedule failed after page close`, { error: errMsg(err) });
           });
         }
       });
@@ -563,80 +1433,68 @@ function attachBrowserListeners(managed: ManagedClient): void {
 
 // ── Reconnect ──────────────────────────────────────────────────────────────────
 
-/**
- * Schedule a reconnect attempt with exponential backoff.
- *
- * Guards:
- * - Only one reconnect loop per restaurant at a time (reconnectingIds).
- * - Aborts if the client was replaced or removed during the backoff delay.
- * - Never deletes session files (session wipe only happens on LOGOUT / explicit disconnect).
- */
 async function scheduleReconnect(managed: ManagedClient, reason: string): Promise<void> {
-  const { restaurantId } = managed;
+  const { restaurantId, attemptId } = managed;
+  const rec = getOrCreateRecord(restaurantId);
+  if (rec.activeAttemptId !== attemptId) return;
 
   if (reconnectingIds.has(restaurantId)) {
     logger.info(`[wa] Reconnect already in progress for restaurant ${restaurantId} — skipping duplicate (reason: ${reason})`);
     return;
   }
 
-  if (managed.retryCount >= MAX_AUTO_RECONNECT) {
+  if (rec.retryCount >= MAX_AUTO_RECONNECT) {
     logger.warn(
-      `[wa] Restaurant ${restaurantId} exceeded max reconnect attempts (${MAX_AUTO_RECONNECT}) — waiting for manual reconnect`
+      `[wa] Restaurant ${restaurantId} exceeded max reconnect attempts (${MAX_AUTO_RECONNECT}) — preserving session files, waiting for operator`,
     );
-    clients.delete(restaurantId);
-    reconnectingIds.delete(restaurantId);
+    await cleanupDeadClient(
+      restaurantId,
+      managed,
+      'error',
+      buildErrorExplanation('RETRY_EXHAUSTED', reason),
+    );
     return;
   }
 
-  managed.retryCount++;
+  rec.retryCount++;
+  managed.retryCount = rec.retryCount;
   reconnectingIds.add(restaurantId);
+  rec.lifecycleState = 'reconnecting';
+  rec.lastError = {
+    code: 'RECONNECTING',
+    message: `Connection interrupted (${reason}). Reconnecting attempt ${rec.retryCount}/${MAX_AUTO_RECONNECT}…`,
+    recoverable: true,
+    occurredAt: new Date().toISOString(),
+  };
+  syncManagedStatus(rec);
+  emitStatus(restaurantId);
 
-  const delay = backoffMs(managed.retryCount);
+  const delay = backoffMs(rec.retryCount);
   logger.info(
-    `[wa] Reconnect attempt ${managed.retryCount}/${MAX_AUTO_RECONNECT} for restaurant ${restaurantId} in ${delay}ms (reason: ${reason})`
+    `[wa] Reconnect attempt ${rec.retryCount}/${MAX_AUTO_RECONNECT} for restaurant ${restaurantId} in ${delay}ms (reason: ${reason})`,
   );
 
   await new Promise<void>((r) => setTimeout(r, delay));
 
-  // If another caller replaced or removed the client during the wait, abort.
-  const current = clients.get(restaurantId);
-  if (current !== managed && current !== undefined) {
-    logger.info(`[wa] Client for restaurant ${restaurantId} was replaced during backoff — aborting reconnect`);
+  // Abort if another operator action (disconnect, fresh QR, or replacement) invalidated this attempt
+  if (rec.activeAttemptId !== attemptId) {
+    logger.info(`[wa] Attempt ${attemptId} superseded during backoff for restaurant ${restaurantId}`);
     reconnectingIds.delete(restaurantId);
     return;
   }
 
   try {
-    // initClient tears down the dead client (wipeSession=false) then creates a
-    // fresh one.  Because session files are preserved, LocalAuth will restore
-    // the WA session automatically — no new QR scan required.
-    await initClient(restaurantId);
+    await initClient(restaurantId, { mode: 'resume' });
   } catch (err) {
     logger.error(`[wa] initClient failed during reconnect for restaurant ${restaurantId}`, {
       error: errMsg(err),
     });
   } finally {
-    // Success path: cleared in the 'ready' handler.
-    // Failure path: clear here so future reconnects are not permanently blocked.
     reconnectingIds.delete(restaurantId);
   }
 }
 
-// ── Failure reporting (called by send controllers) ─────────────────────────────
-
-/**
- * Called by sendMessage / sendMedia when a send attempt throws.
- *
- * Behaviour by error kind:
- * - timeout / detached_frame: check browser health first.
- *     - Browser still alive → transient CDP hiccup; log and return true so the
- *       caller retries without triggering a full client rebuild.
- *     - Browser dead → fall through to full reconnect.
- * - browser_closed / protocol / unknown: schedule a full reconnect immediately.
- *
- * Returns false if the error is not recoverable (caller should surface it).
- */
-// ── Browser diagnostics (used by media download instrumentation) ───────────────
+// ── Client sync diagnostics ────────────────────────────────────────────────────
 
 export interface BrowserDiagnostics {
   clientStatus: string;
@@ -645,40 +1503,29 @@ export interface BrowserDiagnostics {
   pageUrl: string | null;
 }
 
-/**
- * Snapshot browser/page health for a given restaurant at the moment of a
- * media-download failure.  All property accesses are guarded — never throws.
- */
-// ── Client sync diagnostics ────────────────────────────────────────────────────
-
 export interface ClientSyncInfo {
-  clientStatus:    string;
-  waState:         string | null;
-  clientInfo:      unknown;
+  clientStatus:     string;
+  waState:          string | null;
+  clientInfo:       unknown;
   browserConnected: boolean;
-  pageClosed:      boolean;
-  pageUrl:         string | null;
+  pageClosed:       boolean;
+  pageUrl:          string | null;
 }
 
-/**
- * Collect WhatsApp client-level synchronisation state.
- * Used to detect whether the client is fully synced when media metadata is absent.
- * All accesses are guarded — never throws.
- */
 export async function getClientSyncInfo(restaurantId: number): Promise<ClientSyncInfo> {
-  const managed = clients.get(restaurantId);
+  const validId = assertValidRestaurantId(restaurantId);
+  const managed = clients.get(validId);
+  const rec = getOrCreateRecord(validId);
   const fallback: ClientSyncInfo = {
-    clientStatus:    'not_initialised',
-    waState:         null,
-    clientInfo:      null,
+    clientStatus:     toLegacyStatus(rec.lifecycleState, rec.hasEverInitialized),
+    waState:          null,
+    clientInfo:       null,
     browserConnected: false,
-    pageClosed:      true,
-    pageUrl:         null,
+    pageClosed:       true,
+    pageUrl:          null,
   };
 
   if (!managed) return fallback;
-
-  fallback.clientStatus = managed.status;
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -700,9 +1547,9 @@ export async function getClientSyncInfo(restaurantId: number): Promise<ClientSyn
     try { waState    = await managed.client.getState(); }  catch { /* not yet ready */ }
     try { clientInfo = managed.client.info;             }  catch { /* not yet ready */ }
 
-    return { clientStatus: managed.status, waState, clientInfo, browserConnected, pageClosed, pageUrl };
+    return { clientStatus: fallback.clientStatus, waState, clientInfo, browserConnected, pageClosed, pageUrl };
   } catch {
-    return { ...fallback, clientStatus: managed.status };
+    return fallback;
   }
 }
 
@@ -1706,38 +2553,33 @@ export async function capturePageScreenshot(restaurantId: number): Promise<strin
 export async function reportClientFailure(restaurantId: number, error: unknown): Promise<boolean> {
   if (!isRecoverableClientFailure(error)) return false;
 
-  const managed = clients.get(restaurantId);
-  if (!managed) return false;
-  // Another code path is already handling this — nothing to do.
-  if (managed.status === 'disconnected') return false;
+  const validId = assertValidRestaurantId(restaurantId);
+  const managed = clients.get(validId);
+  const rec = getOrCreateRecord(validId);
+  if (!managed || rec.activeAttemptId !== managed.attemptId) return false;
+  if (rec.lifecycleState === 'reconnecting' || rec.lifecycleState === 'session_expired') return false;
 
   const kind = classifyError(error);
   const msg  = errMsg(error);
 
-  // For transient errors, verify the browser is actually dead before rebuilding.
   if (kind === 'timeout' || kind === 'detached_frame') {
     const healthy = await isBrowserHealthy(managed.client);
     if (healthy) {
       logger.warn(
-        `[wa] Transient Puppeteer error for restaurant ${restaurantId} — browser is healthy, skipping reconnect`,
+        `[wa] Transient Puppeteer error for restaurant ${validId} — browser is healthy, skipping reconnect`,
         { kind, error: msg }
       );
-      // Return true: the error was acknowledged; caller should just retry.
       return true;
     }
   }
 
-  // Browser is dead (or health check itself failed) → full reconnect.
   logger.error(
-    `[wa] Dead Puppeteer page/frame detected for restaurant ${restaurantId} — scheduling reconnect`,
+    `[wa] Dead Puppeteer page/frame detected for restaurant ${validId} — scheduling reconnect`,
     { kind, error: msg }
   );
 
-  managed.status = 'disconnected';
-  emitStatus(restaurantId, 'disconnected');
-
   scheduleReconnect(managed, kind === 'browser_closed' ? 'BROWSER_CLOSED' : 'FRAME_DETACHED').catch((err) => {
-    logger.error(`[wa] Error in scheduleReconnect triggered by reportClientFailure for restaurant ${restaurantId}`, {
+    logger.error(`[wa] Error in scheduleReconnect triggered by reportClientFailure for restaurant ${validId}`, {
       error: errMsg(err),
     });
   });

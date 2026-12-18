@@ -6,44 +6,206 @@ import { eq, and, desc } from "drizzle-orm";
 import { emitSessionScreenshotEvent, emitScreenshotInboxEvent } from "../lib/orderEvents";
 import { matchAndAttachScreenshot } from "../lib/screenshotMatcher";
 import { getBridgeState, isBridgeManaged } from "../lib/bridgeManager";
-import type { RequestHandler } from "express";
+import { createWhatsAppSocketToken } from "../lib/whatsappSocketAuth";
+import type { Request, RequestHandler, Response } from "express";
 
 const router = Router();
 
 import { getWhatsAppBridgeConfig, validateWhatsAppConfig } from "../lib/whatsappConfig";
 export { getWhatsAppBridgeConfig, validateWhatsAppConfig };
 
-const {
-  bridgeUrl: BRIDGE_URL,
-  bridgeApiSecret: BRIDGE_API_SECRET,
-  webhookSecret: BITEBEND_WEBHOOK_SECRET,
-} = getWhatsAppBridgeConfig();
+const BRIDGE_REQUEST_TIMEOUT_MS = 15_000;
+const BRIDGE_MUTATION_TIMEOUT_MS = 20_000;
+
+export class BridgeHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly code?: string,
+    public readonly payload?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "BridgeHttpError";
+  }
+}
+
+export class BridgeTimeoutError extends Error {
+  constructor(message = "WhatsApp service request timed out") {
+    super(message);
+    this.name = "BridgeTimeoutError";
+  }
+}
 
 function isWebhookAuthorized(reqSecret: string | undefined): boolean {
+  const { webhookSecret } = getWhatsAppBridgeConfig();
   if (process.env.NODE_ENV === "production") {
-    return Boolean(reqSecret && BITEBEND_WEBHOOK_SECRET && reqSecret === BITEBEND_WEBHOOK_SECRET);
+    return Boolean(reqSecret && webhookSecret && reqSecret === webhookSecret);
   }
-  // In development, require secret only if configured
-  if (BITEBEND_WEBHOOK_SECRET) {
-    return reqSecret === BITEBEND_WEBHOOK_SECRET;
+  if (webhookSecret) {
+    return reqSecret === webhookSecret;
   }
   return true;
 }
 
-function bridgeHeaders() {
+function bridgeHeaders(verifiedRestaurantId?: number): Record<string, string> {
+  const { bridgeApiSecret } = getWhatsAppBridgeConfig();
   return {
     "Content-Type": "application/json",
-    ...(BRIDGE_API_SECRET ? { "x-bridge-secret": BRIDGE_API_SECRET } : {}),
+    ...(bridgeApiSecret ? { "x-bridge-secret": bridgeApiSecret } : {}),
+    ...(verifiedRestaurantId ? { "x-verified-restaurant-id": String(verifiedRestaurantId) } : {}),
   };
 }
 
-async function callBridge(path: string, method: string, body?: unknown): Promise<Record<string, unknown>> {
-  const res = await fetch(`${BRIDGE_URL}${path}`, {
-    method,
-    headers: bridgeHeaders(),
-    body: body ? JSON.stringify(body) : undefined,
+async function callBridge(
+  path: string,
+  method: string,
+  body?: unknown,
+  opts?: { verifiedRestaurantId?: number; timeoutMs?: number },
+): Promise<Record<string, unknown>> {
+  const { bridgeUrl } = getWhatsAppBridgeConfig();
+  const timeoutMs = opts?.timeoutMs ?? BRIDGE_REQUEST_TIMEOUT_MS;
+
+  let res: globalThis.Response;
+  try {
+    res = await fetch(`${bridgeUrl}${path}`, {
+      method,
+      headers: bridgeHeaders(opts?.verifiedRestaurantId),
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    const e = err as Error;
+    if (e?.name === "TimeoutError" || e?.name === "AbortError" || /timed?\s*out/i.test(e?.message ?? "")) {
+      throw new BridgeTimeoutError("WhatsApp service did not respond in time. Please try again.");
+    }
+    throw err;
+  }
+
+  let data: Record<string, unknown> = {};
+  try {
+    data = (await res.json()) as Record<string, unknown>;
+  } catch {
+    data = {};
+  }
+
+  if (res.ok === false) {
+    const bridgeErr = typeof data.error === "string" ? data.error : `WhatsApp Bridge error (HTTP ${res.status})`;
+    const bridgeCode =
+      typeof data.errorCode === "string"
+        ? data.errorCode
+        : res.status === 401
+          ? "BRIDGE_AUTH_FAILED"
+          : `BRIDGE_HTTP_${res.status}`;
+    throw new BridgeHttpError(
+      res.status === 401 ? 502 : res.status,
+      res.status === 401
+        ? "WhatsApp Bridge authentication failed. Check BRIDGE_API_SECRET configuration."
+        : bridgeErr,
+      bridgeCode,
+      data,
+    );
+  }
+
+  if (
+    opts?.verifiedRestaurantId &&
+    typeof data.restaurantId === "number" &&
+    data.restaurantId !== opts.verifiedRestaurantId
+  ) {
+    throw new BridgeHttpError(
+      502,
+      "Tenant verification failed on WhatsApp Bridge response.",
+      "TENANT_VERIFICATION_FAILED",
+    );
+  }
+
+  return data;
+}
+
+function resolveVerifiedOwnerTenant(
+  req: Request,
+  res: Response,
+): { restaurantId: number; userId: number } | null {
+  const restaurantId = req.user?.restaurantId;
+  const userId = req.user?.id ?? 0;
+
+  if (!restaurantId || !Number.isInteger(restaurantId) || restaurantId <= 0) {
+    res.status(400).json({ error: "No restaurant associated with this account" });
+    return null;
+  }
+
+  const bodyTenant = (req.body as { restaurantId?: unknown } | undefined)?.restaurantId;
+  const queryTenant = req.query?.restaurantId;
+  const paramTenant = req.params?.restaurantId;
+
+  for (const supplied of [bodyTenant, queryTenant, paramTenant]) {
+    if (supplied !== undefined && supplied !== null && supplied !== "") {
+      const parsed = Number(supplied);
+      if (!Number.isInteger(parsed) || parsed !== restaurantId) {
+        res.status(403).json({
+          error: "Forbidden: cross-tenant WhatsApp access denied",
+          code: "TENANT_MISMATCH",
+        });
+        return null;
+      }
+    }
+  }
+
+  return { restaurantId, userId };
+}
+
+function handleBridgeActionError(
+  err: unknown,
+  res: Response,
+  opts: {
+    restaurantId: number;
+    unreachableStatus?: number;
+    unreachableMessage?: string;
+  },
+): void {
+  if (err instanceof BridgeTimeoutError) {
+    res.status(504).json({
+      success: false,
+      restaurantId: opts.restaurantId,
+      error: err.message,
+      code: "BRIDGE_TIMEOUT",
+      bridgeReachable: true,
+    });
+    return;
+  }
+
+  if (err instanceof BridgeHttpError) {
+    res.status(err.status).json({
+      success: false,
+      restaurantId: opts.restaurantId,
+      ...(err.payload ?? {}),
+      error: err.message,
+      code: err.code ?? "BRIDGE_ERROR",
+      bridgeReachable: true,
+    });
+    return;
+  }
+
+  const bridgeState = getBridgeState();
+  const managed = isBridgeManaged();
+  if (managed && (bridgeState === "starting" || bridgeState === "restarting")) {
+    res.json({
+      success: true,
+      restaurantId: opts.restaurantId,
+      status: "initialising",
+      lifecycleState: "starting",
+      bridgeReachable: true,
+      bridgeStarting: true,
+    });
+    return;
+  }
+
+  res.status(opts.unreachableStatus ?? 503).json({
+    success: false,
+    restaurantId: opts.restaurantId,
+    error: opts.unreachableMessage ?? "WhatsApp Bridge is not available.",
+    code: "BRIDGE_UNREACHABLE",
+    bridgeReachable: false,
   });
-  return res.json() as Promise<Record<string, unknown>>;
 }
 
 export function normalizeInboundPhone(
@@ -57,8 +219,6 @@ export function normalizeInboundPhone(
   if (digits.length === 12 && digits.startsWith("91")) return digits;
   if (digits.length === 11 && digits.startsWith("0")) return `91${digits.slice(1)}`;
 
-  // For non-@lid senders (or @lid senders whose contact resolved to a real phone
-  // rather than the opaque LID user ID), accept standard E.164 international numbers.
   const senderUser = senderJid?.split("@")[0] ?? "";
   const isOpaqueLid = Boolean(senderJid?.endsWith("@lid") && digits === senderUser);
   if (!isOpaqueLid && digits.length >= 10 && digits.length <= 15) {
@@ -110,82 +270,186 @@ export function sanitizeScreenshotDataUrl(
   return { ok: true, dataUrl: `data:${mime};base64,${base64Payload}` };
 }
 
-// ── Owner: trigger WhatsApp QR / connect ──────────────────────────────────────
+// ── Owner: trigger WhatsApp QR / connect / retry ──────────────────────────────
 const connectHandler: RequestHandler = async (req, res) => {
-  const restaurantId = req.user!.restaurantId;
-  if (!restaurantId) {
-    res.status(400).json({ error: "No restaurant associated with this account" });
+  const tenant = resolveVerifiedOwnerTenant(req, res);
+  if (!tenant) return;
+
+  const rawMode = (req.body as { mode?: unknown } | undefined)?.mode;
+  if (rawMode !== undefined && rawMode !== "resume" && rawMode !== "fresh_qr") {
+    res.status(400).json({ error: 'mode must be "resume" or "fresh_qr"' });
     return;
   }
+  const mode = rawMode ?? "resume";
+
   try {
-    const data = await callBridge("/api/whatsapp/connect", "POST", { restaurantId });
-    res.json(data);
-  } catch {
-    const bridgeState = getBridgeState();
-    const managed = isBridgeManaged();
-    if (managed && (bridgeState === "starting" || bridgeState === "restarting")) {
-      res.json({ success: true, status: "initialising", bridgeStarting: true });
-    } else {
-      res.status(503).json({ error: "WhatsApp Bridge is not available." });
-    }
+    const data = await callBridge(
+      "/api/whatsapp/connect",
+      "POST",
+      { restaurantId: tenant.restaurantId, mode },
+      { verifiedRestaurantId: tenant.restaurantId, timeoutMs: BRIDGE_MUTATION_TIMEOUT_MS },
+    );
+    res.json({ ...data, bridgeReachable: true });
+  } catch (err) {
+    handleBridgeActionError(err, res, {
+      restaurantId: tenant.restaurantId,
+      unreachableStatus: 503,
+      unreachableMessage: "WhatsApp Bridge is not available.",
+    });
   }
 };
 
-// ── Owner: disconnect ─────────────────────────────────────────────────────────
+// ── Owner: disconnect & wipe old session explicitly ───────────────────────────
 const disconnectHandler: RequestHandler = async (req, res) => {
-  const restaurantId = req.user!.restaurantId;
-  if (!restaurantId) {
-    res.status(400).json({ error: "No restaurant associated with this account" });
-    return;
-  }
-  try {
-    const data = await callBridge("/api/whatsapp/disconnect", "POST", { restaurantId });
-    res.json(data);
-  } catch {
-    res.status(503).json({ error: "WhatsApp Bridge unreachable" });
-  }
-};
+  const tenant = resolveVerifiedOwnerTenant(req, res);
+  if (!tenant) return;
 
-// ── Owner: get current status ─────────────────────────────────────────────────
-const statusHandler: RequestHandler = async (req, res) => {
-  const restaurantId = req.user!.restaurantId;
-  if (!restaurantId) {
-    res.status(400).json({ error: "No restaurant associated with this account" });
-    return;
-  }
   try {
-    const data = await callBridge(`/api/whatsapp/status/${restaurantId}`, "GET");
+    const data = await callBridge(
+      "/api/whatsapp/disconnect",
+      "POST",
+      { restaurantId: tenant.restaurantId },
+      { verifiedRestaurantId: tenant.restaurantId, timeoutMs: BRIDGE_MUTATION_TIMEOUT_MS },
+    );
     res.json({ ...data, bridgeReachable: true });
-  } catch {
-    const bridgeState = getBridgeState();
-    const managed = isBridgeManaged();
-
-    if (managed && (bridgeState === "starting" || bridgeState === "restarting")) {
-      res.json({ success: true, status: "initialising", bridgeReachable: true, bridgeStarting: true, restaurantId });
-    } else {
-      res.json({ success: true, status: "not_initialised", bridgeReachable: false, restaurantId });
+  } catch (err) {
+    if (err instanceof BridgeTimeoutError) {
+      res.status(504).json({ error: err.message, code: "BRIDGE_TIMEOUT" });
+      return;
     }
+    if (err instanceof BridgeHttpError) {
+      res.status(err.status).json({ error: err.message, code: err.code });
+      return;
+    }
+    res.status(503).json({ error: "WhatsApp Bridge unreachable", code: "BRIDGE_UNREACHABLE" });
   }
 };
 
-// ── Owner: get QR status (REST poll fallback) ──────────────────────────────────
-const qrStatusHandler: RequestHandler = async (req, res) => {
-  const restaurantId = req.user!.restaurantId;
-  if (!restaurantId) {
-    res.status(400).json({ error: "No restaurant associated with this account" });
-    return;
-  }
+// ── Owner: non-destructive status refresh probe ───────────────────────────────
+const refreshHandler: RequestHandler = async (req, res) => {
+  const tenant = resolveVerifiedOwnerTenant(req, res);
+  if (!tenant) return;
+  const wsToken = createWhatsAppSocketToken(tenant);
+
   try {
-    const data = await callBridge(`/api/whatsapp/qr-status/${restaurantId}`, "GET");
-    res.json({ ...data, bridgeReachable: true });
-  } catch {
+    const data = await callBridge(
+      `/api/whatsapp/refresh/${tenant.restaurantId}`,
+      "POST",
+      undefined,
+      { verifiedRestaurantId: tenant.restaurantId, timeoutMs: BRIDGE_REQUEST_TIMEOUT_MS },
+    );
+    res.json({ ...data, bridgeReachable: true, wsToken });
+  } catch (err) {
+    handleBridgeActionError(err, res, {
+      restaurantId: tenant.restaurantId,
+      unreachableStatus: 503,
+      unreachableMessage: "WhatsApp Bridge unreachable",
+    });
+  }
+};
+
+// ── Owner: get current status + diagnostics + wsToken ─────────────────────────
+const statusHandler: RequestHandler = async (req, res) => {
+  const tenant = resolveVerifiedOwnerTenant(req, res);
+  if (!tenant) return;
+  const wsToken = createWhatsAppSocketToken(tenant);
+
+  try {
+    const data = await callBridge(
+      `/api/whatsapp/status/${tenant.restaurantId}`,
+      "GET",
+      undefined,
+      { verifiedRestaurantId: tenant.restaurantId },
+    );
+    res.json({ ...data, bridgeReachable: true, wsToken });
+  } catch (err) {
+    if (err instanceof BridgeHttpError || err instanceof BridgeTimeoutError) {
+      const status = err instanceof BridgeTimeoutError ? 504 : err.status;
+      const code = err instanceof BridgeTimeoutError ? "BRIDGE_TIMEOUT" : (err.code ?? "BRIDGE_ERROR");
+      res.status(status).json({
+        success: false,
+        restaurantId: tenant.restaurantId,
+        status: "auth_failed",
+        lifecycleState: "error",
+        bridgeReachable: true,
+        error: err.message,
+        code,
+        wsToken,
+      });
+      return;
+    }
+
     const bridgeState = getBridgeState();
     const managed = isBridgeManaged();
 
     if (managed && (bridgeState === "starting" || bridgeState === "restarting")) {
       res.json({
         success: true,
-        restaurantId,
+        status: "initialising",
+        lifecycleState: "starting",
+        bridgeReachable: true,
+        bridgeStarting: true,
+        restaurantId: tenant.restaurantId,
+        wsToken,
+      });
+    } else {
+      res.json({
+        success: true,
+        status: "not_initialised",
+        lifecycleState: "disconnected",
+        bridgeReachable: false,
+        restaurantId: tenant.restaurantId,
+        wsToken,
+        lastError: {
+          code: "BRIDGE_UNREACHABLE",
+          message: "WhatsApp Bridge service is currently unreachable.",
+          recoverable: true,
+          occurredAt: new Date().toISOString(),
+        },
+      });
+    }
+  }
+};
+
+// ── Owner: get QR status (REST poll fallback) ──────────────────────────────────
+const qrStatusHandler: RequestHandler = async (req, res) => {
+  const tenant = resolveVerifiedOwnerTenant(req, res);
+  if (!tenant) return;
+
+  try {
+    const data = await callBridge(
+      `/api/whatsapp/qr-status/${tenant.restaurantId}`,
+      "GET",
+      undefined,
+      { verifiedRestaurantId: tenant.restaurantId },
+    );
+    res.json({ ...data, bridgeReachable: true });
+  } catch (err) {
+    if (err instanceof BridgeHttpError || err instanceof BridgeTimeoutError) {
+      const status = err instanceof BridgeTimeoutError ? 504 : err.status;
+      const code = err instanceof BridgeTimeoutError ? "BRIDGE_TIMEOUT" : (err.code ?? "BRIDGE_ERROR");
+      res.status(status).json({
+        success: false,
+        restaurantId: tenant.restaurantId,
+        status: "auth_failed",
+        lifecycleState: "error",
+        qr: null,
+        generatedAt: null,
+        expiresAt: null,
+        bridgeReachable: true,
+        error: err.message,
+        code,
+      });
+      return;
+    }
+
+    const bridgeState = getBridgeState();
+    const managed = isBridgeManaged();
+
+    if (managed && (bridgeState === "starting" || bridgeState === "restarting")) {
+      res.json({
+        success: true,
+        restaurantId: tenant.restaurantId,
         status: "initialising",
         qr: null,
         generatedAt: null,
@@ -196,7 +460,7 @@ const qrStatusHandler: RequestHandler = async (req, res) => {
     } else {
       res.json({
         success: false,
-        restaurantId,
+        restaurantId: tenant.restaurantId,
         status: "not_initialised",
         qr: null,
         generatedAt: null,
@@ -207,10 +471,19 @@ const qrStatusHandler: RequestHandler = async (req, res) => {
   }
 };
 
-router.post("/owner/whatsapp/connect",    requireOwner, connectHandler);
-router.post("/owner/whatsapp/disconnect", requireOwner, disconnectHandler);
-router.get("/owner/whatsapp/status",      requireOwner, statusHandler);
-router.get("/owner/whatsapp/qr-status",   requireOwner, qrStatusHandler);
+const socketTokenHandler: RequestHandler = (req, res) => {
+  const tenant = resolveVerifiedOwnerTenant(req, res);
+  if (!tenant) return;
+  const wsToken = createWhatsAppSocketToken(tenant);
+  res.json({ success: true, restaurantId: tenant.restaurantId, wsToken });
+};
+
+router.post("/owner/whatsapp/connect",      requireOwner, connectHandler);
+router.post("/owner/whatsapp/disconnect",   requireOwner, disconnectHandler);
+router.post("/owner/whatsapp/refresh",      requireOwner, refreshHandler);
+router.get("/owner/whatsapp/status",        requireOwner, statusHandler);
+router.get("/owner/whatsapp/qr-status",     requireOwner, qrStatusHandler);
+router.get("/owner/whatsapp/socket-token",  requireOwner, socketTokenHandler);
 
 // ── Incoming webhook from the bridge (general messages) ───────────────────────
 router.post("/whatsapp/incoming", ((req, res) => {

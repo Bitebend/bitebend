@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import http from 'http';
+import crypto from 'node:crypto';
 import express, { Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -10,13 +11,18 @@ import { Server as SocketIOServer } from 'socket.io';
 import config from './config';
 import logger from './utils/logger';
 import routes from './routes';
-import { setSocketIO, getPendingQr, CHROMIUM_PATH, downloadMediaDirect } from './services/whatsappClient';
+import { verifySocketToken } from './middlewares/auth';
+import {
+  setSocketIO,
+  getPendingQr,
+  getDiagnostics,
+  markQrDeliveredToSubscriber,
+  hydrateDiskSessions,
+  startHeartbeatMonitor,
+  CHROMIUM_PATH,
+  downloadMediaDirect,
+} from './services/whatsappClient';
 import { startRetryWorker } from './services/mediaQueue';
-
-// ── Global process resilience ──────────────────────────────────────────────────
-// These handlers ensure that unhandled promise rejections and uncaught
-// exceptions (e.g. from Puppeteer CDP callbacks) are logged without
-// terminating the bridge process.
 
 process.on('unhandledRejection', (reason: unknown) => {
   logger.error('[bridge] Unhandled promise rejection — bridge continues', {
@@ -44,40 +50,86 @@ const io = new SocketIOServer(httpServer, {
 
 setSocketIO(io);
 
-io.on('connection', (socket) => {
-  const restaurantId = socket.handshake.query.restaurantId as string;
-  const transport   = socket.conn.transport.name;
-  const url         = socket.handshake.url;
+function safeSecretMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
 
-  // [trace:socket] Full handshake details — use this to diagnose room-join failures
+// Enforce strict restaurant-level tenant isolation on Socket.IO room joins
+io.use((socket, next) => {
+  const rawId = socket.handshake.query.restaurantId;
+  const restaurantId = parseInt(String(rawId ?? ''), 10);
+  if (!Number.isInteger(restaurantId) || restaurantId <= 0) {
+    logger.warn(`[ws:auth] Rejected socket without valid restaurantId (socketId=${socket.id})`);
+    next(new Error('Invalid restaurantId'));
+    return;
+  }
+
+  if (config.bridgeApiSecret) {
+    const headerSecret = socket.handshake.headers['x-bridge-secret'];
+    const verifiedTenantHeader = socket.handshake.headers['x-verified-restaurant-id'];
+    const rawToken =
+      (socket.handshake.auth?.token as string | undefined) ||
+      (socket.handshake.query?.token as string | undefined);
+
+    const proxySecretValid =
+      typeof headerSecret === 'string' &&
+      safeSecretMatch(headerSecret, config.bridgeApiSecret) &&
+      typeof verifiedTenantHeader === 'string' &&
+      Number(verifiedTenantHeader) === restaurantId;
+
+    const tokenPayload = rawToken
+      ? verifySocketToken(rawToken, config.bridgeApiSecret)
+      : null;
+    const tokenValid = Boolean(tokenPayload && tokenPayload.restaurantId === restaurantId);
+
+    if (!proxySecretValid && !tokenValid) {
+      logger.warn(
+        `[ws:auth] Rejected unauthorized or cross-tenant socket connection (socketId=${socket.id}, restaurantId=${restaurantId})`,
+      );
+      next(new Error('Unauthorized'));
+      return;
+    }
+  }
+
+  socket.data.restaurantId = restaurantId;
+  next();
+});
+
+io.on('connection', (socket) => {
+  const restaurantId: number = socket.data.restaurantId;
+  const transport = socket.conn.transport.name;
+  const room = `restaurant_${restaurantId}`;
+
+  socket.join(room);
+  const size = io.sockets.adapter.rooms.get(room)?.size ?? 0;
   logger.info(
-    `[ws:trace] Socket.IO connection received — id=${socket.id} transport=${transport} restaurantId=${restaurantId ?? '(missing)'} url=${url} query=${JSON.stringify(socket.handshake.query)}`,
+    `[ws:trace] Joined room ${room} — subscribers=${size} transport=${transport} socketId=${socket.id}`,
   );
 
-  if (restaurantId) {
-    const room = `restaurant_${restaurantId}`;
-    socket.join(room);
+  // Immediately push full current diagnostics so client reconciles state cleanly
+  const diag = getDiagnostics(restaurantId);
+  socket.emit('whatsapp:status', {
+    restaurantId,
+    status: diag.status,
+    lifecycleState: diag.lifecycleState,
+    diagnostics: diag,
+  });
 
-    // Count subscribers synchronously after join
-    const size = io.sockets.adapter.rooms.get(room)?.size ?? 0;
+  // Re-deliver any cached non-expired QR to late-joining sockets
+  const pendingQr = getPendingQr(restaurantId);
+  if (pendingQr) {
     logger.info(
-      `[ws:trace] Joined room ${room} — subscribers now ${size} (socketId=${socket.id})`,
+      `[qr:socket] QR served via Socket.IO to socket id=${socket.id} room=${room} qrLength=${pendingQr.length}`,
     );
-
-    // Re-deliver any cached QR to this socket if the client is already in
-    // qr_pending state (common race: QR fired before socket joined the room).
-    const pendingQr = getPendingQr(Number(restaurantId));
-    if (pendingQr) {
-      logger.info(
-        `[qr:socket] QR served via Socket.IO (re-delivery) to late-joining socket id=${socket.id} room=${room} qrLength=${pendingQr.length}`,
-      );
-      socket.emit('whatsapp:qr', { restaurantId: Number(restaurantId), qr: pendingQr });
-      socket.emit('whatsapp:status', { restaurantId: Number(restaurantId), status: 'qr_pending' });
-    }
-  } else {
-    logger.warn(
-      `[ws:trace] Socket connected WITHOUT restaurantId — will NOT receive QR events (socketId=${socket.id} query=${JSON.stringify(socket.handshake.query)})`,
-    );
+    socket.emit('whatsapp:qr', {
+      restaurantId,
+      qr: pendingQr,
+      generatedAt: diag.qrState.generatedAt,
+      expiresAt: diag.qrState.expiresAt,
+    });
+    markQrDeliveredToSubscriber(restaurantId);
   }
 
   socket.conn.on('upgrade', (newTransport) => {
@@ -120,23 +172,24 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
   res.status(500).json({ success: false, error: 'Internal server error' });
 });
 
-httpServer.listen(config.port, () => {
-  logger.info('='.repeat(60));
-  logger.info(`WhatsApp Bridge running on port ${config.port} [${config.nodeEnv}]`);
-  logger.info(`  Health check  : http://localhost:${config.port}/health`);
-  logger.info(`  Session store : ${config.sessionStore}`);
-  logger.info(`  Session dir   : ${config.sessionDir}`);
-  logger.info(`  Bitebend hook : ${config.bitebendWebhookUrl}`);
-  logger.info(`  Chromium      : ${CHROMIUM_PATH ?? '(auto — puppeteer bundled)'}`);
-  logger.info(`  API secret    : ${config.bridgeApiSecret ? 'set' : 'NOT SET (unprotected)'}`);
-  logger.info('='.repeat(60));
+// Perform non-destructive startup discovery of saved sessions before accepting requests
+hydrateDiskSessions();
 
-  // Start the media download retry worker.
-  // Uses dependency injection so mediaQueue.ts does not import whatsappClient.ts
-  // (which would create a circular dependency via incomingMessages.ts).
-  // downloadMediaDirect already looks up the live client internally,
-  // so no getReadyClient wrapper is needed here.
-  startRetryWorker(downloadMediaDirect);
-});
+if (require.main === module) {
+  httpServer.listen(config.port, () => {
+    logger.info('='.repeat(60));
+    logger.info(`WhatsApp Bridge running on port ${config.port} [${config.nodeEnv}]`);
+    logger.info(`  Health check  : http://localhost:${config.port}/health`);
+    logger.info(`  Session store : ${config.sessionStore}`);
+    logger.info(`  Session dir   : ${config.sessionDir}`);
+    logger.info(`  Bitebend hook : ${config.bitebendWebhookUrl}`);
+    logger.info(`  Chromium      : ${CHROMIUM_PATH ?? '(auto — puppeteer bundled)'}`);
+    logger.info(`  API secret    : ${config.bridgeApiSecret ? 'set' : 'NOT SET (unprotected)'}`);
+    logger.info('='.repeat(60));
+
+    startHeartbeatMonitor();
+    startRetryWorker(downloadMediaDirect);
+  });
+}
 
 export { app, httpServer, io };

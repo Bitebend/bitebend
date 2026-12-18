@@ -1,4 +1,4 @@
-import app from "./app";
+import app, { whatsappBridgeProxy } from "./app";
 import { logger } from "./lib/logger";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { validateMainApiSecurityStartupConfig } from "./lib/profilePinCrypto";
 import { validateStartupRequiredTables } from "./lib/startupSchemaCheck";
 import { setStartupBootPromise } from "./lib/startupGate";
 import { startBridgeManager } from "./lib/bridgeManager";
+import { authorizeWhatsAppProxyRequest } from "./lib/whatsappSocketAuth";
 import { purgeExpiredBills } from "./lib/billService";
 import { purgeExpiredScreenshots } from "./lib/screenshotCleanup";
 import { purgeExpiredHandoffRecords } from "./routes/messagingHandoff";
@@ -255,23 +256,37 @@ httpServer.on("error", (err: unknown) => {
   process.exit(1);
 });
 
-// ── WebSocket upgrade tracing ─────────────────────────────────────────────────
-// Log every WebSocket upgrade that arrives at the API server's HTTP server.
-// This tells us whether the browser's Socket.IO WebSocket upgrade reaches
-// this process, or whether it's handled upstream (Vite dev proxy / Railway).
-httpServer.on("upgrade", (req) => {
+// ── WebSocket upgrade authentication & forwarding ─────────────────────────────
+httpServer.on("upgrade", (req, socket, head) => {
   logger.debug(
     {
-      url:      req.url,
-      headers:  {
-        host:       req.headers.host,
-        upgrade:    req.headers.upgrade,
+      url: req.url,
+      headers: {
+        host: req.headers.host,
+        upgrade: req.headers.upgrade,
         connection: req.headers.connection,
-        origin:     req.headers.origin,
+        origin: req.headers.origin,
       },
     },
     "[ws:trace] HTTP upgrade request received at API server",
   );
+
+  if (req.url?.startsWith("/whatsapp-bridge")) {
+    void (async () => {
+      const auth = await authorizeWhatsAppProxyRequest(req);
+      if (!auth.ok) {
+        const statusText = auth.status === 401 ? "Unauthorized" : auth.status === 403 ? "Forbidden" : "Bad Request";
+        socket.write(`HTTP/1.1 ${auth.status} ${statusText}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+      (req as typeof req & { verifiedWhatsAppRestaurantId?: number }).verifiedWhatsAppRestaurantId =
+        auth.restaurantId;
+      await whatsappBridgeProxy.upgrade(req, socket as never, head);
+    })().catch(() => {
+      socket.destroy();
+    });
+  }
 });
 
 const shutdown = async (signal: string) => {
