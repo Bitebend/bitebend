@@ -1,0 +1,4 @@
+[phases.install]
+dependsOn = ["..."]
+cacheDirectories = ["..."]
+cmds = ["pnpm install --frozen-lockfile --prod=false"]
