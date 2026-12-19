@@ -14,6 +14,7 @@ import { maskPhone, normalizePhone } from "./profilePinCrypto";
 import { recordHotelStayLog } from "./hotelService";
 import { withBoundedSecurityTx, type SecurityTx } from "./securityTx";
 import { getWhatsAppBridgeConfig } from "./whatsappConfig";
+import { resolveChatApiInternalUrls } from "./chatSecurityClient";
 import {
   buildWhatsAppShareUrl,
   computeProgressiveLockoutMinutes,
@@ -46,13 +47,6 @@ export function requiresPinAuthorizationForStay(pinStatus: string | null | undef
   );
 }
 
-function getChatApiInternalUrl(): string {
-  return (
-    process.env["CHAT_API_INTERNAL_URL"]?.trim() ||
-    "http://localhost:3002"
-  ).replace(/\/$/, "");
-}
-
 function getInternalHmacSecret(): string | null {
   const explicit = process.env["CHAT_INTERNAL_HMAC_SECRET"]?.trim();
   if (explicit) return explicit;
@@ -78,6 +72,7 @@ function buildS2SHmacHeaders(
   const sig = crypto.createHmac("sha256", secret).update(signingInput, "utf8").digest("hex");
   return {
     ...(bodyCanonical ? { "Content-Type": "application/json" } : {}),
+    Accept: "application/json",
     "x-bitebend-ts": ts,
     "x-bitebend-nonce": nonce,
     "x-bitebend-sig": sig,
@@ -87,41 +82,54 @@ function buildS2SHmacHeaders(
 export async function callChatApiHotelInternal<T = Record<string, unknown>>(
   endpointPath: string,
   payload: Record<string, unknown>,
-  timeoutMs = 5000,
+  timeoutMs = 10000,
 ): Promise<{ ok: boolean; status: number; data: T }> {
   const bodyCanonical = JSON.stringify(payload);
-  const headers = buildS2SHmacHeaders("POST", endpointPath, bodyCanonical);
-  if (!headers) {
-    return {
-      ok: false,
-      status: 503,
-      data: { code: "HMAC_NOT_CONFIGURED" } as unknown as T,
-    };
+  const targets = resolveChatApiInternalUrls();
+
+  for (let i = 0; i < targets.length; i++) {
+    const baseUrl = targets[i]!;
+    const headers = buildS2SHmacHeaders("POST", endpointPath, bodyCanonical);
+    if (!headers) {
+      return {
+        ok: false,
+        status: 503,
+        data: { code: "HMAC_NOT_CONFIGURED" } as unknown as T,
+      };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const resp = await fetch(`${baseUrl}${endpointPath}`, {
+        method: "POST",
+        headers,
+        body: bodyCanonical,
+        signal: controller.signal,
+      });
+      const data = (await resp.json().catch(() => ({}))) as T;
+      return { ok: resp.ok, status: resp.status, data };
+    } catch (err) {
+      logger.warn(
+        { err: (err as Error).message, baseUrl, endpointPath },
+        "Chat API internal hotel call failed",
+      );
+      if (i === targets.length - 1) {
+        return {
+          ok: false,
+          status: 503,
+          data: { code: "CHAT_API_UNREACHABLE" } as unknown as T,
+        };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetch(`${getChatApiInternalUrl()}${endpointPath}`, {
-      method: "POST",
-      headers,
-      body: bodyCanonical,
-      signal: controller.signal,
-    });
-    const data = (await resp.json().catch(() => ({}))) as T;
-    return { ok: resp.ok, status: resp.status, data };
-  } catch (err) {
-    logger.warn(
-      { err: (err as Error).message, endpointPath },
-      "Chat API internal hotel call failed",
-    );
-    return {
-      ok: false,
-      status: 503,
-      data: { code: "CHAT_API_UNREACHABLE" } as unknown as T,
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+
+  return {
+    ok: false,
+    status: 503,
+    data: { code: "CHAT_API_UNREACHABLE" } as unknown as T,
+  };
 }
 
 export async function notifyChatStayEventNonBlocking(params: {

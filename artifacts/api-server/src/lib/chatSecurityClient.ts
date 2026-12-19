@@ -6,17 +6,112 @@ import { hmacChatPhoneDigest } from "./profilePinCrypto";
 import { withBoundedSecurityTx } from "./securityTx";
 
 const DEFAULT_DELIVERY_DEADLINE_MS = 12_000;
-const S2S_HTTP_TIMEOUT_MS = 8_000;
+const S2S_HTTP_TIMEOUT_MS = 12_000;
+const PRODUCTION_CHAT_API_URL = "https://chat-api.bitebend.in";
 
 function sha256Hex(input: string): string {
   return crypto.createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-function getChatApiInternalUrl(): string {
-  return (
+function isAiStudioEnv(): boolean {
+  return Boolean(process.env["APPLET_ID"] || process.env["DEFAULT_APP_PORT"]);
+}
+
+function isExternalProductionEnv(): boolean {
+  return process.env["NODE_ENV"] === "production" && !isAiStudioEnv();
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    h === "localhost" ||
+    h === "127.0.0.1" ||
+    h === "::1" ||
+    h === "0.0.0.0" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".local")
+  ) {
+    return true;
+  }
+  if (h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.")) {
+    return true;
+  }
+  if (h.startsWith("172.")) {
+    const octet = Number(h.split(".")[1]);
+    if (Number.isInteger(octet) && octet >= 16 && octet <= 31) return true;
+  }
+  return false;
+}
+
+function normalizeChatApiUrl(raw: string | undefined): {
+  url: string;
+  isPrivateOrLocal: boolean;
+} | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    const hostPart = candidate.split("/")[0]?.split(":")[0] ?? "";
+    const scheme = isPrivateOrLocalHostname(hostPart) ? "http" : "https";
+    candidate = `${scheme}://${candidate}`;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+
+  const isPrivateOrLocal = isPrivateOrLocalHostname(parsed.hostname);
+  const protocol = !isPrivateOrLocal ? "https:" : parsed.protocol;
+  const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\/api$/i, "");
+  return {
+    url: `${protocol}//${parsed.host}${cleanPath}`,
+    isPrivateOrLocal,
+  };
+}
+
+export function resolveChatApiInternalUrls(): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (u: string) => {
+    if (!candidates.includes(u)) candidates.push(u);
+  };
+
+  const explicitRaw =
     process.env["CHAT_API_INTERNAL_URL"]?.trim() ||
-    "http://localhost:3002"
-  ).replace(/\/$/, "");
+    process.env["VITE_CHAT_API_URL"]?.trim();
+  const normalizedExplicit = normalizeChatApiUrl(explicitRaw);
+
+  if (normalizedExplicit) {
+    pushUnique(normalizedExplicit.url);
+    if (
+      isExternalProductionEnv() &&
+      !process.env["VITEST"] &&
+      normalizedExplicit.isPrivateOrLocal
+    ) {
+      pushUnique(PRODUCTION_CHAT_API_URL);
+    }
+    return candidates;
+  }
+
+  if (isExternalProductionEnv()) {
+    pushUnique(PRODUCTION_CHAT_API_URL);
+    return candidates;
+  }
+
+  pushUnique(`http://localhost:${process.env["CHAT_PORT"]?.trim() || "3002"}`);
+  return candidates;
+}
+
+export function getChatApiInternalUrl(): string {
+  return resolveChatApiInternalUrls()[0]!;
 }
 
 function getInternalHmacSecret(): string | null {

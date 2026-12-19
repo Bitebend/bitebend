@@ -70,8 +70,15 @@ export function App() {
     setInvitePreview(null);
   }, []);
 
+  const isAuthenticatedWorkspace =
+    !loading &&
+    bootstrap.state === "AUTHENTICATED" &&
+    Boolean(bootstrap.account) &&
+    Boolean(cryptoSession) &&
+    !keyEvictionReason;
+
   useEffect(() => {
-    if (!pendingHotelAction || pendingHotelAction.kind !== "invite") {
+    if (loading || isAuthenticatedWorkspace || !pendingHotelAction || pendingHotelAction.kind !== "invite") {
       setInvitePreview(null);
       return;
     }
@@ -94,7 +101,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [pendingHotelAction]);
+  }, [loading, isAuthenticatedWorkspace, pendingHotelAction]);
 
   const loadBootstrap = useCallback(async () => {
     setLoading(true);

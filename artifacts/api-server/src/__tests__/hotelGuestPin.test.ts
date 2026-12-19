@@ -81,6 +81,7 @@ vi.mock("../lib/whatsapp", () => ({
 
 import app from "../app";
 import { resolveChatPublicBaseUrl, sha256Hex } from "../lib/hotelGuestPinCrypto";
+import { resolveChatApiInternalUrls } from "../lib/chatSecurityClient";
 
 const GUEST_ACCT_1 = "11111111-1111-4111-8111-111111111111";
 const GUEST_ACCT_2 = "22222222-2222-4222-8222-222222222222";
@@ -923,6 +924,89 @@ describe("Hotel Guest Room PIN, WhatsApp Activation Invite, Messaging Reset & Ac
       expect(prodInviteRes.body.whatsappShareUrl).toContain(
         encodeURIComponent(prodInviteRes.body.inviteUrl),
       );
+
+      // 7. Complete end-to-end invite -> inspect -> activate -> verify dashboard shows Linked status
+      const tokenMatch = String(prodInviteRes.body.inviteUrl).match(/token=([^&]+)/);
+      expect(tokenMatch?.[1]).toBeTruthy();
+      const rawInviteToken = decodeURIComponent(tokenMatch![1]!);
+
+      const inspectPath = "/api/internal/hotel-pin/invites/inspect";
+      const inspectBody = { rawToken: rawInviteToken, chatAccountId: GUEST_ACCT_DIYA };
+      const inspectRes = await reqJson(
+        baseUrl,
+        "POST",
+        inspectPath,
+        inspectBody,
+        s2sHeaders("POST", inspectPath, inspectBody),
+      );
+      expect(inspectRes.status).toBe(200);
+      expect(inspectRes.body.valid).toBe(true);
+      expect(inspectRes.body.guestName).toBe("Mehek");
+      expect(inspectRes.body.pinStatus).toBe("invitation_pending");
+
+      const activatePath = "/api/internal/hotel-pin/activate";
+      const activateBody = {
+        rawToken: rawInviteToken,
+        chatAccountId: GUEST_ACCT_DIYA,
+        pin: "3478",
+        confirmPin: "3478",
+      };
+      const activateRes = await reqJson(
+        baseUrl,
+        "POST",
+        activatePath,
+        activateBody,
+        s2sHeaders("POST", activatePath, activateBody),
+      );
+      expect(activateRes.status).toBe(200);
+      expect(activateRes.body.ok).toBe(true);
+      expect(activateRes.body.pinStatus).toBe("linked");
+
+      // Reusing consumed token must fail cleanly
+      const replayRes = await reqJson(
+        baseUrl,
+        "POST",
+        inspectPath,
+        inspectBody,
+        s2sHeaders("POST", inspectPath, inspectBody),
+      );
+      expect(replayRes.status).toBe(409);
+      expect(replayRes.body.code).toBe("INVITE_ALREADY_USED");
+
+      // Hotel Dashboard stays listing and stay PIN status endpoint must report Linked status for Mehek
+      const staysRes = await reqJson(
+        baseUrl,
+        "GET",
+        "/api/owner/hotel/stays",
+        undefined,
+        hotelOwnerAuth,
+      );
+      expect(staysRes.status).toBe(200);
+      const mehekStay = (staysRes.body as any[]).find((s) => s.id === checkIn3.body.id);
+      expect(mehekStay).toBeTruthy();
+      expect(mehekStay.pinStatus).toBe("linked");
+      expect(mehekStay.pinHash).toBeUndefined();
+
+      const pinStatusRes = await reqJson(
+        baseUrl,
+        "GET",
+        `/api/owner/hotel/stays/${checkIn3.body.id}/pin/status`,
+        undefined,
+        hotelOwnerAuth,
+      );
+      expect(pinStatusRes.status).toBe(200);
+      expect(pinStatusRes.body.pinStatus).toBe("linked");
+
+      // 8. Symmetric production Chat API internal URL resolution uses https://chat-api.bitebend.in
+      delete process.env["APPLET_ID"];
+      delete process.env["DEFAULT_APP_PORT"];
+      delete process.env["CHAT_API_INTERNAL_URL"];
+      delete process.env["VITE_CHAT_API_URL"];
+      process.env["NODE_ENV"] = "production";
+      expect(resolveChatApiInternalUrls()).toEqual(["https://chat-api.bitebend.in"]);
+
+      process.env["CHAT_API_INTERNAL_URL"] = "http://chat-api.bitebend.in/api/";
+      expect(resolveChatApiInternalUrls()).toEqual(["https://chat-api.bitebend.in"]);
     } finally {
       for (const [k, v] of Object.entries(savedEnv)) {
         if (v === undefined) delete process.env[k];

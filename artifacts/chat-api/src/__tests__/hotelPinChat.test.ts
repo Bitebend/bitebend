@@ -16,6 +16,11 @@ vi.hoisted(() => {
 import { createChatApp } from "../app";
 import { chatPool, ensureChatDbReady } from "../db";
 import { sha256Hex } from "../lib/crypto";
+import {
+  inspectHotelInviteS2S,
+  normalizeInternalServiceUrl,
+  resolveApiServerCandidates,
+} from "../lib/hmacClient";
 
 function extractCookieJar(prevCookie: string, setCookieHeaders: string[]): string {
   const map = new Map<string, string>();
@@ -401,5 +406,84 @@ describe("Bitebend Chat-API Official Hotel Stay Thread, Invite Activation & Seal
       }),
     });
     expect(chRes.status).toBe(200);
+  });
+
+  it("resolves production central API URL to https://api.bitebend.in instead of localhost:3000 and normalizes/upgrades misconfigured URLs", async () => {
+    const savedEnv = {
+      NODE_ENV: process.env["NODE_ENV"],
+      APPLET_ID: process.env["APPLET_ID"],
+      DEFAULT_APP_PORT: process.env["DEFAULT_APP_PORT"],
+      VITEST: process.env["VITEST"],
+      API_SERVER_INTERNAL_URL: process.env["API_SERVER_INTERNAL_URL"],
+      API_SERVER_URL: process.env["API_SERVER_URL"],
+    };
+
+    try {
+      delete process.env["APPLET_ID"];
+      delete process.env["DEFAULT_APP_PORT"];
+      delete process.env["API_SERVER_INTERNAL_URL"];
+      delete process.env["API_SERVER_URL"];
+      process.env["NODE_ENV"] = "production";
+
+      // Production chat-api without API_SERVER_INTERNAL_URL must target https://api.bitebend.in (never localhost:3000)
+      expect(resolveApiServerCandidates()).toEqual(["https://api.bitebend.in"]);
+
+      // Strips trailing /api and enforces HTTPS on Bitebend public domains
+      expect(normalizeInternalServiceUrl("api.bitebend.in/api/")).toEqual({
+        url: "https://api.bitebend.in",
+        isPrivateOrLocal: false,
+      });
+      expect(normalizeInternalServiceUrl("http://api.bitebend.in/api")).toEqual({
+        url: "https://api.bitebend.in",
+        isPrivateOrLocal: false,
+      });
+
+      process.env["API_SERVER_INTERNAL_URL"] = "https://api.bitebend.in/api/";
+      expect(resolveApiServerCandidates()).toEqual(["https://api.bitebend.in"]);
+
+      // Unset VITEST with private/localhost internal URL adds https://api.bitebend.in as network fallback
+      delete process.env["VITEST"];
+      process.env["API_SERVER_INTERNAL_URL"] = "http://localhost:3000";
+      expect(resolveApiServerCandidates()).toEqual([
+        "http://localhost:3000",
+        "https://api.bitebend.in",
+      ]);
+
+      // In local development without override, keeps localhost:3000
+      process.env["NODE_ENV"] = "development";
+      delete process.env["API_SERVER_INTERNAL_URL"];
+      expect(resolveApiServerCandidates()).toEqual(["http://localhost:3000"]);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it("returns explicit 503 API_SERVER_UNREACHABLE only when no target is reachable, and verifies live S2S invite inspect when reachable", async () => {
+    const prevUrl = process.env["API_SERVER_INTERNAL_URL"];
+    try {
+      // Confirm reachable mock returns 200 valid preview
+      const okPreview = await inspectHotelInviteS2S(VALID_INVITE_TOKEN, guest1AccountId);
+      expect(okPreview.ok).toBe(true);
+      expect(okPreview.status).toBe(200);
+      expect(okPreview.data["roomNumber"]).toBe("204");
+
+      // Bind an ephemeral port and immediately close it to guarantee ECONNREFUSED
+      const deadServer = http.createServer();
+      await new Promise<void>((r) => deadServer.listen(0, "127.0.0.1", r));
+      const deadPort = (deadServer.address() as { port: number }).port;
+      await new Promise<void>((r) => deadServer.close(() => r()));
+
+      process.env["API_SERVER_INTERNAL_URL"] = `http://127.0.0.1:${deadPort}`;
+      const unreachable = await inspectHotelInviteS2S(VALID_INVITE_TOKEN, guest1AccountId);
+      expect(unreachable.ok).toBe(false);
+      expect(unreachable.status).toBe(503);
+      expect(unreachable.data["code"]).toBe("API_SERVER_UNREACHABLE");
+    } finally {
+      if (prevUrl === undefined) delete process.env["API_SERVER_INTERNAL_URL"];
+      else process.env["API_SERVER_INTERNAL_URL"] = prevUrl;
+    }
   });
 });

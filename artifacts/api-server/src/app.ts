@@ -65,7 +65,16 @@ app.use(
   }),
 );
 
-app.use(express.json({ limit: "25mb" }));
+app.use(
+  express.json({
+    limit: "25mb",
+    verify: (req, _res, buf) => {
+      if (buf.length > 0) {
+        (req as express.Request & { rawBody?: string }).rawBody = buf.toString("utf8");
+      }
+    },
+  }),
+);
 app.use(express.urlencoded({ extended: true, limit: "25mb" }));
 
 const httpsSessionStore = new PgSession({
