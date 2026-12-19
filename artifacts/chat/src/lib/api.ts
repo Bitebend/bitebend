@@ -44,6 +44,7 @@ export interface HotelStayThreadMeta {
 
 export interface HotelInvitePreview {
   valid: boolean;
+  status?: number;
   code?: string;
   error?: string;
   hotelName?: string;
@@ -57,6 +58,7 @@ export interface HotelInvitePreview {
 
 export interface HotelResetPreview {
   valid: boolean;
+  status?: number;
   code?: string;
   error?: string;
   hotelName?: string;
@@ -142,11 +144,22 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     },
     ...init,
   });
-  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  const isJson = contentType.includes("application/json");
+  const data = isJson
+    ? ((await res.json().catch(() => ({}))) as { error?: string; code?: string })
+    : {};
   if (!res.ok) {
-    throw Object.assign(new Error(data.error || `Request failed (${res.status})`), {
+    const isUpstreamProxyError = !isJson && res.status >= 400;
+    const message =
+      data.error ||
+      (isUpstreamProxyError
+        ? `Unable to reach Bitebend Chat service (HTTP ${res.status}). Please try again shortly.`
+        : `Request failed (${res.status})`);
+    const code = data.code || (isUpstreamProxyError ? "UPSTREAM_PROXY_ERROR" : undefined);
+    throw Object.assign(new Error(message), {
       status: res.status,
-      code: data.code,
+      code,
     });
   }
   return data as T;

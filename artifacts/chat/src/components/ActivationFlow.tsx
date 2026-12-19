@@ -64,9 +64,35 @@ export function ActivationFlow({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showKeyRecoveryLink, setShowKeyRecoveryLink] = useState(false);
+  const [inviteNoticeDismissed, setInviteNoticeDismissed] = useState(false);
 
   const isDraft = bootstrap.state === "DRAFT_PENDING" && Boolean(bootstrap.draft);
   const isConflict = bootstrap.state === "AUTHENTICATED_WITH_PENDING_HANDOFF" && Boolean(bootstrap.account);
+
+  useEffect(() => {
+    setInviteNoticeDismissed(false);
+  }, [pendingHotelAction?.token]);
+
+  const DEFINITIVE_INVITE_ERROR_CODES = new Set([
+    "INVITE_INVALID",
+    "INVITE_REVOKED",
+    "INVITE_ALREADY_USED",
+    "INVITE_EXPIRED",
+    "STAY_CHECKED_OUT",
+    "INVITE_ROOM_MISMATCH",
+    "STAY_ALREADY_LINKED_OTHER_ACCOUNT",
+    "INVALID_TOKEN",
+  ]);
+  const isDefinitiveInviteFailure =
+    pendingHotelAction?.kind === "invite" &&
+    Boolean(invitePreview) &&
+    !invitePreview!.valid &&
+    Boolean(invitePreview!.code && DEFINITIVE_INVITE_ERROR_CODES.has(invitePreview!.code));
+  const isTransientInvitePreviewFailure =
+    pendingHotelAction?.kind === "invite" &&
+    Boolean(invitePreview) &&
+    !invitePreview!.valid &&
+    !isDefinitiveInviteFailure;
 
   // Default to "login" tab if this browser already holds preserved device keys
   useEffect(() => {
@@ -429,12 +455,14 @@ export function ActivationFlow({
           </div>
         </div>
 
-        {pendingHotelAction && (
+        {pendingHotelAction && !inviteNoticeDismissed && (
           <div
             className={`rounded-xl border p-3.5 space-y-1 text-xs ${
-              pendingHotelAction.kind === "invite" && invitePreview && !invitePreview.valid
+              isDefinitiveInviteFailure
                 ? "border-[#fecaca] bg-[#fef2f2] text-[#991b1b]"
-                : "border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]"
+                : isTransientInvitePreviewFailure
+                  ? "border-[#fed7aa] bg-[#fff7ed] text-[#9a3412]"
+                  : "border-[#a7f3d0] bg-[#ecfdf5] text-[#065f46]"
             }`}
           >
             <div className="flex items-center justify-between gap-2">
@@ -443,13 +471,21 @@ export function ActivationFlow({
                   ? "Hotel Room PIN Activation Invite"
                   : "Hotel Room PIN Reset Link"}
               </span>
-              {onClearPendingHotelAction && (
+              {isDefinitiveInviteFailure && onClearPendingHotelAction ? (
                 <button
                   type="button"
                   onClick={onClearPendingHotelAction}
                   className="text-[11px] font-semibold underline opacity-80 hover:opacity-100"
                 >
                   Dismiss
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setInviteNoticeDismissed(true)}
+                  className="text-[11px] font-semibold underline opacity-80 hover:opacity-100"
+                >
+                  Hide
                 </button>
               )}
             </div>
@@ -461,9 +497,13 @@ export function ActivationFlow({
                   {invitePreview.floorName ? ` (${invitePreview.floorName})` : ""}. Sign in or create
                   your Bitebend account below to activate your 4-digit Room PIN.
                 </p>
-              ) : (
+              ) : isDefinitiveInviteFailure ? (
                 <p className="leading-relaxed">
                   {invitePreview.error || "This Room PIN activation link is no longer valid."}
+                </p>
+              ) : (
+                <p className="leading-relaxed">
+                  Your invitation is saved in this tab. We couldn&apos;t preview the room details right now — sign in below and activation will resume automatically.
                 </p>
               )
             ) : (

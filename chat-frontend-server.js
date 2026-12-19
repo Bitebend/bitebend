@@ -55,12 +55,62 @@ function firstHeaderToken(val) {
   return raw.split(",")[0].trim();
 }
 
-function buildProxyHeaders(req) {
-  const headers = { ...req.headers };
-  delete headers["connection"];
-  delete headers["keep-alive"];
-  delete headers["proxy-connection"];
-  delete headers["transfer-encoding"];
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+const STRIPPED_PROXY_HEADERS = new Set([
+  "cdn-loop",
+  "true-client-ip",
+  "x-real-ip",
+  "x-client-ip",
+  "x-hikari-trace",
+]);
+
+function shouldStripProxyHeader(lowerName, connectionListedHeaders) {
+  if (HOP_BY_HOP_HEADERS.has(lowerName) || connectionListedHeaders.has(lowerName)) {
+    return true;
+  }
+  if (STRIPPED_PROXY_HEADERS.has(lowerName)) {
+    return true;
+  }
+  // Forwarding Cloudflare edge headers (especially cf-connecting-ip) to another
+  // Cloudflare-proxied origin (chat-api.bitebend.in) triggers Cloudflare Error 1000 (HTTP 403).
+  if (lowerName.startsWith("cf-") || lowerName.startsWith("x-railway-")) {
+    return true;
+  }
+  return false;
+}
+
+export function buildProxyHeaders(req, activeTargetUrl = targetUrl) {
+  const connectionHeaderRaw = firstHeaderToken(req.headers["connection"]);
+  const connectionListedHeaders = new Set(
+    String(req.headers["connection"] ?? "")
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (connectionHeaderRaw) {
+    connectionListedHeaders.add(connectionHeaderRaw.toLowerCase());
+  }
+
+  const headers = {};
+  for (const [key, value] of Object.entries(req.headers ?? {})) {
+    if (value === undefined) continue;
+    const lowerKey = key.toLowerCase();
+    if (shouldStripProxyHeader(lowerKey, connectionListedHeaders)) {
+      continue;
+    }
+    headers[lowerKey] = value;
+  }
 
   const incomingProto = firstHeaderToken(req.headers["x-forwarded-proto"]).toLowerCase();
   const clientProto =
@@ -74,7 +124,7 @@ function buildProxyHeaders(req) {
   const existingFor = req.headers["x-forwarded-for"];
   const remoteAddr = req.socket?.remoteAddress ?? "";
 
-  headers["host"] = targetUrl.host;
+  headers["host"] = activeTargetUrl.host;
   headers["x-forwarded-proto"] = clientProto;
   if (incomingHost) {
     headers["x-forwarded-host"] = incomingHost;
@@ -134,8 +184,10 @@ function proxyUpgrade(req, socket, head) {
   const transport = targetUrl.protocol === "https:" ? https : http;
   const targetPath = `${targetUrl.pathname.replace(/\/$/, "")}${req.url || "/"}`;
   const headers = buildProxyHeaders(req);
-  if (req.headers["connection"]) headers["connection"] = req.headers["connection"];
-  if (req.headers["upgrade"]) headers["upgrade"] = req.headers["upgrade"];
+  if (req.headers["upgrade"]) {
+    headers["connection"] = "Upgrade";
+    headers["upgrade"] = req.headers["upgrade"];
+  }
 
   const proxyReq = transport.request({
     protocol: targetUrl.protocol,

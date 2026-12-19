@@ -90,9 +90,10 @@ export function App() {
       })
       .catch((err) => {
         if (!cancelled) {
-          const e = err as { code?: string; message?: string };
+          const e = err as { status?: number; code?: string; message?: string };
           setInvitePreview({
             valid: false,
+            status: e.status,
             code: e.code,
             error: e.message || "Activation link is invalid or expired.",
           });
